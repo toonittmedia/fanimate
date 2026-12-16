@@ -339,14 +339,7 @@ impl Editor {
             f32::from(px[1]) / 255.0,
             f32::from(px[2]) / 255.0,
         );
-        self.draw.line = colour;
-        if self.draw.fill.is_some() {
-            self.draw.fill = Some(colour);
-        }
-        self.set_status(
-            StatusKind::Info,
-            format!("Picked #{:02X}{:02X}{:02X}", px[0], px[1], px[2]),
-        );
+        self.use_picked_colour(colour);
         true
     }
 

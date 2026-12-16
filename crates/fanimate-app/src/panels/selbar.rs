@@ -294,12 +294,12 @@ fn swatches(ui: &mut egui::Ui, shell: &mut Shell) {
         return;
     };
     let mut fill = style.fill.map_or(Color32::TRANSPARENT, to_color32);
-    let r = ui.color_edit_button_srgba(&mut fill).on_hover_text("Fill");
+    let r = crate::colour_pick::colour_button(ui, &mut fill).on_hover_text("Fill");
     if r.changed() {
         restyle(shell, &r, &targets, |s| s.fill = Some(from_color32(fill)));
     }
     let mut stroke = style.stroke.map_or(Color32::TRANSPARENT, |s| to_color32(s.color));
-    let r = ui.color_edit_button_srgba(&mut stroke).on_hover_text("Stroke");
+    let r = crate::colour_pick::colour_button(ui, &mut stroke).on_hover_text("Stroke");
     if r.changed() {
         restyle(shell, &r, &targets, |s| {
             let width = s.stroke.map_or(1.0, |o| o.width);

@@ -124,7 +124,17 @@ pub fn show(ui: &mut egui::Ui, shell: &mut Shell) {
     // playhead would key a different frame each time. The view still pans
     // and zooms (`navigate`, above).
     let playing = shell.editor.playing;
+    // A colour swatch's pipette is armed: the next click reads a colour and
+    // nothing else on the canvas acts (nothing is edited, so playing is fine).
+    let colour_pick = crate::colour_pick::is_armed(&ctx);
+    if colour_pick {
+        crate::colour_pick::interact(&ctx, &response, shell, rect);
+    }
+    if colour_pick || tool == Tool::Eyedropper {
+        crate::colour_pick::track(shell, rect, ppp, response.hover_pos());
+    }
     if playing
+        && !colour_pick
         && !matches!(tool, Tool::Pan | Tool::Zoom)
         && (response.clicked_by(egui::PointerButton::Primary)
             || response.drag_started_by(egui::PointerButton::Primary))
@@ -132,7 +142,7 @@ pub fn show(ui: &mut egui::Ui, shell: &mut Shell) {
         shell.editor.editing_blocked();
     }
     // armed, the pivot picker takes the next click and nothing else acts
-    let picking = !playing && handles::pick_pivot(&ctx, &response, shell, &screen);
+    let picking = colour_pick || (!playing && handles::pick_pivot(&ctx, &response, shell, &screen));
     let handle_busy = !playing
         && on_canvas
         && !picking
@@ -145,7 +155,7 @@ pub fn show(ui: &mut egui::Ui, shell: &mut Shell) {
     let tools_free = !handle_busy && !on_handle && !picking;
 
     let (mut shape_preview, mut shape_e_preview) = (None, None);
-    if !playing {
+    if !playing && !colour_pick {
         if tools_free {
             transform_tool(&ctx, &response, shell, &to_doc);
         }
@@ -153,7 +163,7 @@ pub fn show(ui: &mut egui::Ui, shell: &mut Shell) {
         eraser_tool(&ctx, &response, shell, &to_doc);
         shape_preview = shape_tools(&ctx, &response, shell, &to_doc);
         shape_e_preview = shape_tools_e(&ctx, &response, shell, &to_doc);
-        click_tools(&response, shell, &to_doc);
+        click_tools(&response, shell, &to_doc, rect, ppp);
         super::text_tool::interact(&response, shell, &to_doc);
         if tools_free {
             point_tools(&ctx, &response, shell, &to_doc);
@@ -284,6 +294,7 @@ pub fn show(ui: &mut egui::Ui, shell: &mut Shell) {
         brush_cursor(ui, &response, shell);
         line_width_overlay(ui, &response, shell, rect, &to_screen);
         super::text_tool::overlay(ui, shell, rect, &to_screen);
+        crate::colour_pick::overlay(ui, shell, rect);
     }
 
     menus::context_menu(&response, |ui| {
@@ -448,11 +459,15 @@ fn navigate(
     to_doc: &impl Fn(Vec2, f32, Pos2) -> Vec2,
 ) {
     let view = &mut shell.view;
+    // a waiting colour pipette takes the primary button, as the Pan and Zoom tools would
+    let pipette = crate::colour_pick::is_armed(ctx);
     // pan: middle-drag with any tool, or the Pan tool
     let turning = response.dragged_by(egui::PointerButton::Middle) && ctx.input(|i| i.modifiers.shift);
     let panning = !turning
         && (response.dragged_by(egui::PointerButton::Middle)
-            || (shell.editor.tool == Tool::Pan && response.dragged_by(egui::PointerButton::Primary)));
+            || (shell.editor.tool == Tool::Pan
+                && !pipette
+                && response.dragged_by(egui::PointerButton::Primary)));
     if turning && let Some(now) = response.interact_pointer_pos() {
         // Shift + middle-drag turns the view about the middle of the canvas, by the angle
         // the pointer swept
@@ -479,7 +494,7 @@ fn navigate(
         view.center -= turned(Vec2::new(scroll.x, scroll.y) / view.zoom, -view.rotation);
     }
     // Zoom tool: click in, Alt-click out
-    if shell.editor.tool == Tool::Zoom && response.clicked() {
+    if shell.editor.tool == Tool::Zoom && !pipette && response.clicked() {
         let factor = if ctx.input(|i| i.modifiers.alt) { 0.8 } else { 1.25 };
         zoom_about(view, pointer, factor, to_doc);
     }
@@ -1220,8 +1235,16 @@ fn point_overlay(ui: &egui::Ui, shell: &Shell, rect: Rect, to_screen: &impl Fn(V
     }
 }
 
-/// Paint Bucket and Eyedropper act on the shape clicked.
-fn click_tools(response: &egui::Response, shell: &mut Shell, to_doc: &impl Fn(Vec2, f32, Pos2) -> Vec2) {
+/// Paint Bucket and Eyedropper act on the shape clicked. The Eyedropper also
+/// reads the colour on screen where there is no shape to take it from (a
+/// picture, say); `rect` is the canvas picture.
+fn click_tools(
+    response: &egui::Response,
+    shell: &mut Shell,
+    to_doc: &impl Fn(Vec2, f32, Pos2) -> Vec2,
+    rect: Rect,
+    ppp: f32,
+) {
     let tool = shell.editor.tool;
     if !matches!(tool, Tool::PaintBucket | Tool::Eyedropper)
         || !response.clicked_by(egui::PointerButton::Primary)
@@ -1270,7 +1293,13 @@ fn click_tools(response: &egui::Response, shell: &mut Shell, to_doc: &impl Fn(Ve
     let hit = if tool == Tool::PaintBucket {
         shell.editor.paint_at(p, slop) || shell.editor.shape_at(p, slop).is_some()
     } else {
+        // a shape gives its exact colours and line width; anything else (an
+        // image) gives the colour seen on the canvas
         shell.editor.pick_style_at(p, slop)
+            || crate::colour_pick::sample(shell, rect, ppp, pos).is_some_and(|c| {
+                shell.editor.use_picked_colour(super::properties::from_color32(c));
+                true
+            })
     };
     if !hit {
         shell

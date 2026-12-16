@@ -21,6 +21,7 @@ mod app;
 mod assistant;
 mod audio;
 mod canvas_gpu;
+mod colour_pick;
 mod crash;
 mod data;
 mod dialogs;

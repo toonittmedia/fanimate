@@ -594,6 +594,18 @@ impl Editor {
         true
     }
 
+    /// Eyedropper on anything that is not a shape (an image, say): use the
+    /// colour that was seen on the canvas for new artwork, as the line colour
+    /// and, when fill is on, as the fill. Not an undo step: it changes no artwork.
+    pub fn use_picked_colour(&mut self, colour: Color) {
+        let colour = Color::rgb(colour.r, colour.g, colour.b);
+        self.draw.line = colour;
+        if self.draw.fill.is_some() {
+            self.draw.fill = Some(colour);
+        }
+        self.set_status(StatusKind::Info, format!("Picked {}", colour.to_hex()));
+    }
+
     pub(super) fn shape(&self, id: LayerId, index: usize) -> Option<&Shape> {
         self.layer_shapes(id)?.get(index)
     }
@@ -966,6 +978,22 @@ mod tests {
         let steps = ed.history.undo_label().map(str::to_owned);
         assert!(ed.pick_style_at(Vec2::splat(50.0), 0.0));
         assert_eq!(ed.draw.fill, Some(blue));
+        assert_eq!(ed.history.undo_label().map(str::to_owned), steps);
+    }
+
+    #[test]
+    fn a_colour_seen_on_the_canvas_becomes_the_drawing_colours_without_an_undo_step() {
+        let (mut ed, _) = editor();
+        let steps = ed.history.undo_label().map(str::to_owned);
+        // fill is off: only the line colour changes, and a stray alpha is dropped
+        ed.draw.fill = None;
+        ed.use_picked_colour(Color::rgba(0.2, 0.4, 0.6, 0.5));
+        assert_eq!(ed.draw.line, Color::rgb(0.2, 0.4, 0.6));
+        assert_eq!(ed.draw.fill, None);
+        // fill is on: it follows
+        ed.draw.fill = Some(Color::WHITE);
+        ed.use_picked_colour(Color::rgb(1.0, 0.0, 0.0));
+        assert_eq!(ed.draw.fill, Some(Color::rgb(1.0, 0.0, 0.0)));
         assert_eq!(ed.history.undo_label().map(str::to_owned), steps);
     }
 

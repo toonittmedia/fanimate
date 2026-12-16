@@ -333,6 +333,8 @@ pub struct UiState {
     /// The lines other shapes offer to snap to, and what they were worked out
     /// for (revision, selection, frame).
     pub snap_lines: Option<(SnapKey, fanimate_editor::snap::ShapeLines)>,
+    /// The colour under the pointer for the pipette's loupe, and where it was read.
+    pub pick_probe: Option<(egui::Pos2, egui::Color32)>,
 }
 
 /// Unsaved changes are being asked about, before this happens.
@@ -938,7 +940,12 @@ fn any_modal_open(shell: &Shell) -> bool {
 /// Keyboard shortcuts and clipboard events.
 fn handle_input(ctx: &egui::Context, shell: &mut Shell) {
     // a text field has focus, or a dialog or menu is up: keys belong to it
-    if ctx.egui_wants_keyboard_input() || any_modal_open(shell) || egui::Popup::is_any_open(ctx) {
+    // (the pipette waiting for a click on the canvas takes Esc itself)
+    if ctx.egui_wants_keyboard_input()
+        || any_modal_open(shell)
+        || egui::Popup::is_any_open(ctx)
+        || crate::colour_pick::is_armed(ctx)
+    {
         return;
     }
     let (events, layers_chord) = ctx.input(|i| (i.events.clone(), i.modifiers.command && i.modifiers.shift));

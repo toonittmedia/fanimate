@@ -327,7 +327,7 @@ fn words_and_look(ui: &mut egui::Ui, shell: &mut Shell, id: LayerId) {
     });
     prop_row_full(ui, "Colour", |ui| {
         let mut c = to_color32(edited.fill);
-        let r = ui.color_edit_button_srgba(&mut c);
+        let r = crate::colour_pick::colour_button(ui, &mut c);
         if r.changed() {
             edited.fill = from_color32(c);
             changed = Some(r);
@@ -357,7 +357,7 @@ fn words_and_look(ui: &mut egui::Ui, shell: &mut Shell, id: LayerId) {
                 changed = Some(r);
             }
             let mut c = to_color32(stroke.color);
-            let r = ui.color_edit_button_srgba(&mut c);
+            let r = crate::colour_pick::colour_button(ui, &mut c);
             if r.changed() {
                 stroke.color = from_color32(c);
                 changed = Some(r);
@@ -962,7 +962,7 @@ fn colour_row(
         }
         if let Some(channel) = channel {
             let mut c = to_color32(channel.sample(frame));
-            let r = ui.color_edit_button_srgba(&mut c);
+            let r = crate::colour_pick::colour_button(ui, &mut c);
             if r.changed() {
                 begin_edit(shell, &r, "Change text animator");
                 shell

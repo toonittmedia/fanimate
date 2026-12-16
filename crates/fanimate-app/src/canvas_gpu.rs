@@ -172,6 +172,58 @@ impl CanvasGpu {
         target.id
     }
 
+    /// The colour shown at pixel (`x`, `y`) of the canvas picture, as it was last
+    /// drawn: sRGB bytes, straight alpha. Used by the pipette, so it sees what
+    /// the artist sees (images, blends, masks). `None` off the picture or when
+    /// the GPU cannot give it back.
+    pub fn pixel(&self, rs: &RenderState, x: u32, y: u32) -> Option<[u8; 4]> {
+        let target = self.target.as_ref()?;
+        if x >= target.size[0] || y >= target.size[1] {
+            return None;
+        }
+        // a texel is 4 bytes; a copy row must be padded to 256
+        let buffer = rs.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fanimate pipette"),
+            size: u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = rs.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        rs.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        buffer.map_async(wgpu::MapMode::Read, .., move |r| {
+            let _ = tx.send(r);
+        });
+        rs.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        rx.recv().ok()?.ok()?;
+        let data = buffer.get_mapped_range(..).ok()?;
+        let px = [data[0], data[1], data[2], data[3]];
+        drop(data);
+        buffer.unmap();
+        Some(px)
+    }
+
     fn recreate(&mut self, rs: &RenderState, size: [u32; 2]) {
         let mut egui_renderer = rs.renderer.write();
         if let Some(old) = self.target.take() {
@@ -189,7 +241,9 @@ impl CanvasGpu {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: SAMPLE_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[RENDER_FORMAT],
         });
         let render_view = texture.create_view(&wgpu::TextureViewDescriptor {

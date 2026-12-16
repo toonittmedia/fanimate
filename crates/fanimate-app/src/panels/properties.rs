@@ -903,7 +903,7 @@ fn project(ui: &mut egui::Ui, shell: &mut Shell) {
         .on_hover_text("Length in seconds:frames");
     });
     prop_row_full(ui, "Background", |ui| {
-        let r = ui.color_edit_button_srgba(&mut bg);
+        let r = crate::colour_pick::colour_button(ui, &mut bg);
         if r.changed() {
             edits.push((r, "Change background"));
         }

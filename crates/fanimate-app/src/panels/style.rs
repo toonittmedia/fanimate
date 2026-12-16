@@ -59,7 +59,7 @@ fn palette(ui: &mut egui::Ui, shell: &mut Shell) {
         for (i, e) in entries.iter().enumerate() {
             let mut shown = to_color32(e.color);
             let r = ui
-                .add_enabled_ui(can_edit, |ui| ui.color_edit_button_srgba(&mut shown))
+                .add_enabled_ui(can_edit, |ui| crate::colour_pick::colour_button(ui, &mut shown))
                 .inner;
             let r = r.on_hover_text(format!(
                 "{} - used {} time{}. Change it to recolour everything that uses it.",
@@ -108,7 +108,7 @@ fn new_artwork(ui: &mut egui::Ui, shell: &mut Shell) {
         .show(ui, |ui| {
             ui.label(RichText::new("Line").color(muted));
             let mut line = to_color32(d.line);
-            if ui.color_edit_button_srgba(&mut line).changed() {
+            if crate::colour_pick::colour_button(ui, &mut line).changed() {
                 d.line = from_color32(line);
             }
             ui.end_row();
@@ -136,7 +136,7 @@ fn new_artwork(ui: &mut egui::Ui, shell: &mut Shell) {
                 }
                 if let Some(fill) = &mut d.fill {
                     let mut c = to_color32(*fill);
-                    if ui.color_edit_button_srgba(&mut c).changed() {
+                    if crate::colour_pick::colour_button(ui, &mut c).changed() {
                         *fill = from_color32(c);
                     }
                 }
@@ -718,7 +718,7 @@ fn selected_shapes(ui: &mut egui::Ui, shell: &mut Shell) {
 
                 // Fill colour
                 let mut fill = style.fill.map(to_color32).unwrap_or(egui::Color32::TRANSPARENT);
-                let r = ui.color_edit_button_srgba(&mut fill);
+                let r = crate::colour_pick::colour_button(ui, &mut fill);
                 if r.changed() {
                     style.fill = Some(from_color32(fill));
                     edited = Some((i, style, r));
@@ -730,7 +730,7 @@ fn selected_shapes(ui: &mut egui::Ui, shell: &mut Shell) {
                     width: 0.0,
                 });
                 let mut c = to_color32(stroke.color);
-                let r = ui.color_edit_button_srgba(&mut c);
+                let r = crate::colour_pick::colour_button(ui, &mut c);
                 if r.changed() {
                     stroke.color = from_color32(c);
                     style.stroke = Some(stroke);
