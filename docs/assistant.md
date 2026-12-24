@@ -1,6 +1,6 @@
 # The Assistant
 
-*New in the development version (0.5); not in a release yet.*
+*Added in 0.5.0. Running your own agent in the panel needs 0.7.0 or later.*
 
 The Assistant is a panel beside the canvas where you ask for an edit or an animation in plain words ("fade the title in over 12 frames"). An agent you already have (Claude Code, Codex, Antigravity, OpenCode or Grok) or a model reached with a key turns the request into calls of the [scripting API](scripting.md), and Fanimate runs them on the project you have open. It is optional, off until you set it up, and one switch hides every AI feature.
 
