@@ -14,6 +14,10 @@ Open-source 2D character animation. Rig it. Draw it. Move it.</p>
 
 Fanimate is a free, open-source 2D character animation app. It keeps what animators love about Moho Pro (bone rigging, Smart Bones, vector puppets), fixes the problems that push people away from it, and adds the best tools from Toon Boom Harmony and Adobe Animate.
 
+<p align="center">
+  <img src="docs/images/fanimate-assistant.png" alt="Fanimate with a rigged character on the canvas, its keys on the timeline and the Assistant panel on the right" width="100%">
+</p>
+
 > **Status: public alpha (Phase 1, milestone M5).** You can draw and animate vector shapes, rig characters with bones, IK, Smart Bones and actions, animate frame by frame with onion skin and the X-sheet, lip sync dialogue, import Moho, Animate, Photoshop and SVG files, and export video, and you get unsaved work back after a crash. Installers update themselves. It is an alpha: expect rough edges, keep backups, and please [report what goes wrong](https://github.com/toonittmedia/fanimate/issues).
 
 ## Download
