@@ -10,8 +10,8 @@ Include what you found, how to reproduce it, and what an attacker could do with 
 
 Fanimate opens project files that other people make, so the most important area is **file loading**: a crafted `.fnm`, Moho, Animate, SVG or PSD file that crashes the app, runs code, reads or writes files outside the project, or uses unbounded memory or time.
 
-Later, the plugin sandbox and the Fanimate Hub server will be in scope too.
+Installing a plugin package, and the local connection that lets another program control Fanimate, are in scope too. A plugin you run is a program with your own rights and is [not sandboxed](docs/plugins.md#not-a-sandbox). The Fanimate Hub server will be in scope once it exists.
 
 ## Supported versions
 
-Fanimate has not had a release yet. Until 1.0, fixes go into `main` only.
+Fanimate is in alpha. Until 1.0, fixes go into `main` and ship in the next release. Older releases are not patched.

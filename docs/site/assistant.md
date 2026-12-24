@@ -4,7 +4,9 @@ Describe a change in plain words, and the Assistant makes it in your open projec
 
 ## Turn it on
 
-The Assistant does nothing until you set it up. Press **Ctrl+K**, choose where your requests go, and you're ready:
+The Assistant does nothing until you set it up. Press **Ctrl+K**. If you already use Claude Code, Codex, Antigravity, OpenCode or Grok, Fanimate finds it: choose it and press **Allow**. It uses your own sign-in, and no key is needed.
+
+Or choose **A key or a local model**:
 
 - **Anthropic**, with your own key.
 - **OpenRouter**, for any model it offers.
@@ -16,8 +18,8 @@ Fanimate sells nothing and runs no servers for this. You use the helper you alre
 
 Press **Ctrl+K** and type, for example: "Make the ball bounce three times", or "Give every layer in the head group a slight blue tint".
 
-- Every change shows up as a card in plain words. **Show** points to the layers it touched.
-- Each request is one undo. **Ctrl+Z** and it's gone.
+- The changes show up as a card in plain words, with a before and after picture. **Keep** them, **Undo** them all, or **Show** the layers it touched.
+- Changes to your project never ask first. When an agent wants to do something outside Fanimate, such as running a command, **Ask** shows you a card. **Auto** never asks and refuses what is risky.
 - Your message only goes out when you press **Send**, and only to the place you chose.
 
 ## Switch it off

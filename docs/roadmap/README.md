@@ -2,7 +2,7 @@
 
 Fanimate ships in four phases, each ending at a quality gate rather than a date (see the "Roadmap, risks and success metrics" section of the [product vision](../product-vision.md)). This folder holds the plan for each phase and the design notes that sit beside them.
 
-> **What exists and what is planned.** Only Phase 1 is being built. Phases 2 to 4 are plans: nothing in them is built, and they will change as the animators and the pilot studios teach us things. Each plan says which parts come from the vision and which are new proposals.
+> **What exists and what is planned.** Phase 1 is built and in its close-out, and Phase 2 is being built (started 2026-10-30). Phases 3 and 4 are plans: nothing in them is built, and they will change as the animators and the pilot studios teach us things. Each plan says which parts come from the vision and which are new proposals.
 
 > **Decision of 2026-10-30: version 1.0 and the public launch come after Phase 2.** Gate 1 moved from the end of Phase 1 to the end of Phase 2, and the old Gate 2 was merged into it, so that a large body of films, examples and handmade templates exists before the public release. Until then Fanimate is a closed alpha for testers and animators. The old Gate 2 number is retired and not reused, so the name Gate 3 is unchanged. See [release-1.0.md](release-1.0.md).
 
@@ -11,7 +11,7 @@ Fanimate ships in four phases, each ending at a quality gate rather than a date 
 | Phase | Document | Theme | Ends at | Status |
 |---|---|---|---|---|
 | 1. Foundation | [phase-1.md](phase-1.md) | Engine, drawing, frame-by-frame, rigging, lip sync, import, export, installers | **Phase 1 close-out**: the exit checks of M2 to M5 with testers, no known data-loss bug, benchmarks from the other platforms. No public release | M0 to M5 built; close-out under way; closed alpha running |
-| 2. Production | [phase-2.md](phase-2.md) | Text, paint, colour marks, node graph, scripting API, local AI, Lottie and game export, plus the showcase films and examples and the handmade templates | **Gate 1: version 1.0 and the public launch** (60 fps budget, 99.5% crash-free public beta, 90% of test Moho files open, frozen scripting API, flagship film, showcase, handmade templates) | Planned |
+| 2. Production | [phase-2.md](phase-2.md) | Text, paint, colour marks, node graph, scripting API, local AI, Lottie and game export, plus the showcase films and examples and the handmade templates | **Gate 1: version 1.0 and the public launch** (60 fps budget, 99.5% crash-free public beta, 90% of test Moho files open, frozen scripting API, flagship film, showcase, handmade templates) | Under way |
 | 3. Studio | [phase-3.md](phase-3.md) | Fanimate Hub, review, cloud and network render, marketplace, cloud AI | Gate 3: studio pilots run on the Hub and the plugin sandbox is audited | Planned |
 | 4. Reach | [phase-4.md](phase-4.md) | Tablets, live co-editing, Harmony import, education and certification, languages | No gate: checkpoints each half year | Planned |
 

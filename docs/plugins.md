@@ -2,7 +2,7 @@
 
 A plugin is a small program that changes a Fanimate project through the [scripting API](scripting.md): add a title, rename layers by a rule, build a rig from names. Fanimate starts it, answers its calls, and holds it to the permissions it declared.
 
-**Status: alpha.** The plugin host and the `fanimate-cli plugin` commands are built. The app does not run plugins yet (no Plugins menu, no permission prompt), so today a plugin is run from the command line, where whoever starts it has chosen to. The API is labelled `0.1.0-unstable` until 1.0.
+**Status: alpha.** Plugins run from **Window > Plugins** in the app, which asks you to grant their permissions first, and from the `fanimate-cli plugin` commands. The API is labelled `0.1.0-unstable` until 1.0.
 
 ## What a plugin is
 

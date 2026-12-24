@@ -68,7 +68,7 @@ To use an action on a different rig, right-click it in the Actions panel and cho
 
 ## 6a. Text
 
-*New in the development version (format 7); not in a release yet.*
+*Added in 0.4.0 (format 7).*
 
 - **Layer › New Text Layer** puts a text layer on the canvas. Type the words in the **Properties** panel, which also sets the font (any font installed on the computer, or one of the bundled ones), size, weight, letter spacing, line height, alignment, direction, wrapping at a width, colour and outline. Text is laid out with the font's own ligatures and kerning, and wraps at the places the Unicode rules allow.
 - Text is drawn as shapes, so it moves, scales and fades like any layer, and it exports like any other layer. **Layer › Convert Text to Shapes** turns it into drawing you can edit point by point; it stops being text and loses its animators.
@@ -109,7 +109,7 @@ A tail, an ear or a scarf should lag behind the body and swing back, not turn ri
 
 Press **T** (or choose the **T** in the Draw tools) and click the canvas to type: the words appear where you clicked, set in the font and colour of any new text (the line colour). Click existing text to edit it in place. **Escape** or a click elsewhere finishes; the Text panel (a tab beside Bones, brought to the front by the Text tool) sets the font, size and the rest. The tool makes the layer when you type the first letter, so a click that types nothing leaves nothing behind.
 
-Not built yet: text following a shape live (a copy of the path is used), templates, and animator rows in the timeline.
+Not built yet: text following a shape live (a copy of the path is used) and text templates.
 
 ## 6b. Helpers that need no AI
 

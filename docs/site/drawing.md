@@ -6,6 +6,7 @@ Most drawing in Fanimate is vector: lines and shapes that stay sharp at any size
 
 - **Brush** draws freehand. With a pen tablet, pressing harder makes the line thicker.
 - **Rectangle**, **Ellipse** and **Pen** make clean shapes.
+- **Linear** and **Radial** at the top of the **Style** panel give the chosen shape a gradient fill.
 - **Paint Bucket** fills a closed shape. **Eyedropper** copies colours from anything on the canvas.
 - **Select Points** and **Transform Points** reshape a drawing after you draw it.
 - **Edit › Combine Shapes** joins, cuts and overlaps shapes.

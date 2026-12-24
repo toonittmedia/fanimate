@@ -8,15 +8,15 @@ Fanimate is a free, open-source 2D character animation app. It keeps what animat
 
 **One-line pitch:** Moho's rigging, Harmony's drawing and pipeline, Animate's ease of use. Free, on every platform, with nothing locked away.
 
-**Where we are:** Phase 1 (Foundation), closed alpha. M1 (engine spike) is done on Windows, waiting only for macOS and Linux benchmark numbers on the [reference hardware](docs/reference-hardware.md). M2 (Draw), M3 (Rig), M4 (Frame-by-frame and voice) and M5 (Bring your files) are built: drawing, point and pen tools, booleans, point keyframes, timeline key editing, per-layer undo history, crash recovery, bones with IK, smooth binding, Smart Bones, actions, image layers and PSD import, frame-by-frame layers, onion skin, the X-sheet, switch and audio layers, lip sync, SVG import, video export through the render queue, Moho and Animate importers, installers with a signed self-updater, crash reports and the web build are in; their exit checks with testers remain. The public beta and 1.0 (Gate 1) were moved on 2026-10-30 to the end of Phase 2, so that films, examples and handmade templates exist before the public release; until then Fanimate is a closed alpha for testers and animators (see [docs/roadmap/release-1.0.md](docs/roadmap/release-1.0.md)). Status lives in the "Status" section of [docs/roadmap/phase-1.md](docs/roadmap/phase-1.md). Update that section when you finish milestone work.
+**Where we are:** closed alpha. Phase 1 (Foundation) is built and in its close-out: the exit checks with testers and the macOS and Linux benchmark numbers on the [reference hardware](docs/reference-hardware.md) are open. Phase 2 (Production) has been under way since 2026-10-30, when the owner asked to begin. The public beta and 1.0 (Gate 1) are at the end of Phase 2, so that films, examples and handmade templates exist before the public release (see [docs/roadmap/release-1.0.md](docs/roadmap/release-1.0.md)). Status lives in the "Status" sections of [phase-1.md](docs/roadmap/phase-1.md) and [phase-2.md](docs/roadmap/phase-2.md). Update the right one when you finish milestone work.
 
 ### Read these before non-trivial work
 
 | Document | Why |
 |---|---|
 | [docs/product-vision.md](docs/product-vision.md) | The why: pain points P1 to P24, principles, feature specs. Every feature should trace back to a pain point. |
-| [docs/roadmap/phase-1.md](docs/roadmap/phase-1.md) | What is in and out of scope now, workstreams, milestones, Gate 1 tests, current status |
-| [docs/roadmap/README.md](docs/roadmap/README.md) | Index of the Phase 1 to 4 plans. Phases 2 to 4 are plans only: record ideas for later phases there, do not build them during Phase 1 unless the user asks |
+| [docs/roadmap/phase-2.md](docs/roadmap/phase-2.md) | What is in and out of scope now, workstreams, milestones, Gate 1 tests, current status ([phase-1.md](docs/roadmap/phase-1.md) has the close-out) |
+| [docs/roadmap/README.md](docs/roadmap/README.md) | Index of the Phase 1 to 4 plans. Phases 3 and 4 are plans only: record ideas for later phases there, do not build them unless the user asks |
 | [docs/spec/fnm.md](docs/spec/fnm.md) | The project file format. Must match `crates/fanimate-fnm` exactly. |
 | [brand/README.md](brand/README.md) | Colours, themes, icon and wordmark rules |
 | [CONTRIBUTING.md](CONTRIBUTING.md), [GOVERNANCE.md](GOVERNANCE.md) | Workflow, review standards, release process |
@@ -27,7 +27,7 @@ Fanimate is a free, open-source 2D character animation app. It keeps what animat
 2. **Never lose work.** Saving is atomic (write a temp folder, swap it in). Loading validates and repairs. No panics on user data: bad input becomes a validator issue or an error message. Anything touching save, load or undo needs tests, including the failure path.
 3. **Fast by default.** The Gate 1 budget is 60 fps for a 40-bone rig with 10 Smart Bones on a mid-range laptop, project open under 3 s, no UI action over 100 ms. Per-frame code (evaluation, tessellation, rendering) must not allocate needlessly; give before and after numbers when you change it.
 4. **Polish before features.** A smaller finished feature beats a larger half-finished one. Unfinished tools are shown but clearly marked with the milestone that brings them; they never pretend to work.
-5. **The file format is a public contract.** Any change to what `.fnm` writes needs: an update to `docs/spec/fnm.md`, a version bump if older readers would misread it, a migration on load, validator coverage, and a round-trip test. Files from any released version must always open. The single-file container did not bump the version by itself; layer pivots and rectangles did (version 4), and guides, the camera, locked layers, hidden shapes and colour keys did (version 5). Version 6 added 1-based frames (the migration shifts every frame by one), per-channel loop modes, the layer order channel and the optional thumbnail entry. Version 7 (unreleased, under way in Phase 2) added the manifest's `requires` list, layer `provenance`, bone ids and eased and curved key interpolation.
+5. **The file format is a public contract.** Any change to what `.fnm` writes needs: an update to `docs/spec/fnm.md`, a version bump if older readers would misread it, a migration on load, validator coverage, and a round-trip test. Files from any released version must always open. The single-file container did not bump the version by itself; layer pivots and rectangles did (version 4), and guides, the camera, locked layers, hidden shapes and colour keys did (version 5). Version 6 added 1-based frames (the migration shifts every frame by one), per-channel loop modes, the layer order channel and the optional thumbnail entry. Version 7 (first released in 0.4.0) added the manifest's `requires` list, layer `provenance`, bone ids and eased and curved key interpolation.
 6. **Ask before outward-facing actions.** Do not commit, push, tag, create releases or change GitHub settings unless the user asks. Releases go through `pnpm release` only.
 
 ## UI and UX rules
@@ -201,12 +201,12 @@ pnpm release --dry-run                        # what a release would do
 
 ## Documentation
 
-- Update docs in the same change as the code: the spec for format changes, the Phase 1 status for milestone work, CONTRIBUTING for workflow changes, this file for new rules.
+- Update docs in the same change as the code: the spec for format changes, the phase plan's status for milestone work, CONTRIBUTING for workflow changes, this file for new rules.
 - Docs are plain Markdown for a technical audience. Avoid marketing language. Distinguish what exists from what is planned.
 
 ## Things not to do
 
-- Do not add features from later phases (node graph, scripting, marketplace, cloud, AI) during Phase 1 without the user asking; record ideas in the roadmap instead.
+- Do not add features from later phases (Phase 3 and 4: Fanimate Hub, marketplace, cloud, co-editing, tablets) without the user asking; record ideas in the roadmap instead.
 - Do not make the app depend on network access. Everything works offline.
 - Do not add telemetry that is on by default.
 - Do not reintroduce Moho's problems: modal settings dialogs, missing context menus, layer operations without shortcuts, or a Moho-only shortcut scheme.

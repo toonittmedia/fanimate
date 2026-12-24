@@ -6,7 +6,7 @@ By taking part you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Where things stand
 
-Fanimate is in **Phase 1**. Milestone M1 (engine spike) proved the architecture: the core engine, the GPU renderer, the `.fnm` file format and the app shell with its Moho-style layout. It is done on Windows and waits for benchmark numbers from macOS and Linux. M2 (Draw), M3 (Rig) and M4 (Frame-by-frame and voice) are built and wait for their exit checks with testers. M5 (Bring your files) is built and released as the first public alpha: the Moho and Animate importers, installers, the self-updater, crash reports and the web build. The public beta and 1.0 now come after Phase 2 (decided 2026-10-30, so that films, examples and handmade templates exist before the public release; see [docs/roadmap/release-1.0.md](docs/roadmap/release-1.0.md)). Import test files are the most useful contribution right now: see [corpus/README.md](corpus/README.md). See the [Phase 1 plan](docs/roadmap/phase-1.md#status) for details.
+Fanimate is a **closed alpha**. Phase 1 (drawing, rigging, frame-by-frame, import, export and installers) is built and waits for its exit checks with testers and benchmark numbers from macOS and Linux. Phase 2 is under way: see the [status table](docs/roadmap/phase-2.md#status) for what is built. The public beta and 1.0 come at the end of Phase 2 (decided 2026-10-30, so that films, examples and handmade templates exist before the public release; see [docs/roadmap/release-1.0.md](docs/roadmap/release-1.0.md)). Import test files are the most useful contribution right now: see [corpus/README.md](corpus/README.md).
 
 Good ways to help right now:
 
@@ -43,7 +43,14 @@ Lip sync runs Rhubarb, a separate program that releases ship beside Fanimate: in
 | `crates/fanimate-fnm` | `.fnm` reader, writer and validator |
 | `crates/fanimate-render` | Tessellation (lyon) and GPU drawing (wgpu) |
 | `crates/fanimate-editor` | Editing model: selection, commands, undo, clipboard, keymaps. No UI toolkit code. |
-| `crates/fanimate-export` | Video, animated image and picture sequence export, sound mixing and the render queue folder |
+| `crates/fanimate-text` | Text shaping, layout and the bundled fonts |
+| `crates/fanimate-api` | The scripting API |
+| `crates/fanimate-agent` | The Assistant without a window: model tools, the MCP server, providers and installed agents |
+| `crates/fanimate-plugin` | Plugin host and packages |
+| `crates/fanimate-ml` | Model policy and packages for the optional AI tools |
+| `crates/fanimate-import` | Moho and Adobe Animate importers |
+| `crates/fanimate-web` | Browser player |
+| `crates/fanimate-export` | Video, picture, web and game export, sound mixing and the render queue folder |
 | `crates/fanimate-oscodec` | The system's H.264 and AAC encoders (Media Foundation, AVFoundation); the one crate allowed `unsafe` |
 | `crates/fanimate-app` | The desktop app (`fanimate` binary): title bar, docked panels, canvas, dialogs, render queue window |
 | `crates/fanimate-cli` | Headless tool (`fanimate-cli`): render, export, validate, benchmark |

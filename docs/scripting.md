@@ -1,8 +1,8 @@
 # Scripting Fanimate
 
-*New in the development version (API `0.1.0-unstable`); not in a release yet.*
+*Added in 0.4.0. The API is `0.1.0-unstable` until Fanimate 1.0.*
 
-Fanimate can be driven by a program with no window: `fanimate-cli script` opens a project (or an empty one) and answers [JSON-RPC 2.0](https://www.jsonrpc.org/specification) requests, one per line, on standard input and output. A script in any language starts it as a child process, so nothing of the engine has to be linked into the script, and the same calls are what plugins and the AI tools will use. Every call is one undo step, all or nothing, and is refused while the animation plays.
+Fanimate can be driven by a program with no window: `fanimate-cli script` opens a project (or an empty one) and answers [JSON-RPC 2.0](https://www.jsonrpc.org/specification) requests, one per line, on standard input and output. A script in any language starts it as a child process, so nothing of the engine has to be linked into the script, and plugins and the Assistant use the same calls. Every call is one undo step, all or nothing, and is refused while the animation plays.
 
 ```
 fanimate-cli script scene.fnm            # open a project; "save" writes it back
@@ -145,7 +145,7 @@ A plugin describes itself in `plugin.json` (at most 64 KB; fields this Fanimate 
 
 `name` (1 to 64 letters, digits, spaces, `-`, `_`, `.`), `version`, `api` (the API's major and minor version the plugin was written for: while the API is unstable a different minor version is refused) and `permissions` (a list, possibly empty) are required. `entry` is the file or command that starts the plugin, relative to its folder: it may not be absolute, hold a drive, or contain `..`. `fanimate-cli plugin check plugin.json` reads a manifest and says what it asks for, or what is wrong with it.
 
-The manifest, the permission check and the plugin host that starts `entry` as a separate program are built: see [plugins.md](plugins.md) (`fanimate-cli plugin new | test | run | pack | install`). The app does not run plugins yet, and the user's prompt that grants a plugin its permissions arrives with that. A Node client is in `clients/node`.
+The manifest, the permission check and the plugin host that starts `entry` as a separate program are built: see [plugins.md](plugins.md) (`fanimate-cli plugin new | test | run | pack | install`). The app runs installed plugins from **Window > Plugins**, and asks you to grant a plugin its permissions first. A Node client is in `clients/node`.
 
 ## Expressions
 
@@ -174,7 +174,7 @@ Everything is a number (a comparison gives 1 or 0, and anything but 0 is true). 
 | `random(seed, n)` | a random number from 0 up to (not including) 1 for each whole `n` |
 | `blink(t, seed, period, length)` | 1 for `length` frames at a random place in every `period` frames, else 0 |
 
-The keys it writes are ordinary keys (straight lines between frames), so nothing here is needed to play the file. The panel for typing an expression in the app is not built yet; use the API.
+The keys it writes are ordinary keys (straight lines between frames), so nothing here is needed to play the file. In the app, use **Bake expression** in the Graph panel.
 
 ## An example
 
@@ -209,4 +209,4 @@ Then `fanimate-cli render title.fnm -o frame.png --frame 30` or `fanimate-cli ex
 
 Until Fanimate 1.0 the API is **unstable**: the version ends in `-unstable`, and `crates/fanimate-api/api-surface.txt` lists the Rust surface so that a change is a visible diff. Method and parameter names follow the Rust calls. After the 1.0 freeze, changes follow semantic versioning and a deprecated call keeps working for two major releases. This is a plan, and the freeze is a Gate 1 criterion, not a promise made today.
 
-Not built yet: a local socket, permissions for plugins, the Python package, the TypeScript and WASM hosts, and calls for freehand drawing, bones, Smart Bones, actions and keys on the timeline (the API grows with each milestone; `fanimate-cli render` and `export` render a saved file).
+Not built yet: TypeScript and WASM hosts, and calls that make Smart Bones or record new actions (the API grows with each milestone; `fanimate-cli render` and `export` render a saved file). The Python client is in the repository and not on PyPI.

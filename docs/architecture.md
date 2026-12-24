@@ -13,6 +13,9 @@ fanimate-core      scene graph, animation channels, bones, frame evaluation
   └─ fanimate-editor   editing model: selection, commands, undo, transactions, keymaps (no UI toolkit)
        ├─ fanimate-api      the scripting API as Rust: explicit-target queries and commands, all through transactions
        └─ fanimate-app      desktop app (eframe/egui): panels, canvas, dialogs, updater, crash reports
+fanimate-agent     the Assistant without a window: model tools, the MCP server, providers and installed agents
+fanimate-plugin    the plugin host: runs each plugin as a separate program, packs and installs packages
+fanimate-ml        model policy and packages for the optional AI tools
 fanimate-cli       headless tool: render, export, import, validate, benchmark
 fanimate-web       browser player (WebGPU): opens, plays and checks projects
 fanimate-oscodec   the system's H.264 and AAC encoders (Media Foundation, AVFoundation), used by export
