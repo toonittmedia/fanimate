@@ -1,6 +1,7 @@
 //! CPU tessellation of draw items into a triangle mesh.
 
-use fanimate_core::{Affine2, Color, Document, DrawItem, PathCmd, Vec2};
+use fanimate_core::gradient::MAX_STOPS;
+use fanimate_core::{Affine2, Color, Document, DrawItem, Gradient, GradientKind, PathCmd, Spread, Vec2};
 use std::panic::AssertUnwindSafe;
 
 use lyon::math::point;
@@ -34,11 +35,46 @@ pub type Vertex = [f32; 8];
 pub type Mesh = VertexBuffers<Vertex, u32>;
 
 /// From index `first` on, triangles are drawn with this picture (`None`:
-/// flat colour), until the next run.
+/// flat colour) or filled with this gradient, until the next run.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
     pub first: u32,
     pub media: Option<String>,
+    pub ramp: Option<Box<Ramp>>,
+}
+
+/// How many vectors a [`Ramp`] has: two that say what it is, the colours,
+/// and their places four to a vector.
+pub(crate) const RAMP_LEN: usize = 2 + MAX_STOPS + MAX_STOPS / 4;
+
+/// A gradient as the shader reads it (`Ramp` in `gpu.rs`): kind (1 linear, 2
+/// radial), spread (0 pad, 1 reflect, 2 repeat) and how many stops; the focus;
+/// then the stops' colours in sRGB, not premultiplied, and their places.
+pub type Ramp = [[f32; 4]; RAMP_LEN];
+
+fn ramp(g: &Gradient) -> Ramp {
+    let mut r = [[0.0; 4]; RAMP_LEN];
+    let n = g.stops.len().min(MAX_STOPS);
+    r[0] = [
+        match g.kind {
+            GradientKind::Linear => 1.0,
+            GradientKind::Radial => 2.0,
+        },
+        match g.spread {
+            Spread::Pad => 0.0,
+            Spread::Reflect => 1.0,
+            Spread::Repeat => 2.0,
+        },
+        n as f32,
+        0.0,
+    ];
+    let focus = g.focus_in_frame();
+    r[1] = [focus.x, focus.y, 0.0, 0.0];
+    for (i, s) in g.stops.iter().take(n).enumerate() {
+        r[2 + i] = [s.color.r, s.color.g, s.color.b, s.color.a.clamp(0.0, 1.0)];
+        r[2 + MAX_STOPS + i / 4][i % 4] = s.at;
+    }
+    r
 }
 
 /// The triangles of one stretch of draw items that share a scope and an ink
@@ -133,23 +169,21 @@ impl Tessellator {
         self.current = Some((scope, ink, at));
     }
 
-    /// Start drawing with `media` (`None`: flat colour) from here on.
-    fn switch(&mut self, mesh: &Mesh, media: Option<&str>) {
-        if self
-            .runs
-            .last()
-            .map_or(media.is_none(), |r| r.media.as_deref() == media)
-        {
+    /// Start drawing with `media` or `ramp` (neither: flat colour) from here on.
+    fn switch(&mut self, mesh: &Mesh, media: Option<&str>, ramp: Option<&Ramp>) {
+        let same = |r: &Run| r.media.as_deref() == media && r.ramp.as_deref() == ramp;
+        if self.runs.last().map_or(media.is_none() && ramp.is_none(), same) {
             return;
         }
-        let first = mesh.indices.len() as u32;
+        let run = Run {
+            first: mesh.indices.len() as u32,
+            media: media.map(str::to_owned),
+            ramp: ramp.map(|r| Box::new(*r)),
+        };
         match self.runs.last_mut() {
             // a run that never drew anything is replaced
-            Some(last) if last.first == first => last.media = media.map(str::to_owned),
-            _ => self.runs.push(Run {
-                first,
-                media: media.map(str::to_owned),
-            }),
+            Some(last) if last.first == run.first => *last = run,
+            _ => self.runs.push(run),
         }
     }
 
@@ -161,7 +195,7 @@ impl Tessellator {
     /// The canvas rectangle as a camera sees it: carried through `camera`
     /// (see `fanimate_core::camera_at`), as the artwork is.
     pub fn canvas_through(&mut self, doc: &Document, mesh: &mut Mesh, camera: Affine2) {
-        self.switch(mesh, None);
+        self.switch(mesh, None, None);
         self.end_piece(mesh.indices.len() as u32);
         let first = mesh.indices.len() as u32;
         let c = doc.background.to_linear_premultiplied();
@@ -189,7 +223,7 @@ impl Tessellator {
             self.end_piece(mesh.indices.len() as u32);
             self.begin_piece(item.scope, item.ink, mesh.indices.len() as u32);
             if let Some(image) = &item.image {
-                self.switch(mesh, Some(image.media));
+                self.switch(mesh, Some(image.media), None);
                 let c = color(self.tint.unwrap_or(Color::WHITE), item.opacity);
                 let base = mesh.vertices.len() as u32;
                 for (p, uv) in image.vertices.iter() {
@@ -206,7 +240,7 @@ impl Tessellator {
                 }
                 continue;
             }
-            self.switch(mesh, None);
+            self.switch(mesh, None, None);
             let style = item.shape.style;
             if style.fill.is_none() && style.stroke.is_none() {
                 continue;
@@ -230,16 +264,33 @@ impl Tessellator {
             }
 
             if let Some(fill) = style.fill {
-                let c = color(self.tint.unwrap_or(fill).with_alpha(fill.a), item.opacity);
+                let mut c = color(self.tint.unwrap_or(fill).with_alpha(fill.a), item.opacity);
+                // onion skins are one colour, so a tint leaves the gradient out
+                let mut to_ramp = Affine2::ZERO;
+                if self.tint.is_none()
+                    && let Some((g, frame)) = item.shape.placed_gradient()
+                {
+                    let inverse = (item.transform * frame).inverse();
+                    if inverse.is_finite() {
+                        to_ramp = inverse;
+                        c = color(Color::WHITE, item.opacity);
+                        self.switch(mesh, None, Some(&ramp(g)));
+                    } else {
+                        // no length to change over: its last colour, as SVG draws it
+                        c = color(g.color_at(1.0), item.opacity);
+                    }
+                }
                 let opts = FillOptions::tolerance(self.tolerance).with_fill_rule(FillRule::NonZero);
                 let result = self.fill.tessellate_path(
                     &self.path,
                     &opts,
                     &mut BuffersBuilder::new(mesh, |v: FillVertex| {
                         let p = v.position();
-                        [p.x, p.y, c[0], c[1], c[2], c[3], 0.0, 0.0]
+                        let at = to_ramp.transform_point2(Vec2::new(p.x, p.y));
+                        [p.x, p.y, c[0], c[1], c[2], c[3], at.x, at.y]
                     }),
                 );
+                self.switch(mesh, None, None);
                 if let Err(e) = result {
                     log::warn!("fill of \"{}\" failed: {e:?}", item.shape.name);
                 }

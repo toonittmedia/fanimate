@@ -75,7 +75,11 @@ impl Editor {
         let now = s.style_at(frame as f32);
         match (now.fill, style.fill) {
             (Some(a), Some(b)) => {
-                if a != b {
+                if a != b && s.gradient().is_some() {
+                    // a plain colour takes the gradient's place on every frame
+                    s.set_gradient(None);
+                    s.style.fill = Some(b);
+                } else if a != b {
                     s.set_fill_at(frame, b, keying);
                 }
             }
@@ -101,6 +105,17 @@ impl Editor {
             }
         }
         self.dirty = true;
+    }
+
+    /// Fill shape `index` of the shapes the tools edit on layer `id` with a
+    /// gradient, or with `None` leave it in the one colour that stood for
+    /// it. Does not checkpoint; callers checkpoint once per gesture. A
+    /// gradient is the same on every frame.
+    pub fn set_gradient(&mut self, id: LayerId, index: usize, gradient: Option<fanimate_core::Gradient>) {
+        if let Some(s) = self.layer_shapes_mut(id).and_then(|s| s.get_mut(index)) {
+            s.set_gradient(gradient);
+            self.dirty = true;
+        }
     }
 
     /// Move shape `from` to position `to` (both indices in the current

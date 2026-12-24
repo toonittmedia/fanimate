@@ -700,7 +700,9 @@ impl Editor {
         let op = if subtract { BoolOp::Subtract } else { BoolOp::Union };
         let result_path = combine(&paths, op, 0.25);
         let top = shapes[*hit_indices.last().unwrap()].clone();
-        let result = Shape::new(top.name.clone(), result_path, top.style);
+        let mut result = Shape::new(top.name.clone(), top.path.clone(), top.style);
+        result.set_gradient(top.gradient().cloned());
+        result.recut(result_path);
 
         // replace the topmost hit shape, remove the rest
         let Some(shapes) = self.layer_shapes_mut(layer) else {

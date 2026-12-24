@@ -734,7 +734,10 @@ impl Editor {
         for (id, shapes, to_rest) in moves {
             for_shapes(self, id, &shapes, |s| {
                 if to_rest.is_finite() {
-                    s.path.transform(to_rest);
+                    let mut path = s.path.clone();
+                    path.transform(to_rest);
+                    s.carry_gradient(&path, to_rest);
+                    s.path = path;
                     for k in &mut s.path_keys {
                         k.value.transform(to_rest);
                     }
@@ -749,6 +752,48 @@ impl Editor {
             format!("Bound {n} shape{} to the bone", super::plural(n)),
         );
         true
+    }
+
+    /// Bind the artwork in layer `id` (in all its layers, for a group) to
+    /// bone `bone` of the rig around it, or smoothly to the bones near each
+    /// point, as drawn in the rest pose. The selection and the playhead stay
+    /// as they are. Returns how many layers were bound.
+    pub fn bind_layer(&mut self, id: LayerId, bone: Option<usize>) -> Result<usize, String> {
+        let Some(rig) = self.enclosing_rig(id) else {
+            return Err("the layer is not inside a bone layer".to_owned());
+        };
+        let mut inside = Vec::new();
+        self.doc.walk(|l| {
+            if matches!(l.kind, LayerKind::Vector { .. } | LayerKind::Image(_)) {
+                inside.push(l.id);
+            }
+        });
+        // a rig within the group keeps its own artwork
+        inside.retain(|l| self.doc.is_within(*l, id) && self.enclosing_rig(*l) == Some(rig));
+        if inside.is_empty() {
+            return Err("there is no vector or image layer to bind".to_owned());
+        }
+        let count = inside.len();
+        let selection = std::mem::replace(&mut self.selection, inside);
+        let points = std::mem::take(&mut self.points);
+        let frame = std::mem::replace(&mut self.frame, 0.0);
+        let chosen = self.bone;
+        let bound = match bone {
+            Some(bone) => {
+                self.bone = Some(BoneRef { layer: rig, bone });
+                self.bind_to_bone()
+            }
+            None => self.bind_smoothly(),
+        };
+        self.bone = chosen;
+        self.frame = frame;
+        self.points = points;
+        self.selection = selection;
+        if bound {
+            Ok(count)
+        } else {
+            Err("the bone layer has no bones yet, or the artwork is empty".to_owned())
+        }
     }
 
     /// Bind the target shapes smoothly: each point follows the bones near

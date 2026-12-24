@@ -77,6 +77,7 @@ The version number says how new a file's format is. `requires` says which parts 
 | `text@1` | Any layer is a [text layer](#type-text) | 7 |
 | `controllers@1` | Any bone layer has [master controllers](#master-controllers) | 7 |
 | `compositing@1` | Any layer has a [`composite`](#compositing) record | 7 |
+| `gradient@1` | Any shape is filled with a [gradient](#gradients) that counts | 7 |
 
 A reader refuses a project that lists a name it does not know, even if it knows how to read the `version`. The message names the feature (cut to 80 characters) and says a newer Fanimate is needed. A reader never guesses: dropping a provenance record would hide that a tool made the content.
 
@@ -366,6 +367,7 @@ The action plays at the frame its length times `(value - from) / (to - from)` (h
 | `hidden_edge_flags` | array of booleans | Optional (version 6), left out when no edge is hidden. One flag for every command of `path`: `true` leaves that segment's stroke undrawn. See [Hidden edges](#hidden-edges). |
 | `fill_keys` | array of keys | Optional (version 5). [Colour keys](#colour-keys) for `style.fill`. |
 | `stroke_keys` | array of keys | Optional (version 5). Colour keys for `style.stroke.color`. |
+| `gradient` | object | Optional (version 7). A [gradient fill](#gradients). |
 | `rect` | object | Optional (version 4). Says the shape is a rectangle: `x`, `y`, `width`, `height` and `radius` (the corner radius, 0 to half the shorter side), in the layer's space, and optionally (version 5) `radii`, four radii for the corners. See [Rectangles](#rectangles). |
 
 A bound shape's points are stored in the **rest pose**. At each frame the shape moves rigidly with its bone: from the bone's rest transform to its current transform. Weighted deformation (one point following several bones) will be added in a later version.
@@ -377,6 +379,37 @@ A bound shape's points are stored in the **rest pose**. At each frame the shape 
 With `radii` (version 5, `[top left, top right, bottom right, bottom left]`, each 0 to half the shorter side) the corners have their own radii and `radius` only remembers the last one set for all four. The path goes clockwise from the top left: it starts at `(x + radii[0], y)`, then for the top right, bottom right, bottom left and top left corners in turn draws a line to where that corner's arc begins and, when the radius is above 0, the cubic arc. A corner with no radius contributes only the line, and the line that would return to the start is left out when the first corner is square. This is what a reader needs to check that the path still is the rectangle; it gives the same path as before for a rectangle whose corners are alike.
 
 Values that are not finite, a width or height of 0 or less, or a radius outside 0 to half the shorter side, are a warning, repaired by removing `rect`.
+
+### Gradients
+
+`gradient` (optional, version 7) fills a shape with colours that change across it. A project with any shape whose gradient counts requires the feature `gradient@1`.
+
+```json
+"style": { "fill": "#808080" },
+"gradient": {
+  "kind": "linear",
+  "start": [0.0, 0.0], "end": [1.0, 0.0], "side": [0.0, 1.0],
+  "stops": [{ "at": 0.0, "color": "#000000" }, { "at": 1.0, "color": "#FFFFFF" }],
+  "flat": "#808080"
+}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `kind` | string | `"linear"` or `"radial"` |
+| `start` | `[x, y]` | Where a linear gradient starts (0), or the centre of a radial one |
+| `end` | `[x, y]` | Where a linear gradient ends (1), or a point on the edge of a radial one |
+| `side` | `[x, y]` | Linear: the colour is the same along the line from `start` to here, and along every line parallel to it. Radial: the end of the second radius, so the edge is the ellipse with the radii `end - start` and `side - start` |
+| `focus` | `[x, y]` | Optional, radial only. Where the first colour is when it is not the centre. A focus on or past the edge is moved to 0.99 of the way there |
+| `spread` | string | Optional. Before the first stop and after the last: `"pad"` (default) goes on in the end colours, `"repeat"` starts again, `"reflect"` goes there and back |
+| `stops` | array | 2 to 32 stops in order, each `at` (0 to 1) and `color`. Two at the same place make a hard edge |
+| `flat` | colour | The one colour that stands for the gradient |
+
+**The points are fractions of the shape's box**, `[0, 0]` its top left and `[1, 1]` its bottom right, and may lie outside it. The box is the smallest upright one around the path as it is on that frame, with curves measured where they go and not by their handles, in the layer's space; a side shorter than 0.001 counts as 0.001. So a gradient moves and stretches with the shape, through point keys too, and turns with its layer or bone. Under a [smooth binding](#smooth-binding) it is carried by the average of the points' movements.
+
+**The gradient counts only while `style.fill` is exactly `flat` and there are no `fill_keys`.** Otherwise the shape is filled with its colour and the field means nothing. Fanimate does not need the field removed when it stops applying; the check is made when it is used. A tool that recolours a shape therefore ends its gradient without knowing about it, and a gradient cannot be animated in this version.
+
+Colours are mixed between stops in sRGB, alpha included and not premultiplied, as in SVG, and the result is blended like any fill. The stroke is not affected. A gradient with no length, or no width, fills the shape with its last colour.
 
 ### Stroke exposure
 
@@ -642,6 +675,7 @@ Readers should validate on load. Fanimate's validator reports, and on request re
 | `trim_keys` with bad keys or values that are not finite | Error | As for channel keys |
 | `trim` or a trim key outside 0 to 1 | Warning | Held within 0 to 1 |
 | `fill_keys` on a shape with no fill, `stroke_keys` on one with no stroke | Warning | Remove the keys |
+| `gradient` with fewer than 2 stops or more than 32, stops out of order or outside 0 to 1, or a value that is not a usable number | Warning | Stops are sorted, held within 0 to 1 and thinned to 32; if 2 stops or the points are not left, remove `gradient` |
 | `rect` that is not finite, or has no size, or a radius outside its range | Warning | Remove `rect` |
 | Bone `limits` not a finite range with min ≤ max | Error | Remove the limits |
 | Bone `strength` not a positive number | Warning | Use the default |
@@ -689,7 +723,7 @@ Readers should validate on load. Fanimate's validator reports, and on request re
 | 4 | Development builds after Fanimate 0.2.1 | Layers may have a pivot (`transform.pivot`); shapes may say they are rectangles (`rect`) | Older files need no conversion: without a pivot a layer turns about its origin, as it always did, and without `rect` a shape is a path. An older reader would turn a layer with a pivot about its origin and show it in the wrong place, so the version was bumped. |
 | 5 | Fanimate 0.2.3 | The project may have guides (`guides` in `document.json`); layers may be locked (`locked`); shapes may be hidden (`visible: false`); the project may have a camera (`camera`); shapes may have colour keys (`fill_keys`, `stroke_keys`), stroke exposure (`trim`, `trim_keys`) and rectangles may have a radius for each corner (`rect.radii`) | Older files need no conversion: they have no guides, camera or colour keys and nothing locked or hidden. An older reader would show a hidden shape, ignore a lock, draw the colour keys' shapes in one colour, draw whole strokes that are trimmed, round all four corners alike and lose the guides and camera when it saved, so the version was bumped. |
 | 6 | Development builds after Fanimate 0.2.3 | Frames count from 1 and frame 0 is the rest pose; channels may loop (`loop_mode`); layers may change their place among their siblings over time (`order`); the project may hold a preview picture (`thumbnail.png`); shapes may hide edges (`hidden_edge_flags`); the project may hold saved brush styles (`styles`) | Files before version 6 are converted on load: every frame number goes up by 1 (`start`, `end`, every key, drawing and action frame, audio `start`), so the project plays as it did; no key is made on frame 0. Nothing else needs converting: older files have no loops, no order and no preview. An older reader would read the new frame numbers one frame late, play loops as a held last value, ignore the layer order, draw hidden edges and lose the loops, orders, hidden edges, styles and preview when it saved, so the version was bumped. |
-| 7 | Development builds after Fanimate 0.3.2 | The manifest may list the features a reader needs (`requires`); layers may record what made their content (`provenance`); bones have ids (`id`, `skeleton.next_bone_id`); keys may ease with named easings and Bézier curves (`interp`); text layers and their animators (`text`); master controllers on a bone layer (`skeleton.controllers`); layers mixed with the others by blend mode, mask, clip or flatten (`composite`); raster layers (`raster` on a group layer) | Older files need no conversion beyond giving bones their ids when read: they require nothing and record no provenance. An older reader would drop `provenance` when it saved a project, hiding that a tool made the content, and has no way to refuse a project that needs a part it lacks, so the version was bumped. |
+| 7 | Development builds after Fanimate 0.3.2 | The manifest may list the features a reader needs (`requires`); layers may record what made their content (`provenance`); bones have ids (`id`, `skeleton.next_bone_id`); keys may ease with named easings and Bézier curves (`interp`); text layers and their animators (`text`); master controllers on a bone layer (`skeleton.controllers`); layers mixed with the others by blend mode, mask, clip or flatten (`composite`); raster layers (`raster` on a group layer); gradient fills (`gradient` on a shape) | Older files need no conversion beyond giving bones their ids when read: they require nothing and record no provenance. An older reader would drop `provenance` when it saved a project, hiding that a tool made the content, and has no way to refuse a project that needs a part it lacks, so the version was bumped. |
 
 ### The single-file container
 

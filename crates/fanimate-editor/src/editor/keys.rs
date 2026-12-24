@@ -272,6 +272,7 @@ pub(crate) fn key_channel_now(l: &mut Layer, ch: ChannelId, frame: Frame, interp
             // a key holds the colour as it is now, so only a shape with that colour has one
             if let LayerKind::Vector { shapes } = &mut l.kind
                 && let Some(shape) = shapes.get_mut(i)
+                && shape.gradient().is_none()
                 && let Some(fill) = shape.style.fill
             {
                 key_list_now(fill, &mut shape.fill_keys, frame, interp);

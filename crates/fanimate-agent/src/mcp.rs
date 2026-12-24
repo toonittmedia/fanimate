@@ -138,16 +138,45 @@ impl<B: Backend> Server<B> {
         // a failed call is a result the model can read and act on, not a
         // protocol error
         Ok(match self.backend.call(name, &arguments) {
-            Ok(value) => json!({
-                "content": [{"type": "text", "text": text_of(&value)}],
-                "isError": false,
-            }),
+            Ok(value) => {
+                let (value, picture) = split_picture(value);
+                let mut content = vec![json!({"type": "text", "text": text_of(&value)})];
+                if let Some(p) = picture {
+                    content.push(json!({"type": "image", "data": p.data, "mimeType": p.mime}));
+                }
+                json!({"content": content, "isError": false})
+            }
             Err(e) => json!({
                 "content": [{"type": "text", "text": format!("{}: {}", e.code, e.message)}],
                 "isError": true,
             }),
         })
     }
+}
+
+/// A picture in a call's answer, as base64.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Picture {
+    pub mime: String,
+    pub data: String,
+}
+
+/// Take the picture out of an answer that has one (`render_frame`'s
+/// `image`), so it is handed to a model as a picture and not as a megabyte
+/// of letters.
+pub fn split_picture(mut value: Value) -> (Value, Option<Picture>) {
+    let picture = value.get("image").and_then(|image| {
+        Some(Picture {
+            mime: image.get("mime")?.as_str()?.to_owned(),
+            data: image.get("data")?.as_str()?.to_owned(),
+        })
+    });
+    if picture.is_some()
+        && let Some(fields) = value.as_object_mut()
+    {
+        fields.remove("image");
+    }
+    (value, picture)
 }
 
 /// A call's answer as the text a model reads: a bare string as it is,
@@ -298,5 +327,23 @@ mod tests {
         // an id of any JSON type is answered with the same id
         let a = ask(&mut s, json!({"jsonrpc": "2.0", "id": "abc", "method": "ping"}));
         assert_eq!(a["id"], "abc");
+    }
+
+    #[test]
+    fn a_picture_is_an_image_block_and_not_letters() {
+        struct Camera;
+        impl Backend for Camera {
+            fn call(&mut self, _: &str, _: &Value) -> Result<Value, ToolError> {
+                Ok(json!({"frames": [3], "image": {"mime": "image/png", "data": "QUJD"}}))
+            }
+        }
+        let line = r#"{"id": 1, "method": "tools/call", "params": {"name": "render_frame"}}"#;
+        let answer: Value = serde_json::from_str(&Server::new(Camera).handle_line(line).unwrap()).unwrap();
+        let content = &answer["result"]["content"];
+        assert_eq!(content[0]["text"], r#"{"frames":[3]}"#);
+        assert_eq!(
+            content[1],
+            json!({"type": "image", "data": "QUJD", "mimeType": "image/png"})
+        );
     }
 }

@@ -56,6 +56,9 @@ fn message(m: &Message) -> Value {
         .iter()
         .map(|b| match b {
             Block::Text(t) => json!({"type": "text", "text": t}),
+            Block::Picture(p) => json!({
+                "type": "image", "source": {"type": "base64", "media_type": p.mime, "data": p.data}
+            }),
             Block::ToolUse { id, name, input } => {
                 json!({"type": "tool_use", "id": id, "name": name, "input": input})
             }
@@ -63,7 +66,15 @@ fn message(m: &Message) -> Value {
                 id,
                 content,
                 is_error,
+                picture,
             } => {
+                let content = match picture {
+                    None => json!(content),
+                    Some(p) => json!([
+                        {"type": "text", "text": content},
+                        {"type": "image", "source": {"type": "base64", "media_type": p.mime, "data": p.data}},
+                    ]),
+                };
                 json!({"type": "tool_result", "tool_use_id": id, "content": content, "is_error": is_error})
             }
         })
@@ -171,6 +182,7 @@ mod tests {
                     id: "t1".into(),
                     content: "[]".into(),
                     is_error: false,
+                    picture: None,
                 }],
             },
         ];
@@ -227,5 +239,25 @@ mod tests {
         assert!(parse(&json!({"content": "text"})).is_err());
         let c = parse(&json!({"content": [{"type": "tool_use"}]})).unwrap();
         assert!(matches!(&c.blocks[0], Block::ToolUse { name, .. } if name.is_empty()));
+    }
+
+    #[test]
+    fn a_picture_goes_back_as_a_picture() {
+        let m = message(&Message {
+            role: Role::User,
+            blocks: vec![Block::ToolResult {
+                id: "t1".into(),
+                content: "{}".into(),
+                is_error: false,
+                picture: Some(crate::mcp::Picture {
+                    mime: "image/png".into(),
+                    data: "QUJD".into(),
+                }),
+            }],
+        });
+        let image = &m["content"][0]["content"][1];
+        assert_eq!(image["type"], "image");
+        assert_eq!(image["source"]["media_type"], "image/png");
+        assert_eq!(image["source"]["data"], "QUJD");
     }
 }

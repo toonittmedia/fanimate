@@ -54,6 +54,7 @@ pub use keys::{KeyRef, KeySelect, KeyTarget};
 pub use points::PointRef;
 pub use shapesel::RadiusTarget;
 pub use sound::{MouthCue, SOUND_EXTENSIONS, SoundInfo, parse_rhubarb, sound_info, sound_to_wav};
+pub use svg::path_from_svg;
 pub use text::{AnimatorProp, PropValue};
 pub use tools_e::ShapeBuilderState;
 
@@ -1495,6 +1496,26 @@ impl Editor {
         }
         self.selection = roots;
         true
+    }
+
+    /// Move one layer next to, or into, `target` for the whole animation,
+    /// wherever the playhead is, leaving the selection alone.
+    pub fn place_layer(&mut self, id: LayerId, target: LayerId, place: Placement) -> Result<(), String> {
+        if self.doc.is_within(target, id) {
+            return Err("a layer cannot go inside itself or next to itself".to_owned());
+        }
+        if place == Placement::Into && self.doc.find(target).is_none_or(|l| l.kind.children().is_none()) {
+            return Err("only a group, switch or bone layer holds other layers".to_owned());
+        }
+        let selection = self.selection.clone();
+        // after the rest pose a move among siblings would be keyed there
+        let frame = std::mem::replace(&mut self.frame, REST_FRAME as f32);
+        let moved = self.move_relative(&[id], target, place);
+        self.frame = frame;
+        self.selection = selection;
+        moved
+            .then_some(())
+            .ok_or("the layer could not be moved there".to_owned())
     }
 
     /// Transform from a layer's parent space to document space at the

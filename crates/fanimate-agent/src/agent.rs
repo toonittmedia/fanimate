@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 
-use crate::mcp::ToolError;
+use crate::mcp::{Picture, ToolError, split_picture};
 use crate::provider::{Block, Message, Provider, ProviderError, Request, Role, Stop};
 use crate::tools::{self, Tool};
 
@@ -74,11 +74,11 @@ pub fn run(
     host: &mut dyn ToolHost,
     settings: &Settings<'_>,
     history: &mut Vec<Message>,
-    user_text: &str,
+    message: impl Into<Message>,
     cancel: &AtomicBool,
     on_event: &mut dyn FnMut(Event),
 ) -> Result<Outcome, ProviderError> {
-    history.push(Message::user(user_text));
+    history.push(message.into());
     let mut calls = 0;
     let mut last_text = String::new();
     loop {
@@ -141,16 +141,17 @@ pub fn run(
             on_event(Event::Tool {
                 name: name.clone(),
                 input: input.clone(),
-                result: outcome.clone(),
+                result: outcome.clone().map(|(text, _)| text),
             });
-            let (content, is_error) = match outcome {
-                Ok(text) => (text, false),
-                Err(text) => (text, true),
+            let (content, picture, is_error) = match outcome {
+                Ok((text, picture)) => (text, picture, false),
+                Err(text) => (text, None, true),
             };
             results.push(Block::ToolResult {
                 id: id.clone(),
                 content: cut(content),
                 is_error,
+                picture,
             });
         }
         history.push(Message {
@@ -169,7 +170,7 @@ pub fn run(
 
 /// One tool call, checked before it reaches the host: only real tools run,
 /// and their input must be an object.
-fn run_tool(host: &mut dyn ToolHost, name: &str, input: &Value) -> Result<String, String> {
+fn run_tool(host: &mut dyn ToolHost, name: &str, input: &Value) -> Result<(String, Option<Picture>), String> {
     if !tools::is_tool_name(name) {
         return Err(format!(
             "there is no tool called \"{name}\"; use one from the list"
@@ -179,7 +180,10 @@ fn run_tool(host: &mut dyn ToolHost, name: &str, input: &Value) -> Result<String
         return Err("the arguments must be a JSON object".to_owned());
     }
     match host.call(name, input) {
-        Ok(value) => Ok(crate::mcp::text_of(&value)),
+        Ok(value) => {
+            let (value, picture) = split_picture(value);
+            Ok((crate::mcp::text_of(&value), picture))
+        }
         Err(e) => Err(format!("{}: {}", e.code, e.message)),
     }
 }
@@ -193,8 +197,12 @@ pub fn trim_history(history: &mut Vec<Message>, keep: usize) {
         return;
     }
     let first_kept = history.len() - keep;
-    let starts_an_exchange =
-        |m: &Message| m.role == Role::User && m.blocks.iter().all(|b| matches!(b, Block::Text(_)));
+    let starts_an_exchange = |m: &Message| {
+        m.role == Role::User
+            && m.blocks
+                .iter()
+                .all(|b| matches!(b, Block::Text(_) | Block::Picture(_)))
+    };
     if let Some(at) = (first_kept..history.len()).find(|i| starts_an_exchange(&history[*i])) {
         history.drain(..at);
     } else {
@@ -467,6 +475,7 @@ mod tests {
                     id: i.to_string(),
                     content: "[]".into(),
                     is_error: false,
+                    picture: None,
                 }],
             });
             history.push(Message {
@@ -496,6 +505,7 @@ mod tests {
                     id: i.to_string(),
                     content: "[]".into(),
                     is_error: false,
+                    picture: None,
                 }],
             });
         }

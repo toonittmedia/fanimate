@@ -30,6 +30,7 @@ fn is_tool(m: &Method) -> bool {
 pub fn tools() -> Vec<Tool> {
     rpc::METHODS
         .iter()
+        .chain(rpc::HOST_METHODS)
         .filter(|m| is_tool(m))
         .map(|m| Tool {
             name: m.name,
@@ -46,7 +47,10 @@ pub fn tools() -> Vec<Tool> {
 
 /// Whether `name` is a tool (the hosts refuse anything else a model invents).
 pub fn is_tool_name(name: &str) -> bool {
-    rpc::METHODS.iter().any(|m| m.name == name && is_tool(m))
+    rpc::METHODS
+        .iter()
+        .chain(rpc::HOST_METHODS)
+        .any(|m| m.name == name && is_tool(m))
 }
 
 /// The JSON Schema of a parameter list written like
@@ -76,11 +80,17 @@ pub fn schema_of(params: &str) -> Value {
             if rest.contains("(optional)") {
                 optional = true;
             }
-            if let Some(kind) = json_type(rest) {
-                property.insert("type".into(), kind);
-            }
-            if let Some(items) = array_items(rest) {
-                property.insert("items".into(), items);
+            // a list says what it holds or is left to the description: Google's
+            // models refuse every tool when one has a list without `items`
+            match (json_type(rest), array_items(rest)) {
+                (Some(kind), Some(items)) if kind == "array" => {
+                    property.insert("type".into(), kind);
+                    property.insert("items".into(), items);
+                }
+                (Some(kind), _) if kind != "array" => {
+                    property.insert("type".into(), kind);
+                }
+                _ => {}
             }
         }
         properties.insert(name.to_owned(), Value::Object(property));
@@ -119,8 +129,11 @@ fn json_type(text: &str) -> Option<Value> {
 fn array_items(text: &str) -> Option<Value> {
     let inner = text.strip_prefix('[')?.split(']').next()?.trim();
     match inner {
+        // a list of points
+        "[x, y" => Some(json!({"type": "array", "items": {"type": "number"}})),
         "number" => Some(json!({"type": "number"})),
         "string" => Some(json!({"type": "string"})),
+        "object" => Some(json!({"type": "object"})),
         _ => None,
     }
 }
@@ -202,6 +215,24 @@ mod tests {
             !props(&t).contains_key("width"),
             "a list inside parentheses is one part"
         );
+    }
+
+    #[test]
+    fn every_list_in_every_tool_says_what_it_holds() {
+        fn check(tool: &str, schema: &Value) {
+            if schema["type"] == "array" {
+                assert!(schema["items"]["type"].is_string(), "{tool}: {schema}");
+                check(tool, &schema["items"]);
+            }
+        }
+        for tool in tools() {
+            for schema in props(&tool.schema).values() {
+                check(tool.name, schema);
+            }
+        }
+        let s = schema_of("points: [[x, y]], odd: [thing]");
+        assert_eq!(props(&s)["points"]["items"]["items"]["type"], "number");
+        assert!(props(&s)["odd"].get("type").is_none());
     }
 
     #[test]

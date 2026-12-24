@@ -360,6 +360,82 @@ mod tests {
         assert!(g[0] == g[1] && g[1] == g[2] && g[0] > 100 && g[0] < 250, "{g:?}");
     }
 
+    // ---- gradients ----
+
+    fn ramp_stops() -> Vec<fanimate_core::GradientStop> {
+        [(0.0, RED), (0.5, GREEN), (1.0, BLUE)]
+            .map(|(at, color)| fanimate_core::GradientStop { at, color })
+            .to_vec()
+    }
+
+    /// `square` from 20 to 80 filled with `g`.
+    fn gradient_square(doc: &mut Document, g: fanimate_core::Gradient) -> Layer {
+        let mut layer = square(doc, "g", 20.0, 80.0, RED);
+        if let LayerKind::Vector { shapes } = &mut layer.kind {
+            shapes[0].set_gradient(Some(g));
+        }
+        layer
+    }
+
+    #[test]
+    fn a_linear_gradient_mixes_in_srgb_and_moves_turns_and_fades_with_its_layer() {
+        let Some(gpu) = gpu_or_skip() else { return };
+        let g = fanimate_core::Gradient::linear(Vec2::ZERO, Vec2::new(1.0, 0.0), ramp_stops());
+        let mut doc = canvas();
+        let layer = gradient_square(&mut doc, g);
+        doc.layers.push(layer);
+        // pixel x is centred on x + 0.5: a quarter of the way is half red, half green
+        for (x, want) in [
+            (20, [253, 2, 0]),
+            (35, [125, 130, 0]),
+            (50, [0, 253, 2]),
+            (79, [0, 2, 253]),
+        ] {
+            let got = pixel(gpu, &doc, x, 50);
+            assert!(near(got, want), "{x}: {got:?} is not {want:?}");
+        }
+        assert_eq!(pixel(gpu, &doc, 10, 50), WHITE_PX);
+        // a quarter turn about the middle: the colours now run down
+        doc.layers[0].transform.rotation.base = std::f32::consts::FRAC_PI_2;
+        doc.layers[0].transform.position.base = Vec2::new(100.0, 0.0);
+        let got = pixel(gpu, &doc, 50, 35);
+        assert!(near(got, [125, 130, 0]), "{got:?}");
+        // half there, in linear light like any other fill
+        doc.layers[0].opacity.base = 0.5;
+        let got = pixel(gpu, &doc, 50, 50);
+        assert!(near(got, [188, 254, 188]), "{got:?}");
+        // and as a picture of its own, through the compositor
+        doc.layers[0].composite.blend = Blend::Multiply;
+        let got = pixel(gpu, &doc, 50, 50);
+        assert!(near(got, [188, 254, 188]), "{got:?}");
+    }
+
+    #[test]
+    fn a_radial_gradient_grows_from_its_focus_and_a_flat_shape_after_it_is_flat() {
+        let Some(gpu) = gpu_or_skip() else { return };
+        let mut g = fanimate_core::Gradient::radial(ramp_stops());
+        let mut doc = canvas();
+        let layer = gradient_square(&mut doc, g.clone());
+        let after = square(&mut doc, "after", 0.0, 15.0, BLUE);
+        doc.layers.extend([layer, after]);
+        // pixel centres, so a little past the centre and past half way
+        assert!(near(pixel(gpu, &doc, 50, 50), [243, 12, 0]));
+        assert!(near(pixel(gpu, &doc, 65, 50), [0, 246, 9]), "half way out");
+        assert!(
+            near(pixel(gpu, &doc, 21, 21), [0, 0, 255]),
+            "past the edge the last colour goes on"
+        );
+        assert_eq!(pixel(gpu, &doc, 5, 5), [0, 0, 255]);
+        // the focus is half way to the right side
+        g.focus = Some(Vec2::new(0.75, 0.5));
+        doc.layers[0] = gradient_square(&mut doc, g);
+        let got = pixel(gpu, &doc, 65, 50);
+        assert!(got[0] > 225, "{got:?}");
+        // left of it the edge is 45 away, so half way is at 42.5
+        let got = pixel(gpu, &doc, 42, 50);
+        assert!(near(got, [0, 253, 2]), "{got:?}");
+    }
+
     // ---- compositing: masks, clips, blend modes and flattened groups ----
 
     use fanimate_core::{Blend, Color, Document, Layer, LayerKind, MaskRole, Path, Shape, Style, Vec2};

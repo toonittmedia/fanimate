@@ -53,7 +53,8 @@ impl Editor {
         let source = shapes
             .get(index)
             .ok_or_else(|| format!("There is no shape {index} on that layer"))?;
-        let path = boolean::offset(&source.path_at(self.frame), distance, TOLERANCE);
+        let outline = source.path_at(self.frame);
+        let path = boolean::offset(&outline, distance, TOLERANCE);
         if path.cmds.is_empty() {
             return Err(if distance < 0.0 {
                 "Nothing is left: the shape is thinner than that, or is an open line".into()
@@ -61,7 +62,13 @@ impl Editor {
                 "Nothing to offset: the shape has no outline".into()
             });
         }
-        let mut shape = Shape::new(format!("{} offset", source.name), path, source.style);
+        let mut shape = Shape::new(
+            format!("{} offset", source.name),
+            outline.into_owned(),
+            source.style,
+        );
+        shape.set_gradient(source.gradient().cloned());
+        shape.recut(path);
         shape.bone = source.bone.filter(|_| source.skin.is_none());
         Ok(shape)
     }

@@ -8,12 +8,22 @@
 //! so it survives a crash, and lets a single layer be taken back to before
 //! its own last change while the rest of the document stays as it is.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use fanimate_core::{Document, Layer, LayerId};
 use fanimate_fnm::{HistoryRecord, HistoryState};
+
+/// A number no other step has, in any document.
+fn next_mark() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 pub struct History {
     /// `labels[i]` names the step from state `i` to state `i + 1`.
     labels: Vec<String>,
+    /// `marks[i]` is the identity of the step called `labels[i]`.
+    marks: Vec<u64>,
     /// Every state but the current one, which is the live document
     /// (`None` at `cursor`).
     states: Vec<Option<HistoryState>>,
@@ -44,6 +54,7 @@ impl History {
     pub fn new(limit: usize) -> Self {
         Self {
             labels: Vec::new(),
+            marks: Vec::new(),
             states: vec![None],
             cursor: 0,
             limit: limit.max(1),
@@ -61,6 +72,7 @@ impl History {
         let mut states: Vec<Option<HistoryState>> = record.states.into_iter().map(Some).collect();
         states[record.cursor] = None;
         Some(Self {
+            marks: record.labels.iter().map(|_| next_mark()).collect(),
             labels: record.labels,
             states,
             cursor: record.cursor,
@@ -95,13 +107,16 @@ impl History {
     pub fn push(&mut self, label: &str, doc: &Document, selection: &[LayerId]) {
         let before = self.capture(doc, selection);
         self.labels.truncate(self.cursor);
+        self.marks.truncate(self.cursor);
         self.states.truncate(self.cursor + 1);
         self.states[self.cursor] = Some(before);
         self.labels.push(label.to_owned());
+        self.marks.push(next_mark());
         self.states.push(None);
         self.cursor += 1;
         if self.labels.len() > self.limit {
             self.labels.remove(0);
+            self.marks.remove(0);
             self.states.remove(0);
             self.cursor -= 1;
         }
@@ -119,6 +134,8 @@ impl History {
         self.states.drain(from + 1..self.cursor);
         self.labels.drain(from..self.cursor);
         self.labels.insert(from, label.to_owned());
+        self.marks.drain(from..self.cursor);
+        self.marks.insert(from, next_mark());
         self.cursor = from + 1;
         true
     }
@@ -173,6 +190,21 @@ impl History {
     /// Which state is current: 0 is the oldest kept.
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    /// The identity of the step that led to the current state, 0 at the
+    /// oldest one. Two states have the same cursor when they are in different
+    /// documents, or when a step was undone and another taken; they never
+    /// have the same mark.
+    pub fn mark(&self) -> u64 {
+        self.cursor.checked_sub(1).map_or(0, |i| self.marks[i])
+    }
+
+    /// The document as it was (or is) at state `index`. `doc` is the live one.
+    pub fn document_at(&self, index: usize, doc: &Document) -> Option<Document> {
+        self.states
+            .get(index)
+            .map(|state| state.as_ref().map_or_else(|| doc.clone(), HistoryState::document))
     }
 
     /// Every step, oldest first, with the layers it touched. `doc` is the
@@ -452,5 +484,42 @@ mod tests {
             cursor: 0,
         };
         assert!(History::from_record(broken).is_none());
+    }
+
+    #[test]
+    fn a_mark_belongs_to_one_step_of_one_document() {
+        let mut doc = Document::new("Test", 200.0, 100.0, 24.0);
+        let mut selection = Vec::new();
+        let (mut one, mut two) = (History::default(), History::default());
+        assert_eq!(one.mark(), 0);
+        one.push("A", &doc, &selection);
+        two.push("A", &doc, &selection);
+        assert_eq!(one.cursor(), two.cursor());
+        assert_ne!(one.mark(), two.mark());
+        let first = one.mark();
+        one.undo(&mut doc, &mut selection);
+        one.redo(&mut doc, &mut selection);
+        assert_eq!(one.mark(), first, "undo and redo come back to the same step");
+        one.undo(&mut doc, &mut selection);
+        one.push("B", &doc, &selection);
+        assert_eq!(one.cursor(), 1);
+        assert_ne!(one.mark(), first, "another step in the same place");
+        one.push("C", &doc, &selection);
+        one.push("D", &doc, &selection);
+        assert!(one.merge_since(0, "All"));
+        assert_eq!((one.labels.len(), one.marks.len()), (1, 1));
+    }
+
+    #[test]
+    fn an_earlier_state_can_be_read_without_going_back() {
+        let mut doc = Document::new("Test", 200.0, 100.0, 24.0);
+        let mut h = History::default();
+        doc.name = "before".into();
+        h.push("Rename", &doc, &[]);
+        doc.name = "after".into();
+        assert_eq!(h.document_at(0, &doc).unwrap().name, "before");
+        assert_eq!(h.document_at(1, &doc).unwrap().name, "after");
+        assert!(h.document_at(2, &doc).is_none());
+        assert_eq!(h.cursor(), 1);
     }
 }

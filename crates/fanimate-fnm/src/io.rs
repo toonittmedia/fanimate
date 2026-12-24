@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use std::sync::Arc;
 
-use fanimate_core::{Camera, Color, Document, Frame, Guide, Layer, LayerKind, MediaFile};
+use fanimate_core::frames::Part;
+use fanimate_core::{Camera, Color, Document, Frame, Guide, Layer, LayerKind, MediaFile, Shape};
 use serde::{Deserialize, Serialize};
 
 use crate::validate::{self, Report};
@@ -58,6 +59,10 @@ pub const FEATURE_CONTROLLERS: &str = "controllers@1";
 /// would show every layer drawn straight over the rest.
 pub const FEATURE_COMPOSITING: &str = "compositing@1";
 
+/// The feature a project needs when a shape has a gradient fill: a reader that
+/// ignored it would show one flat colour, and lose the gradient on saving.
+pub const FEATURE_GRADIENT: &str = "gradient@1";
+
 /// The features this build can read faithfully. A project whose manifest
 /// requires anything else is refused, naming it (see [`required_features`]).
 pub const SUPPORTED_FEATURES: &[&str] = &[
@@ -65,6 +70,7 @@ pub const SUPPORTED_FEATURES: &[&str] = &[
     FEATURE_TEXT,
     FEATURE_CONTROLLERS,
     FEATURE_COMPOSITING,
+    FEATURE_GRADIENT,
 ];
 
 /// The longest feature name quoted back in an error, so a damaged manifest
@@ -76,9 +82,16 @@ const MAX_FEATURE_NAME_SHOWN: usize = 80;
 pub fn required_features(doc: &Document) -> Vec<String> {
     let mut features = Vec::new();
     let (mut provenance, mut text, mut controllers, mut compositing) = (false, false, false, false);
+    let mut gradient = false;
+    let filled = |shapes: &[Shape]| shapes.iter().any(|s| s.gradient().is_some());
     doc.walk(|l| {
         provenance |= l.provenance.is_some();
         compositing |= !l.composite.is_plain();
+        gradient |= match &l.kind {
+            LayerKind::Vector { shapes } => filled(shapes),
+            LayerKind::Frames { cels } => cels.iter().any(|c| Part::ALL.iter().any(|p| filled(c.part(*p)))),
+            _ => false,
+        };
         text |= matches!(l.kind, LayerKind::Text(_));
         controllers |=
             matches!(&l.kind, LayerKind::Bone { skeleton, .. } if !skeleton.controllers.is_empty());
@@ -94,6 +107,9 @@ pub fn required_features(doc: &Document) -> Vec<String> {
     }
     if compositing {
         features.push(FEATURE_COMPOSITING.to_owned());
+    }
+    if gradient {
+        features.push(FEATURE_GRADIENT.to_owned());
     }
     features
 }
@@ -1752,6 +1768,60 @@ mod tests {
             let text = fs::read_to_string(entry.unwrap().path()).unwrap();
             assert!(!text.contains("composite"), "{text}");
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A gradient fill comes back whole, asks for its feature, and stops
+    /// asking for it once the shape is one colour again.
+    #[test]
+    fn gradients_round_trip_and_the_project_requires_the_feature() {
+        use fanimate_core::{Gradient, GradientKind, GradientStop, LayerKind, Spread, Vec2};
+        let dir = temp_dir("gradient");
+        let mut g = Gradient::new(
+            GradientKind::Radial,
+            Vec2::new(0.5, 0.25),
+            Vec2::new(1.1, 0.25),
+            Vec2::new(0.4, 0.9),
+            vec![
+                GradientStop {
+                    at: 0.0,
+                    color: Color::rgb(0.123, 0.5, 0.9),
+                },
+                GradientStop {
+                    at: 0.7,
+                    color: Color::rgba(1.0, 0.2, 0.0, 0.3),
+                },
+            ],
+        );
+        g.focus = Some(Vec2::new(0.6, 0.3));
+        g.spread = Spread::Reflect;
+        let mut doc = samples::hello();
+        let mut shape = Shape::new(
+            "s",
+            fanimate_core::Path::circle(Vec2::ZERO, 9.0),
+            Default::default(),
+        );
+        shape.set_gradient(Some(g.clone()));
+        let mut cel = fanimate_core::Cel::new(1);
+        cel.part_mut(Part::Colour).push(shape);
+        let layer = doc.new_layer("drawn", LayerKind::Frames { cels: vec![cel] });
+        doc.layers.push(layer);
+        assert_eq!(required_features(&doc), [FEATURE_GRADIENT]);
+        let path = dir.join("g.fnm");
+        save(&doc, &path).unwrap();
+        let (mut loaded, report) = load(&path).unwrap();
+        assert!(report.is_clean(), "{report}");
+        let LayerKind::Frames { cels } = &mut loaded.layers.last_mut().unwrap().kind else {
+            panic!("a frame-by-frame layer")
+        };
+        let back = &mut cels[0].part_mut(Part::Colour)[0];
+        assert_eq!(
+            back.gradient(),
+            Some(&g),
+            "the stand-in colour still matches after saving"
+        );
+        back.style.fill = Some(Color::BLACK);
+        assert!(required_features(&loaded).is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -63,7 +63,8 @@ impl Link {
         self.publish_to(&path)
     }
 
-    fn publish_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+    /// Write it to a file of its own, for one program told where it is.
+    pub fn publish_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -86,7 +87,8 @@ impl Link {
         }
     }
 
-    fn retire_from(&self, path: &std::path::Path) {
+    /// Remove a file written with [`Link::publish_to`], if it is still this link's.
+    pub fn retire_from(&self, path: &std::path::Path) {
         if Self::read_from(path).is_some_and(|l| l == *self) {
             let _ = std::fs::remove_file(path);
         }

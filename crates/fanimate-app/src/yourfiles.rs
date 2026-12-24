@@ -104,14 +104,16 @@ fn found_at(path: PathBuf) -> Found {
 /// "Edited 2 days ago", or the date once it is a week back; nothing when the
 /// time is not known.
 pub fn edited(modified: Option<SystemTime>, now: SystemTime) -> String {
-    let Some(modified) = modified else {
-        return String::new();
-    };
+    modified.map_or_else(String::new, |modified| format!("Edited {}", when(modified, now)))
+}
+
+/// "2 days ago", or the date once it is a week back.
+pub fn when(modified: SystemTime, now: SystemTime) -> String {
     // a clock that is behind the file's makes it just now
     let secs = now.duration_since(modified).unwrap_or(Duration::ZERO).as_secs();
-    let ago = |n: u64, unit: &str| format!("Edited {n} {unit}{} ago", if n == 1 { "" } else { "s" });
+    let ago = |n: u64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
     match secs {
-        0..=59 => "Edited just now".to_owned(),
+        0..=59 => "just now".to_owned(),
         60..=3599 => ago(secs / 60, "minute"),
         3600..=86_399 => ago(secs / 3600, "hour"),
         86_400..=604_799 => ago(secs / 86_400, "day"),
@@ -123,7 +125,7 @@ pub fn edited(modified: Option<SystemTime>, now: SystemTime) -> String {
             const MONTHS: [&str; 12] = [
                 "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
             ];
-            format!("Edited {day} {} {year}", MONTHS[(month as usize - 1) % 12])
+            format!("{day} {} {year}", MONTHS[(month as usize - 1) % 12])
         }
     }
 }

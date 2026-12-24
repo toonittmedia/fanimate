@@ -650,13 +650,21 @@ impl Renderer {
     }
 
     /// Draw the mesh's triangles from index `first` to `end`, each with the
-    /// picture the runs say it has.
-    fn draw_range(&self, pass: &mut wgpu::RenderPass<'_>, runs: &[Run], media: &Media, first: u32, end: u32) {
+    /// picture or gradient the runs say it has.
+    pub(super) fn draw_range(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        runs: &[Run],
+        media: &Media,
+        first: u32,
+        end: u32,
+    ) {
         // the picture at an index is the one of the last run that starts at or before it
         let mut next = runs.partition_point(|r| r.first <= first);
         let mut at = first;
         while at < end {
-            let current = next.checked_sub(1).map(|i| &runs[i]);
+            let index = next.checked_sub(1);
+            let current = index.map(|i| &runs[i]);
             let until = runs.get(next).map_or(end, |r| r.first).min(end);
             let group = match current.and_then(|r| r.media.as_deref()) {
                 None => &self.white,
@@ -666,7 +674,9 @@ impl Renderer {
                 },
             };
             if until > at {
+                let ramp = index.and_then(|i| self.ramp_of_run.get(i)).copied().unwrap_or(0);
                 pass.set_bind_group(1, group, &[]);
+                pass.set_bind_group(2, &self.ramp_group, &[ramp * super::RAMP_STRIDE as u32]);
                 pass.draw_indexed(at..until, 0, 0..1);
             }
             at = until;

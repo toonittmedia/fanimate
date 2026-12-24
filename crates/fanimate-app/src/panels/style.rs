@@ -6,11 +6,12 @@
 
 use eframe::egui::{self, RichText};
 use fanimate_core::Stroke;
-use fanimate_editor::{Action, StatusKind, Tool};
+use fanimate_editor::{Action, SelectMode, StatusKind, Tool};
 
 use crate::app::Shell;
 use crate::icons::{self, Icon};
 use crate::menus;
+use crate::panels::gradient;
 use crate::panels::properties::{begin_edit, end_edits, from_color32, to_color32};
 
 /// Payload while dragging a shape row: its index in the shapes list.
@@ -19,6 +20,7 @@ struct DraggedShape(usize);
 
 pub fn show(ui: &mut egui::Ui, shell: &mut Shell) {
     ui.add_space(4.0);
+    chosen_fill(ui, shell);
     new_artwork(ui, shell);
     ui.separator();
     palette(ui, shell);
@@ -508,7 +510,6 @@ fn shape_name(
     shape: &fanimate_core::Shape,
     selected: bool,
 ) {
-    use fanimate_editor::SelectMode;
     let p = shell.palette;
     let visible = shape.visible;
     let eye = if visible { Icon::Eye } else { Icon::EyeClosed };
@@ -594,6 +595,35 @@ fn shape_name(
         menus::item(ui, shell, Action::DuplicateShapes);
         menus::item(ui, shell, Action::DeleteShapes);
     });
+}
+
+/// The fill of the shapes that are picked, or of the layer's only shape. It
+/// comes first in the panel, so it is in view as soon as a shape is picked.
+fn chosen_fill(ui: &mut egui::Ui, shell: &mut Shell) {
+    let Some(id) = shell.editor.primary() else {
+        return;
+    };
+    let Some(shapes) = shell.editor.layer_shapes(id).cloned() else {
+        return;
+    };
+    let mut picked: Vec<usize> = shell
+        .editor
+        .points
+        .iter()
+        .filter(|r| r.layer == id && shapes.get(r.shape).is_some_and(|s| s.visible))
+        .map(|r| r.shape)
+        .collect();
+    picked.sort_unstable();
+    picked.dedup();
+    if picked.is_empty() && shapes.len() == 1 {
+        picked.push(0);
+    }
+    if picked.is_empty() {
+        return;
+    }
+    gradient::show(ui, shell, id, &shapes, &picked);
+    end_edits(ui, shell);
+    ui.separator();
 }
 
 fn selected_shapes(ui: &mut egui::Ui, shell: &mut Shell) {
@@ -717,11 +747,17 @@ fn selected_shapes(ui: &mut egui::Ui, shell: &mut Shell) {
                 shape_name(ui, shell, id, i, shape, selected.contains(&i));
 
                 // Fill colour
-                let mut fill = style.fill.map(to_color32).unwrap_or(egui::Color32::TRANSPARENT);
-                let r = crate::colour_pick::colour_button(ui, &mut fill);
-                if r.changed() {
-                    style.fill = Some(from_color32(fill));
-                    edited = Some((i, style, r));
+                if let Some(g) = shape.gradient() {
+                    if gradient::swatch(ui, g).clicked() {
+                        gradient::open(ui.ctx(), shell, id, i);
+                    }
+                } else {
+                    let mut fill = style.fill.map(to_color32).unwrap_or(egui::Color32::TRANSPARENT);
+                    let r = crate::colour_pick::colour_button(ui, &mut fill);
+                    if r.changed() {
+                        style.fill = Some(from_color32(fill));
+                        edited = Some((i, style, r));
+                    }
                 }
 
                 // Stroke colour

@@ -42,7 +42,9 @@ pub fn colours_used(doc: &Document) -> Vec<PaletteEntry> {
         note(doc.background);
     }
     let mut shapes = |shape: &Shape| {
-        if let Some(c) = shape.style.fill {
+        if let Some(g) = shape.gradient() {
+            g.stops.iter().for_each(|s| note(s.color));
+        } else if let Some(c) = shape.style.fill {
             note(c);
         }
         if let Some(s) = shape.style.stroke {
@@ -91,7 +93,11 @@ pub fn replace_colour(doc: &mut Document, from: Color, to: Color) -> usize {
         swap(&mut doc.background);
     }
     let mut shapes = |shape: &mut Shape| {
-        if let Some(c) = &mut shape.style.fill {
+        if let Some(mut g) = shape.gradient().cloned() {
+            g.stops.iter_mut().for_each(|s| swap(&mut s.color));
+            g.settle();
+            shape.set_gradient(Some(g));
+        } else if let Some(c) = &mut shape.style.fill {
             swap(c);
         }
         if let Some(s) = &mut shape.style.stroke {

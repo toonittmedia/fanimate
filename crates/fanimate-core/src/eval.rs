@@ -677,6 +677,7 @@ fn deform(shape: &mut Shape, skins: &[Affine2], weights: &[Vec<(usize, f32)>], r
         .iter()
         .map(|w| inv * crate::bones::blend(skins, w) * rel)
         .collect();
+    let rest = shape.gradient().and_then(|_| shape.path.tight_box());
     let mut point = 0;
     let mut prev: Option<usize> = None;
     for cmd in &mut shape.path.cmds {
@@ -700,6 +701,15 @@ fn deform(shape: &mut Shape, skins: &[Affine2], weights: &[Vec<(usize, f32)>], r
         }
     }
     shape.skin = None;
+    // a gradient turns with the bones, by their movement averaged over the points
+    if let (Some(rest), Some(now), Some(g)) = (rest, shape.path.tight_box(), &mut shape.gradient_fill) {
+        let share = 1.0 / moves.len().max(1) as f32;
+        let sum = moves.iter().fold([0.0f32; 6], |sum, m| {
+            let m = m.to_cols_array();
+            std::array::from_fn(|i| sum[i] + m[i] * share)
+        });
+        *g = g.carried(Affine2::from_cols_array(&sum), rest, now);
+    }
 }
 
 /// `shape` as it is on `frame`. Only shapes with point keys are copied, so
@@ -731,6 +741,7 @@ fn at_frame(shape: &Shape, frame: f32) -> Cow<'_, Shape> {
         trim: shape.trim_at(frame),
         trim_keys: Vec::new(),
         hidden_edge_flags: shape.hidden_edge_flags.clone(),
+        gradient_fill: shape.gradient().cloned(),
     })
 }
 

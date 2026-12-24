@@ -11,6 +11,7 @@ use std::fmt::Write;
 use fanimate_core::eval::{DrawItem, Evaluator};
 use fanimate_core::{Affine2, Color, Document, Path, PathCmd, Vec2, camera_at};
 
+use crate::gradient::{Defs, Fill, fill_of};
 use crate::report::Report;
 
 /// The most elements one frame may write, so a damaged project cannot ask for
@@ -55,6 +56,7 @@ pub fn frame(doc: &Document, frame: f32) -> (String, Report) {
         let _ = writeln!(out, "<path d=\"{d}\"{}/>", paint("fill", doc.background, 1.0));
     }
     let mut written = 0;
+    let mut defs = Defs::default();
     for item in &items {
         if item.image.is_some() {
             report.add("pictures left out");
@@ -64,16 +66,17 @@ pub fn frame(doc: &Document, frame: f32) -> (String, Report) {
             report.add("shapes past the limit left out");
             continue;
         }
-        if shape(&mut out, item, &mut report) {
+        if shape(&mut out, item, &mut defs, &mut report) {
             written += 1;
         }
     }
+    out.push_str(&defs.element());
     out.push_str("</svg>\n");
     (out, report)
 }
 
 /// Write one shape. Returns whether it wrote anything.
-fn shape(out: &mut String, item: &DrawItem<'_>, report: &mut Report) -> bool {
+fn shape(out: &mut String, item: &DrawItem<'_>, defs: &mut Defs, report: &mut Report) -> bool {
     let style = item.shape.style;
     if style.fill.is_none() && style.stroke.is_none() {
         return false;
@@ -85,19 +88,27 @@ fn shape(out: &mut String, item: &DrawItem<'_>, report: &mut Report) -> bool {
     }
     // the canvas blends in linear light and SVG in sRGB, so a see-through
     // shape looks a little different in other programs
-    let translucent = |c: Color| c.a * item.opacity < 0.999;
-    if style.fill.is_some_and(translucent) || style.stroke.is_some_and(|s| translucent(s.color)) {
+    let fill = fill_of(item);
+    if fill.as_ref().is_some_and(|f| f.is_translucent(item.opacity))
+        || style.stroke.is_some_and(|s| s.color.a * item.opacity < 0.999)
+    {
         report.add("translucent shapes blended in sRGB, so they can look different from the canvas");
     }
     let mut wrote = false;
-    if let Some(fill) = style.fill {
+    if let Some(fill) = fill {
         let d = path_data(&item.shape.path, t);
         if !d.is_empty() {
-            let _ = writeln!(
-                out,
-                "<path d=\"{d}\"{} fill-rule=\"nonzero\"/>",
-                paint("fill", fill, item.opacity)
-            );
+            let fill = match fill {
+                Fill::Color(c) => paint("fill", c, item.opacity),
+                Fill::Gradient(g, m) => {
+                    let mut s = format!(" fill=\"{}\"", defs.add(g, m));
+                    if item.opacity < 0.999 {
+                        let _ = write!(s, " fill-opacity=\"{}\"", num(item.opacity.max(0.0)));
+                    }
+                    s
+                }
+            };
+            let _ = writeln!(out, "<path d=\"{d}\"{fill} fill-rule=\"nonzero\"/>");
             wrote = true;
         }
     }

@@ -2,37 +2,49 @@
 //! a panel beside the canvas, and the local socket other agents (Claude Code,
 //! Codex, Antigravity) use to do the same.
 //!
-//! Everything funnels into one place. The Assistant's model runs on a thread
-//! (`worker.rs`), a program on this computer connects to the socket
-//! (`host.rs`), and both hand their requests to the UI thread as [`Job`]s.
+//! Everything funnels into one place. The Assistant is an agent installed on
+//! this computer (`agents.rs`) or a model reached with a key, which runs on a
+//! thread (`worker.rs`); other programs connect to the socket (`host.rs`). All
+//! of them hand their requests to the UI thread as [`Job`]s.
 //! [`pump`] runs them each frame through `fanimate_api::rpc` on the live
 //! editor, so every call is a transaction (one undo step), is checked against
 //! the same permissions a script gets, and labels what it creates as made by
 //! a tool in the file. Nothing here edits a project from another thread.
 
+mod agents;
+mod chats;
 mod host;
 mod keys;
+mod look;
+mod message;
 mod settings;
 mod worker;
 
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 use eframe::egui;
+use fanimate_agent::cli::{AgentKind, StepState};
 use fanimate_agent::describe::{self, Step};
 use fanimate_agent::prompt::Context;
-use fanimate_agent::provider::{Message, ProviderError};
+use fanimate_agent::provider::{self, ProviderError};
 use fanimate_agent::{agent, tools};
 use fanimate_api::{Api, Permission, Permissions, rpc};
 use fanimate_core::{LayerId, Provenance};
 use fanimate_editor::Editor;
+use fanimate_export::snapshot;
 use serde_json::{Value, json};
 
+pub use agents::{Question, StepKind, StepRow, Work, length};
+pub use chats::{Chat, Chats};
 pub use host::{Job, Origin};
 pub use keys::{Keys, Source};
-pub use settings::{AiSettings, ProviderKind};
+pub use message::{Attached, Choice, From, Message};
+pub use settings::{AiSettings, Engine, ProviderKind};
 
 use crate::app::Shell;
+use crate::markdown;
 
 /// Ollama's address for the OpenAI-style API, the default for the other provider.
 pub const OLLAMA_URL: &str = "http://localhost:11434/v1";
@@ -40,9 +52,15 @@ pub const OLLAMA_URL: &str = "http://localhost:11434/v1";
 /// One thing in the transcript.
 pub enum Entry {
     /// What the user asked.
-    You(String),
+    You(Said),
     /// What the model said.
-    Reply(String),
+    Reply(Reply),
+    /// How long the answer below took; the rows of its work fold under it.
+    Work(Work),
+    /// A row of the work: a thought, a look, or a step outside Fanimate.
+    Step(StepRow),
+    /// What an agent wants to do and may not do by itself.
+    Ask(Question),
     /// What was changed, with a way to take it back.
     Changes(Changes),
     /// A note from Fanimate (stopped, out of steps).
@@ -51,25 +69,114 @@ pub enum Entry {
     Problem(String),
 }
 
+/// What the user asked, and the pictures that went with it.
+#[derive(Default)]
+pub struct Said {
+    pub text: String,
+    pub pictures: Vec<egui::TextureHandle>,
+    /// Pictures of an earlier conversation, which are not kept.
+    pub lost: usize,
+}
+
+/// A picture for a row, by the row's id; none when it could not be drawn.
+type Thumb = (String, Option<egui::ColorImage>);
+
+/// Before and after pictures, for the card with this id.
+type ForCard = (u32, look::Compared);
+
+/// What the model said, with its layout, which is made again only when more
+/// of it arrives.
+#[derive(Default)]
+pub struct Reply {
+    pub text: String,
+    pub blocks: Vec<markdown::Block>,
+}
+
+/// What a card calls a program that is not the Assistant.
+const PROGRAM: &str = "Another program";
+
 /// The changes one request made, as one card.
 pub struct Changes {
-    /// "Assistant" or "Another program".
-    pub who: &'static str,
+    /// The agent, "Assistant" or "Another program".
+    pub who: String,
     pub lines: Vec<String>,
     /// The layers they were about, to select.
     pub layers: Vec<u32>,
-    /// The first frame they were about, to go to.
-    pub frame: Option<i32>,
+    /// The frames they were about.
+    pub frames: Vec<i32>,
     /// The history state before the first change and after the last, so the
     /// whole card is one Undo.
     pub before: usize,
     pub after: usize,
+    /// The step that led to `after` (`History::mark`): the card can be undone
+    /// only while that is the last thing that happened to the project.
+    pub mark: u64,
     pub undone: bool,
+    /// The user looked at it and wants it.
+    pub kept: bool,
+    /// Whether every line shows, in a long card.
+    pub open: bool,
+    /// From an earlier conversation: only to read.
+    pub past: bool,
+    /// Set once the pictures are asked for.
+    id: Option<u32>,
+    /// A frame that changed, before and after.
+    pub pictures: Option<Pictures>,
+}
+
+impl Changes {
+    /// The changes of an earlier conversation.
+    fn past(who: String, lines: Vec<String>, undone: bool, kept: bool) -> Self {
+        Self {
+            who,
+            lines,
+            layers: Vec::new(),
+            frames: Vec::new(),
+            before: 0,
+            after: 0,
+            mark: u64::MAX,
+            undone,
+            kept,
+            open: false,
+            past: true,
+            id: Some(0),
+            pictures: None,
+        }
+    }
+}
+
+pub struct Pictures {
+    pub frame: i32,
+    pub before: egui::TextureHandle,
+    pub after: egui::TextureHandle,
 }
 
 pub struct Assistant {
     pub entries: Vec<Entry>,
-    pub input: String,
+    /// The message being written.
+    pub draft: Message,
+    /// Pictures being read for it.
+    adding: Vec<Receiver<message::Read>>,
+    /// Why a picture could not be added.
+    pub add_error: Option<String>,
+    /// Where a list of layers was closed with Esc: the byte its `@` is at.
+    pub list_closed: Option<usize>,
+    /// The row of that list the arrow keys are on.
+    pub list_row: usize,
+    /// Whether the V key's press was seen, or what it pasted (see the panel).
+    pub v_seen: bool,
+    /// Where the panel was on the last frame it was drawn, to drop pictures on.
+    pub place: Option<egui::Rect>,
+    /// Earlier conversations.
+    pub chats: Chats,
+    /// Whether their list shows.
+    pub chats_open: bool,
+    /// The one that is asked about before it is deleted.
+    pub deleting: Option<String>,
+    /// The saved chat this conversation is, once it is saved.
+    chat: Option<String>,
+    /// How much had happened when it was last written down.
+    kept_at: usize,
     /// Put the cursor in the message box on the next frame.
     pub focus_input: bool,
     pub settings_open: bool,
@@ -80,8 +187,24 @@ pub struct Assistant {
     pub key_message: Option<String>,
     /// Scroll the transcript to its end on the next frame.
     pub scroll_to_end: bool,
+    /// Messages written while one is being worked on, sent in turn.
+    pub queued: Vec<Message>,
+    /// The agents on this computer.
+    pub installed: agents::Installed,
+    agent: Option<agents::Running>,
+    thread: Option<agents::Thread>,
+    /// Whether the last entry is a reply that more may be added to.
+    speaking: bool,
+    /// Whether the agent was started for the message being typed.
+    warmed: bool,
+    painter: look::Painter,
+    /// Small pictures from the painter, for the rows that asked for them.
+    thumbs: (Sender<Thumb>, Receiver<Thumb>),
+    looks: u32,
+    /// Before and after pictures from the painter, by the card's id.
+    compared: (Sender<ForCard>, Receiver<ForCard>),
     /// The conversation the model has seen.
-    history: Vec<Message>,
+    history: Vec<provider::Message>,
     run: Option<worker::Run>,
     working: Option<String>,
     jobs_tx: Sender<Job>,
@@ -96,12 +219,33 @@ impl Default for Assistant {
         let (jobs_tx, jobs_rx) = mpsc::channel();
         Self {
             entries: Vec::new(),
-            input: String::new(),
+            draft: Message::default(),
+            adding: Vec::new(),
+            add_error: None,
+            list_closed: None,
+            list_row: 0,
+            v_seen: false,
+            place: None,
+            chats: Chats::default(),
+            chats_open: false,
+            deleting: None,
+            chat: None,
+            kept_at: 0,
             focus_input: false,
             settings_open: false,
             key_draft: String::new(),
             key_message: None,
             scroll_to_end: false,
+            queued: Vec::new(),
+            installed: Default::default(),
+            agent: None,
+            thread: None,
+            speaking: false,
+            warmed: false,
+            painter: Default::default(),
+            thumbs: mpsc::channel(),
+            looks: 0,
+            compared: mpsc::channel(),
             history: Vec::new(),
             run: None,
             working: None,
@@ -115,17 +259,15 @@ impl Default for Assistant {
 
 impl Assistant {
     pub fn running(&self) -> bool {
-        self.run.is_some()
+        self.run.is_some() || self.agent.as_ref().is_some_and(|a| a.busy)
     }
 
     /// What it is doing now, for the line under the transcript.
     pub fn working(&self) -> Option<&str> {
+        if self.asking() {
+            return Some("Waiting for your answer");
+        }
         self.working.as_deref()
-    }
-
-    /// Whether other programs can connect now.
-    pub fn linked(&self) -> bool {
-        self.host.is_some()
     }
 
     /// Stop the message being worked on. Changes already made stay (and can
@@ -134,41 +276,153 @@ impl Assistant {
         if let Some(run) = &self.run {
             run.cancel.store(true, Ordering::Relaxed);
         }
+        self.queued.clear();
+        self.stop_agent();
+    }
+
+    /// End the agent at once, keeping the transcript.
+    fn clear_agent(&mut self) {
+        self.agent = None;
+        self.queued.clear();
+        self.speaking = false;
+        self.working = None;
     }
 
     /// Start the conversation over.
     pub fn clear(&mut self) {
         self.stop();
+        self.agent = None;
+        // a model that was told to stop has nothing to add to the next conversation
+        self.run = None;
+        self.thread = None;
+        self.speaking = false;
+        self.working = None;
         self.entries.clear();
         self.history.clear();
+        self.chat = None;
+        self.kept_at = 0;
+    }
+
+    /// Whether this conversation is the saved chat with this id.
+    pub fn is_chat(&self, id: &str) -> bool {
+        self.chat.as_deref() == Some(id)
+    }
+
+    /// Read pictures into the message being written.
+    pub fn add_pictures(&mut self, ctx: &egui::Context, from: From) {
+        self.add_error = None;
+        let Some(base) = crate::data::dir() else {
+            self.add_error = Some("There is no folder for the Assistant's files on this computer.".into());
+            return;
+        };
+        let folder: PathBuf = base.join("assistant").join("pictures");
+        self.adding.push(message::load(ctx, from, folder));
+    }
+
+    /// Whether a picture is still being read.
+    pub fn adding(&self) -> bool {
+        !self.adding.is_empty()
+    }
+
+    fn take_pictures(&mut self, ctx: &egui::Context) {
+        let mut read = Vec::new();
+        self.adding.retain(|from| match from.try_recv() {
+            Ok(pictures) => {
+                read.extend(pictures);
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => false,
+        });
+        for picture in read {
+            match picture {
+                Ok(_) if self.draft.pictures.len() >= message::MOST => {
+                    self.add_error = Some(format!("A message takes {} pictures at most.", message::MOST));
+                }
+                Ok(picture) => {
+                    let small = ctx.load_texture(
+                        picture.file.path.to_string_lossy(),
+                        picture.small,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.draft.pictures.push(Attached {
+                        file: picture.file,
+                        small,
+                    });
+                }
+                Err(why) => self.add_error = Some(why),
+            }
+        }
+    }
+
+    /// Add to what is being said, or begin a new message.
+    fn say(&mut self, text: &str) {
+        if !self.speaking || !matches!(self.entries.last(), Some(Entry::Reply(_))) {
+            if text.trim().is_empty() {
+                return;
+            }
+            self.entries.push(Entry::Reply(Reply::default()));
+            self.speaking = true;
+        }
+        if let Some(Entry::Reply(reply)) = self.entries.last_mut() {
+            reply.text.push_str(text);
+            reply.blocks = markdown::parse(&reply.text);
+        }
+        self.scroll_to_end = true;
     }
 
     /// Note a change in the transcript, joining the card before it when it
-    /// continues it (the same asker, nothing in between, not undone).
+    /// continues it: the same message's work, or for another program the last
+    /// thing in the list. A card never joins past an edit by the user.
     fn note(&mut self, origin: Origin, change: Change) {
         let who = match origin {
             Origin::Assistant => "Assistant",
-            Origin::Program => "Another program",
+            Origin::Agent(kind) => kind.label(),
+            Origin::Program => PROGRAM,
         };
-        if let Some(Entry::Changes(card)) = self.entries.last_mut()
-            && card.who == who
-            && !card.undone
-            && card.after == change.before
+        let joins = |card: &Changes| {
+            card.who == who && !card.undone && !card.kept && card.after == change.before && card.id.is_none()
+        };
+        let mine = origin != Origin::Program;
+        let at = self
+            .entries
+            .iter()
+            .enumerate()
+            .rev()
+            .take(if mine { usize::MAX } else { 1 })
+            .take_while(|(_, e)| !matches!(e, Entry::Work(_)))
+            .find_map(|(i, e)| matches!(e, Entry::Changes(card) if joins(card)).then_some(i));
+        self.speaking = false;
+        if let Some(at) = at {
+            // it stays under the work, not between two of its rows
+            let card = self.entries.remove(at);
+            self.entries.push(card);
+        }
+        if at.is_some()
+            && let Some(Entry::Changes(card)) = self.entries.last_mut()
         {
             card.lines.push(change.step.text);
             card.after = change.after;
+            card.mark = change.mark;
             card.layers
                 .extend(change.step.layer.filter(|id| !card.layers.contains(id)));
-            card.frame = card.frame.or(change.step.frame);
+            card.frames
+                .extend(change.step.frame.filter(|f| !card.frames.contains(f)));
         } else {
             self.entries.push(Entry::Changes(Changes {
-                who,
+                who: who.to_owned(),
                 lines: vec![change.step.text],
                 layers: change.step.layer.into_iter().collect(),
-                frame: change.step.frame,
+                frames: change.step.frame.into_iter().collect(),
                 before: change.before,
                 after: change.after,
+                mark: change.mark,
                 undone: false,
+                kept: false,
+                open: false,
+                past: false,
+                id: None,
+                pictures: None,
             }));
         }
         self.scroll_to_end = true;
@@ -180,6 +434,7 @@ pub struct Change {
     pub step: Step,
     pub before: usize,
     pub after: usize,
+    pub mark: u64,
 }
 
 /// What running a request did.
@@ -200,10 +455,10 @@ fn refusal(request: &Value, code: &str, message: &str) -> Option<String> {
 /// The record put on every layer a request creates.
 fn stamp(origin: Origin, model: &str) -> Provenance {
     let mut record = Provenance::new(match origin {
-        Origin::Assistant => "assistant",
+        Origin::Assistant | Origin::Agent(_) => "assistant",
         Origin::Program => "external-agent",
     });
-    if origin == Origin::Assistant {
+    if origin != Origin::Program {
         record.model = model.chars().take(200).collect();
     }
     record.version = env!("CARGO_PKG_VERSION").to_owned();
@@ -226,6 +481,12 @@ pub fn run_request(editor: &mut Editor, line: &str, origin: Origin, model: &str)
     if edits && editor.playing {
         editor.playing = false;
     }
+    // a deleted layer has no name afterwards
+    let gone = (method == "delete_layer")
+        .then(|| params["id"].as_u64())
+        .flatten()
+        .and_then(|id| editor.doc.find(LayerId(id as u32)))
+        .map(|l| l.name.clone());
     let before = editor.history.cursor();
     let permissions = Permissions::NONE.with(Permission::Read).with(Permission::Edit);
     let answer = rpc::handle_line_as(
@@ -240,9 +501,14 @@ pub fn run_request(editor: &mut Editor, line: &str, origin: Origin, model: &str)
             let result = reply.get("result")?;
             let doc = &editor.doc;
             let step = describe::step(&method, &params, result, &|id| {
-                doc.find(LayerId(id)).map(|l| l.name.clone())
+                doc.find(LayerId(id)).map(|l| l.name.clone()).or(gone.clone())
             })?;
-            Some(Change { step, before, after })
+            Some(Change {
+                step,
+                before,
+                after,
+                mark: editor.history.mark(),
+            })
         })
         .flatten();
     Ran { answer, change }
@@ -319,34 +585,172 @@ fn prepare(shell: &Shell) -> Result<worker::Config, String> {
     })
 }
 
-/// Send what is in the message box.
+/// What answers in the panel now.
+pub fn engine(shell: &Shell) -> Engine {
+    shell.ai.engine(&shell.assistant.installed.kinds())
+}
+
+/// The model named in the record of what the Assistant makes.
+fn model_label(shell: &Shell, origin: Origin) -> String {
+    match origin {
+        Origin::Agent(kind) => match shell.ai.agent_model(kind) {
+            Some(model) => format!("{} {model}", kind.label()),
+            None => kind.label().to_owned(),
+        },
+        _ => shell.ai.model().to_owned(),
+    }
+}
+
+/// Get the agent ready while the person is still typing, so the first answer
+/// does not wait for it to start. What goes wrong is told when they send.
+pub fn warm_up(ctx: &egui::Context, shell: &mut Shell) {
+    if let Engine::Agent(kind) = engine(shell)
+        && !shell.assistant.running()
+        && !shell.assistant.warmed
+        && unavailable(shell).is_none()
+        && !shell.docs.home_front()
+    {
+        shell.assistant.warmed = true;
+        let _ = agents::ready(ctx, shell, kind);
+    }
+}
+
+/// What a message says to the model: where the user is, what was said before
+/// it joined, the layers named, and the user's own words.
+fn words(shell: &Shell, message: &Message, recap: &str) -> String {
+    let mut parts = vec![context(shell).to_text()];
+    if message.text.contains('@') {
+        let layers = message::layers(&shell.editor.doc);
+        let named = message::named(&message.text, &layers, &message.picked);
+        parts.extend(message::named_text(&named));
+    }
+    if !recap.is_empty() {
+        parts.push(format!(
+            "This conversation began before you joined it. So far:\n{recap}"
+        ));
+    }
+    match message.pictures.len() {
+        0 => {}
+        1 => parts.push("The user attached a picture, to look at and not to import.".to_owned()),
+        n => parts.push(format!(
+            "The user attached {n} pictures, to look at and not to import."
+        )),
+    }
+    if !message.text.trim().is_empty() {
+        parts.push(message.text.trim().to_owned());
+    }
+    parts.join("\n\n")
+}
+
+/// Send what is in the message box, or keep it until the message being worked
+/// on is done.
 pub fn send(ctx: &egui::Context, shell: &mut Shell) {
-    let text = shell.assistant.input.trim().to_owned();
-    if text.is_empty() || shell.assistant.run.is_some() {
+    let a = &mut shell.assistant;
+    if a.draft.is_empty() || a.adding() {
         return;
     }
-    let config = match prepare(shell) {
-        Ok(config) => config,
-        Err(why) => {
-            shell.assistant.entries.push(Entry::Notice(why));
-            shell.assistant.scroll_to_end = true;
-            return;
-        }
+    a.add_error = None;
+    a.scroll_to_end = true;
+    let message = std::mem::take(&mut a.draft);
+    if a.running() {
+        a.queued.push(message);
+    } else if let Err(message) = deliver(ctx, shell, message) {
+        shell.assistant.draft = message;
+    }
+}
+
+/// Give a message to what answers. One that cannot be sent comes back, and
+/// the transcript says why.
+fn deliver(ctx: &egui::Context, shell: &mut Shell, message: Message) -> Result<(), Message> {
+    let sent = match engine(shell) {
+        Engine::Agent(kind) => send_to_agent(ctx, shell, kind, &message),
+        Engine::Key => send_with_key(ctx, shell, &message),
     };
-    let prompt = format!("{}\n\n{}", context(shell).to_text(), text);
-    shell.assistant.input.clear();
-    shell.assistant.entries.push(Entry::You(text));
     shell.assistant.scroll_to_end = true;
+    if let Err(why) = sent {
+        shell.assistant.entries.push(Entry::Notice(why));
+        return Err(message);
+    }
     shell.editor.playing = false;
+    let a = &mut shell.assistant;
+    a.chats_open = false;
+    a.entries.push(Entry::You(Said {
+        text: message.text.trim().to_owned(),
+        pictures: message.pictures.into_iter().map(|p| p.small).collect(),
+        lost: 0,
+    }));
+    a.begin_work();
+    Ok(())
+}
+
+fn send_with_key(ctx: &egui::Context, shell: &mut Shell, message: &Message) -> Result<(), String> {
+    let config = prepare(shell)?;
+    // a chat that was opened again, or that an agent began, is new to this model
+    let recap = if shell.assistant.history.is_empty() {
+        shell.assistant.recap()
+    } else {
+        String::new()
+    };
+    let pictures = message.pictures.iter().map(|p| {
+        provider::Block::Picture(fanimate_agent::mcp::Picture {
+            mime: p.file.mime.clone(),
+            data: p.file.data.clone(),
+        })
+    });
+    let blocks = pictures
+        .chain([provider::Block::Text(words(shell, message, &recap))])
+        .collect();
     let history = std::mem::take(&mut shell.assistant.history);
     shell.assistant.run = Some(worker::start(
         ctx.clone(),
         config,
         history,
-        prompt,
+        provider::Message {
+            role: provider::Role::User,
+            blocks,
+        },
         shell.assistant.jobs_tx.clone(),
     ));
     shell.assistant.working = Some("Thinking".to_owned());
+    Ok(())
+}
+
+fn send_to_agent(
+    ctx: &egui::Context,
+    shell: &mut Shell,
+    kind: AgentKind,
+    message: &Message,
+) -> Result<(), String> {
+    if let Some(why) = unavailable(shell) {
+        return Err(why);
+    }
+    if shell.docs.home_front() {
+        return Err("Open or create a project first.".to_owned());
+    }
+    shell.assistant.warmed = false;
+    agents::send(ctx, shell, kind, message)
+}
+
+/// The layers to offer for the name being typed at the cursor, and where its
+/// `@` is. With nothing typed yet, the selected layers come first.
+pub fn offered(shell: &Shell, cursor: usize) -> Option<(usize, Vec<message::Choice>)> {
+    let draft = &shell.assistant.draft;
+    let (at, typed) = message::being_named(&draft.text, cursor, &draft.picked)?;
+    let mut found = message::matching(&typed, &message::layers(&shell.editor.doc));
+    if typed.is_empty() {
+        found.sort_by_key(|l| !shell.editor.selection.contains(&LayerId(l.id)));
+    }
+    (!found.is_empty()).then_some((at, found))
+}
+
+/// Pictures dropped on the panel. True when the panel took them.
+pub fn dropped(ctx: &egui::Context, shell: &mut Shell, files: &[PathBuf]) -> bool {
+    if unavailable(shell).is_some() || !files.iter().all(|f| message::is_picture(f)) {
+        return false;
+    }
+    shell.assistant.add_pictures(ctx, From::Files(files.to_vec()));
+    shell.assistant.focus_input = true;
+    true
 }
 
 /// What the status line says while a tool runs.
@@ -372,12 +776,14 @@ fn poll_run(shell: &mut Shell) {
         match event {
             worker::Event::Working(tool) => a.working = Some(working_label(&tool).to_owned()),
             worker::Event::Said(words) => {
-                a.entries.push(Entry::Reply(words));
-                a.scroll_to_end = true;
+                a.speaking = false;
+                a.say(&words);
+                a.speaking = false;
             }
             worker::Event::Done(result, history) => {
                 a.run = None;
                 a.working = None;
+                a.end_work();
                 a.history = history;
                 a.scroll_to_end = true;
                 match result {
@@ -424,6 +830,37 @@ fn explain(error: &ProviderError) -> String {
 /// Run the requests that arrived, and start or stop the socket. Called once a frame.
 pub fn pump(ctx: &egui::Context, shell: &mut Shell) {
     poll_run(shell);
+    agents::poll(ctx, shell);
+    take_thumbs(ctx, &mut shell.assistant);
+    take_compared(ctx, &mut shell.assistant);
+    shell.assistant.take_pictures(ctx);
+    if !shell.docs.home_front() {
+        let editor = &shell.editor;
+        shell
+            .assistant
+            .keep_chat(&editor.doc.name, editor.path.as_deref());
+    }
+    compare_cards(ctx, shell);
+    #[cfg(debug_assertions)]
+    say_from_file(ctx, shell);
+    // switched off, or not allowed any more: an agent does not stay running
+    if shell.assistant.agent.is_some() && unavailable(shell).is_some() {
+        shell.assistant.clear_agent();
+    }
+    if !shell.assistant.running() && !shell.assistant.queued.is_empty() {
+        let next = shell.assistant.queued.remove(0);
+        // one that could not be sent goes back in the box, before what is there
+        if let Err(mut unsent) = deliver(ctx, shell, next) {
+            let draft = &mut shell.assistant.draft;
+            if !draft.text.is_empty() {
+                unsent.text.push('\n');
+                unsent.text.push_str(&draft.text);
+            }
+            unsent.pictures.append(&mut draft.pictures);
+            unsent.picked.append(&mut draft.picked);
+            *draft = unsent;
+        }
+    }
     while let Ok(job) = shell.assistant.jobs_rx.try_recv() {
         if job.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
             let request: Value = serde_json::from_str(&job.line).unwrap_or(Value::Null);
@@ -441,17 +878,125 @@ pub fn pump(ctx: &egui::Context, shell: &mut Shell) {
                 "not_found",
                 "No project is open in Fanimate. Open or create one first.",
             )
+        } else if matches!(job.origin, Origin::Agent(_)) && !shell.assistant.agent_may_act() {
+            refusal(&request, "unavailable", "stopped by the user")
+        } else if request["method"] == "render_frame" {
+            look(ctx, shell, &request, job.origin, job.reply);
+            continue;
         } else {
-            let model = shell.ai.model().to_owned();
+            let model = model_label(shell, job.origin);
             let ran = run_request(&mut shell.editor, &job.line, job.origin, &model);
             if let Some(change) = ran.change {
                 shell.assistant.note(job.origin, change);
+            } else if job.origin != Origin::Program
+                && let Some(title) = looked(&shell.editor, &request)
+            {
+                shell.assistant.note_look(title);
             }
             ran.answer
         };
         let _ = job.reply.send(answer);
     }
     sync_host(ctx, shell);
+}
+
+/// Send what is in `assistant/say.txt` of the data folder, once. Developer
+/// builds only: it lets the panel be checked in a window that is not in front
+/// and so gets no typing.
+#[cfg(debug_assertions)]
+fn say_from_file(ctx: &egui::Context, shell: &mut Shell) {
+    if std::env::var_os("FANIMATE_DATA_DIR").is_none() {
+        return;
+    }
+    ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    if let Some(file) = crate::data::dir().map(|dir| dir.join("assistant/say.txt"))
+        && let Ok(text) = std::fs::read_to_string(&file)
+        && std::fs::remove_file(&file).is_ok()
+    {
+        // a first line "+C:/file.png" goes with it as a picture
+        let mut files = Vec::new();
+        let mut words = Vec::new();
+        for line in text.lines() {
+            match line.strip_prefix('+') {
+                Some(file) => files.push(PathBuf::from(file)),
+                None => words.push(line),
+            }
+        }
+        shell.assistant.draft.text = words.join("\n");
+        if files.is_empty() {
+            send(ctx, shell);
+        } else {
+            dropped(ctx, shell, &files);
+        }
+    }
+}
+
+/// The row for a call that only looked, if it is one that worked.
+fn looked(editor: &Editor, request: &Value) -> Option<String> {
+    let method = request["method"].as_str()?;
+    (rpc::required(method) == Some(Permission::Read)).then(|| {
+        describe::looked(method, &request["params"], &|id| {
+            editor.doc.find(LayerId(id)).map(|l| l.name.clone())
+        })
+    })
+}
+
+/// Put the pictures that are drawn in their rows.
+fn take_thumbs(ctx: &egui::Context, a: &mut Assistant) {
+    while let Ok((row, small)) = a.thumbs.1.try_recv() {
+        let texture = small.map(|image| ctx.load_texture(&row, image, egui::TextureOptions::LINEAR));
+        a.show_look(&row, texture);
+    }
+}
+
+/// Answer `render_frame`: the picture is drawn on the painter's thread, which
+/// sends the answer itself.
+fn look(
+    ctx: &egui::Context,
+    shell: &mut Shell,
+    request: &Value,
+    origin: Origin,
+    reply: Sender<Option<String>>,
+) {
+    let id = request.get("id").cloned();
+    let request = request.clone();
+    let doc = &shell.editor.doc;
+    match snapshot::Request::from_params(&request["params"]) {
+        Ok(wanted) => {
+            let current = shell.editor.current_frame();
+            // another program's looks are not part of this conversation
+            let row = (origin != Origin::Program).then(|| {
+                let a = &mut shell.assistant;
+                a.looks += 1;
+                let id = format!("look {}", a.looks);
+                let title = describe::looked("render_frame", &request["params"], &|_| None);
+                a.row(id.clone(), title, StepKind::Look, StepState::Running);
+                (id, a.thumbs.0.clone(), ctx.clone())
+            });
+            shell.assistant.painter.draw(
+                doc.clone(),
+                wanted,
+                current,
+                Box::new(move |picture| {
+                    if let Some((row, thumbs, ctx)) = row {
+                        let small = picture.as_ref().ok().and_then(look::thumbnail);
+                        let _ = thumbs.send((row, small));
+                        ctx.request_repaint();
+                    }
+                    let answer = match picture.and_then(|p| p.to_json()) {
+                        Ok(result) => {
+                            id.map(|id| json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string())
+                        }
+                        Err(why) => refusal(&request, "unavailable", &why),
+                    };
+                    let _ = reply.send(answer);
+                }),
+            );
+        }
+        Err(why) => {
+            let _ = reply.send(refusal(&request, "invalid_argument", &why));
+        }
+    }
 }
 
 /// Open the socket for other programs when it is switched on and AI is
@@ -480,7 +1025,7 @@ pub fn undo_card(shell: &mut Shell, index: usize) {
     let Some(Entry::Changes(card)) = shell.assistant.entries.get_mut(index) else {
         return;
     };
-    if card.undone || shell.editor.history.cursor() != card.after {
+    if card.undone || shell.editor.history.mark() != card.mark {
         return;
     }
     card.undone = true;
@@ -491,7 +1036,97 @@ pub fn undo_card(shell: &mut Shell, index: usize) {
 
 /// Whether a card can still be undone as a whole.
 pub fn card_undoable(shell: &Shell, card: &Changes) -> bool {
-    !card.undone && shell.editor.history.cursor() == card.after
+    !card.undone && shell.editor.history.mark() == card.mark
+}
+
+/// The user is happy with a card: its pictures and buttons go.
+pub fn keep_card(shell: &mut Shell, index: usize) {
+    if let Some(Entry::Changes(card)) = shell.assistant.entries.get_mut(index) {
+        card.kept = true;
+        card.pictures = None;
+    }
+}
+
+/// At most this many frames are compared for a card's pictures.
+const MOST_COMPARED: usize = 5;
+
+/// The frames to look at for a card's pictures: some of those it was about,
+/// spread evenly, and the one on screen. The rest pose is not one people
+/// watch, so frame 0 on screen stands for the first frame.
+fn frames_to_compare(frames: &[i32], current: i32) -> Vec<i32> {
+    let mut sorted = frames.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let most = MOST_COMPARED - 1;
+    let mut out: Vec<i32> = if sorted.len() <= most {
+        sorted
+    } else {
+        (0..most)
+            .map(|i| sorted[i * (sorted.len() - 1) / (most - 1)])
+            .collect()
+    };
+    if !out.contains(&current) {
+        out.push(current);
+    }
+    out
+}
+
+/// Once the work on a message is over, ask for its card's pictures.
+fn compare_cards(ctx: &egui::Context, shell: &mut Shell) {
+    let a = &mut shell.assistant;
+    if a.running() {
+        return;
+    }
+    let editor = &shell.editor;
+    let Some(Entry::Changes(card)) = a.entries.iter_mut().rev().find(|e| {
+        matches!(e, Entry::Changes(c) if c.id.is_none() && !c.undone && !c.kept
+            && c.who != PROGRAM && c.mark == editor.history.mark())
+    }) else {
+        return;
+    };
+    a.looks += 1;
+    let id = a.looks;
+    card.id = Some(id);
+    let Some(before) = editor.history.document_at(card.before, &editor.doc) else {
+        return;
+    };
+    let frames = frames_to_compare(&card.frames, editor.current_frame().max(editor.doc.start));
+    let (done, ctx) = (a.compared.0.clone(), ctx.clone());
+    a.painter.compare(
+        before,
+        editor.doc.clone(),
+        frames,
+        Box::new(move |found| {
+            if let Some(found) = found {
+                let _ = done.send((id, found));
+                ctx.request_repaint();
+            }
+        }),
+    );
+}
+
+/// Put the pictures that are drawn on their cards.
+fn take_compared(ctx: &egui::Context, a: &mut Assistant) {
+    while let Ok((id, found)) = a.compared.1.try_recv() {
+        for entry in &mut a.entries {
+            if let Entry::Changes(card) = entry
+                && card.id == Some(id)
+                && !card.undone
+                && !card.kept
+            {
+                let load = |name: &str, image: egui::ColorImage| {
+                    ctx.load_texture(format!("card {id} {name}"), image, egui::TextureOptions::LINEAR)
+                };
+                card.pictures = Some(Pictures {
+                    frame: found.frame,
+                    before: load("before", found.before.clone()),
+                    after: load("after", found.after.clone()),
+                });
+                a.scroll_to_end = true;
+                break;
+            }
+        }
+    }
 }
 
 /// Select what a card was about and go to its frame.
@@ -499,7 +1134,12 @@ pub fn show_card(shell: &mut Shell, index: usize) {
     let Some(Entry::Changes(card)) = shell.assistant.entries.get(index) else {
         return;
     };
-    let (layers, frame) = (card.layers.clone(), card.frame);
+    let frame = card
+        .pictures
+        .as_ref()
+        .map(|p| p.frame)
+        .or_else(|| card.frames.first().copied());
+    let layers = card.layers.clone();
     for (i, id) in layers.into_iter().enumerate() {
         let id = LayerId(id);
         if shell.editor.doc.find(id).is_some() {
@@ -695,6 +1335,40 @@ mod tests {
         );
         a.note(Origin::Program, three.change.unwrap());
         assert_eq!(a.entries.len(), 3);
+    }
+
+    #[test]
+    fn looking_between_two_changes_keeps_one_card_and_a_new_message_starts_another() {
+        let mut ed = editor();
+        let mut a = Assistant::default();
+        let mut add = |a: &mut Assistant, name: &str| {
+            let ran = run_request(
+                &mut ed,
+                &request(1, "add_layer", json!({"kind": "vector", "name": name})),
+                Origin::Assistant,
+                "m",
+            );
+            a.note(Origin::Assistant, ran.change.unwrap());
+        };
+        a.begin_work();
+        add(&mut a, "One");
+        a.note_look("Looked at frame 1".into());
+        add(&mut a, "Two");
+        assert_eq!(a.entries.len(), 3);
+        assert!(matches!(&a.entries[2], Entry::Changes(c) if c.lines.len() == 2));
+        a.end_work();
+        a.begin_work();
+        add(&mut a, "Three");
+        assert_eq!(a.entries.len(), 5);
+        assert!(matches!(&a.entries[4], Entry::Changes(c) if c.lines.len() == 1));
+    }
+
+    #[test]
+    fn a_few_frames_are_compared_from_first_to_last() {
+        assert_eq!(frames_to_compare(&[], 3), [3]);
+        assert_eq!(frames_to_compare(&[24, 1, 1], 1), [1, 24]);
+        let many: Vec<i32> = (0..=90).collect();
+        assert_eq!(frames_to_compare(&many, 200), [0, 30, 60, 90, 200]);
     }
 
     #[test]

@@ -9,12 +9,14 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
 use eframe::egui;
+use fanimate_agent::cli::AgentKind;
 use fanimate_agent::link::{self, Link};
 use serde_json::{Value, json};
 
@@ -30,6 +32,8 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(120);
 pub enum Origin {
     /// The Assistant's own model.
     Assistant,
+    /// The agent Fanimate itself runs for the Assistant panel.
+    Agent(AgentKind),
     /// A program on this computer (an agent started by the user).
     Program,
 }
@@ -48,11 +52,35 @@ pub struct Job {
 /// The running socket. Dropping it stops listening and removes the link file.
 pub struct Host {
     link: Link,
+    /// Where the link was written, when it is not the public place.
+    file: Option<PathBuf>,
     stop: Arc<AtomicBool>,
 }
 
 impl Host {
+    /// For the programs the user connects themselves.
     pub fn start(jobs: Sender<Job>, ctx: egui::Context) -> Result<Host, String> {
+        Self::open(jobs, ctx, Origin::Program, None)
+    }
+
+    /// For the agent Fanimate runs: a link of its own, in a file only that
+    /// agent's tools are told about, so it works whether or not other
+    /// programs may connect.
+    pub fn private(
+        jobs: Sender<Job>,
+        ctx: egui::Context,
+        kind: AgentKind,
+        file: PathBuf,
+    ) -> Result<Host, String> {
+        Self::open(jobs, ctx, Origin::Agent(kind), Some(file))
+    }
+
+    fn open(
+        jobs: Sender<Job>,
+        ctx: egui::Context,
+        origin: Origin,
+        file: Option<PathBuf>,
+    ) -> Result<Host, String> {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .map_err(|e| format!("could not listen on this computer: {e}"))?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -62,22 +90,26 @@ impl Host {
             token: link::new_token()?,
             pid: std::process::id(),
         };
-        link.publish()
+        file.as_ref()
+            .map_or_else(|| link.publish(), |file| link.publish_to(file))
             .map_err(|e| format!("could not write the link file: {e}"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let (token, flag) = (link.token.clone(), stop.clone());
         std::thread::Builder::new()
             .name("fanimate-link".into())
-            .spawn(move || accept_loop(listener, token, jobs, ctx, flag))
+            .spawn(move || accept_loop(listener, token, jobs, ctx, flag, origin))
             .map_err(|e| e.to_string())?;
-        Ok(Host { link, stop })
+        Ok(Host { link, file, stop })
     }
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.link.retire();
+        match &self.file {
+            Some(file) => self.link.retire_from(file),
+            None => self.link.retire(),
+        }
     }
 }
 
@@ -87,6 +119,7 @@ fn accept_loop(
     jobs: Sender<Job>,
     ctx: egui::Context,
     stop: Arc<AtomicBool>,
+    origin: Origin,
 ) {
     let open = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::Relaxed) {
@@ -101,7 +134,7 @@ fn accept_loop(
                 let spawned = std::thread::Builder::new()
                     .name("fanimate-link-client".into())
                     .spawn(move || {
-                        let _ = connection(stream, &token, &jobs, &ctx, &stop);
+                        let _ = connection(stream, &token, &jobs, &ctx, &stop, origin);
                         counter.fetch_sub(1, Ordering::Relaxed);
                     });
                 if spawned.is_err() {
@@ -129,6 +162,7 @@ fn connection(
     jobs: &Sender<Job>,
     ctx: &egui::Context,
     stop: &AtomicBool,
+    origin: Origin,
 ) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -212,7 +246,7 @@ fn connection(
         let (reply, answer) = mpsc::channel();
         let sent = jobs.send(Job {
             line: text,
-            origin: Origin::Program,
+            origin,
             reply,
             cancel: None,
         });

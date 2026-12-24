@@ -9,6 +9,7 @@
 
 pub mod agent;
 pub mod anthropic;
+pub mod cli;
 pub mod describe;
 pub mod http;
 pub mod link;

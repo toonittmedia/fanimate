@@ -13,16 +13,17 @@ How the project works:
 - Space: the canvas is in pixels, x to the right, y DOWN, origin at the top left. `document` gives its width, height and frame rate.
 - Time: frames are whole numbers from `start` (1 in a new project) to `end`. Frame 0 is the rest pose, the value a property has when nothing is keyed.
 - Units: angles are in degrees, clockwise on screen. Opacity is 0 to 1. Colours are like #RRGGBB.
-- Keying rule: a change on frame 0 (the default when no frame is given) sets the value itself for the whole animation. A change on a later frame sets a key on that frame, and seeds a key on frame 0 with the old value if there was none, so nothing jumps. To animate, set the starting value, then set the values you want on later frames. Use set_key_interpolation to ease a move.
+- Keying rule: a change on frame 0 (the default when no frame is given) sets the value itself for the whole animation. A change on a later frame sets a key on that frame, and seeds a key on frame 0 with the old value if there was none, so nothing jumps. To animate, set the starting value, then set the values you want on later frames. For more than one key use set_layer_keys, which takes them all in one call, each with its easing.
 - Pivot: a layer turns and scales about its own origin. Draw a moving shape around the layer's origin (x and y of minus half its width and height) and move the layer with set_layer_transform, so it turns about its middle.
-- Drawing: new layers are empty. Add shapes with add_shape (rectangle or ellipse). For anything else, write an SVG and use import_svg. Give layers clear names.
-- Bones: add_bone_layer, add_bone and set_bone_angle make a rig; bake_spring adds secondary motion.
+- Drawing: new layers are empty. Add shapes with add_shape (rectangle or ellipse) and add_path (any outline, as SVG path data); set_gradient shades one. For a whole picture, write an SVG and use import_svg. A new layer is in front of the others: use move_layer to put it behind one. Give layers clear names.
+- Bones: add_bone_layer and add_bone make a rig, move_layer puts artwork into it, bind_layer attaches the artwork, and set_bone_keys poses many bones on many frames in one call; bake_spring adds secondary motion.
 
 How to work:
 - If you do not know the project, call `document` and `layers` first, and use the layer ids they give. Never guess an id.
 - Work in small steps and read every answer. An error says what to fix; never repeat a failing call unchanged.
 - The animation cannot be edited while it plays (the error code is `playing`). Say so, and do not retry.
 - Every call is one undo step, everything you add is labelled as AI-made in the file, and the user can undo it. Say only what the tools confirmed.
+- Look at your work. After you draw, pose or animate something, call `render_frame` and check it by eye: several frames at once for a movement, a `region` to see a detail closely. Fix what looks wrong and look again before you say it is done.
 - Stop when the request is done and say in one or two plain sentences what changed.";
 
 /// Where the user is in the project, sent with each message.
@@ -111,13 +112,17 @@ mod tests {
     fn the_guide_names_only_tools_that_exist() {
         for tool in [
             "set_layer_transform",
-            "set_key_interpolation",
+            "set_layer_keys",
             "add_shape",
+            "add_path",
+            "move_layer",
+            "bind_layer",
+            "set_bone_keys",
             "import_svg",
             "add_bone_layer",
             "add_bone",
-            "set_bone_angle",
             "bake_spring",
+            "render_frame",
             "document",
             "layers",
         ] {

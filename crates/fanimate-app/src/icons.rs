@@ -71,6 +71,12 @@ pub enum Icon {
     Send,
     Stop,
     Settings,
+    /// Something an agent did outside Fanimate.
+    Terminal,
+    /// Pictures that go with a message.
+    Attach,
+    /// Earlier conversations.
+    Chats,
 }
 
 macro_rules! lucide {
@@ -131,6 +137,9 @@ impl Icon {
             Self::Send => lucide!("send-horizontal"),
             Self::Stop => lucide!("square"),
             Self::Settings => lucide!("settings"),
+            Self::Terminal => lucide!("terminal"),
+            Self::Attach => lucide!("paperclip"),
+            Self::Chats => lucide!("messages-square"),
             Self::Add => lucide!("plus"),
             Self::Duplicate => lucide!("copy"),
             Self::Delete => lucide!("trash-2"),
@@ -339,6 +348,9 @@ mod tests {
             Icon::Send,
             Icon::Stop,
             Icon::Settings,
+            Icon::Terminal,
+            Icon::Attach,
+            Icon::Chats,
         ]);
         icons
     }

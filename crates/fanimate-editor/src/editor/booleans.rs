@@ -87,7 +87,7 @@ impl Editor {
                     return false;
                 }
                 let mut shape = top.clone();
-                shape.path = path;
+                shape.recut(path);
                 shape.widths = None;
                 for &i in &operands[..operands.len() - 1] {
                     results.push((i, None));
@@ -99,7 +99,7 @@ impl Editor {
                     let path = boolean::combine(&[&s.path, &top.path], op, TOLERANCE);
                     let shape = (!path.cmds.is_empty()).then(|| {
                         let mut shape = (*s).clone();
-                        shape.path = path;
+                        shape.recut(path);
                         shape.widths = None;
                         shape
                     });

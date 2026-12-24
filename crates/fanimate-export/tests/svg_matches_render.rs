@@ -90,3 +90,79 @@ fn see_through_shapes_are_reported_because_svg_blends_in_srgb() {
         report.summary()
     );
 }
+
+/// Gradients of both kinds, slanted, stretched, off centre and repeating, on
+/// layers that are turned and sheared by scaling.
+fn gradient_scene() -> Document {
+    use fanimate_core::{Gradient, GradientStop, Spread};
+    let stops = || {
+        [
+            (0.1, Color::rgb(0.9, 0.2, 0.1)),
+            (0.4, Color::rgb(1.0, 0.9, 0.2)),
+            (1.0, Color::rgb(0.1, 0.2, 0.7)),
+        ]
+        .map(|(at, color)| GradientStop { at, color })
+        .to_vec()
+    };
+    let mut doc = Document::new("g", 200.0, 120.0, 24.0);
+    let mut slanted = Shape::new(
+        "slanted",
+        Path::rect(Vec2::ZERO, Vec2::new(70.0, 40.0), 0.0),
+        Style::default(),
+    );
+    slanted.set_gradient(Some(Gradient::linear(Vec2::ZERO, Vec2::ONE, stops())));
+    let mut oval = Shape::new(
+        "oval",
+        Path::ellipse(Vec2::new(120.0, 30.0), Vec2::new(40.0, 20.0)),
+        Style::default(),
+    );
+    let mut g = Gradient::radial(stops());
+    g.focus = Some(Vec2::new(0.3, 0.4));
+    oval.set_gradient(Some(g));
+    let mut bands = Shape::new(
+        "bands",
+        Path::rect(Vec2::new(20.0, 60.0), Vec2::new(120.0, 30.0), 0.0),
+        Style::default(),
+    );
+    let mut g = Gradient::linear(Vec2::new(0.4, 0.0), Vec2::new(0.6, 0.0), stops());
+    g.spread = Spread::Reflect;
+    bands.set_gradient(Some(g));
+    let shapes = vec![slanted, oval, bands];
+    let mut layer = doc.new_layer("art", LayerKind::Vector { shapes });
+    layer.transform.position.base = Vec2::new(25.0, 5.0);
+    layer.transform.rotation.base = 0.15;
+    layer.transform.scale.base = Vec2::new(1.0, 1.2);
+    doc.layers.push(layer);
+    doc
+}
+
+fn mean_error(a: &[u8], b: &[u8]) -> f64 {
+    let total: u64 = a.iter().zip(b).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+    total as f64 / a.len() as f64
+}
+
+#[test]
+fn gradients_look_the_same_on_the_canvas_in_the_svgs_and_back_from_an_import() {
+    let Ok(gpu) = Gpu::headless() else {
+        eprintln!("no graphics adapter; skipped");
+        return;
+    };
+    let doc = gradient_scene();
+    let (w, h) = (200, 120);
+    let expected = render_to_rgba(&gpu, &doc, 1.0, w, h).expect("renders");
+    let (svg, report) = fanimate_export::svg::frame(&doc, 1.0);
+    assert!(report.is_empty(), "{report:?}");
+    let mean = mean_error(&expected, &rasterise(&svg, w, h));
+    assert!(mean < 1.0, "one frame: mean channel error {mean}");
+    let (animated, report) = fanimate_export::svg_animated::animated(&doc, Some((1, 2))).unwrap();
+    assert!(report.is_empty(), "{report:?}");
+    let mean = mean_error(&expected, &rasterise(&animated, w, h));
+    assert!(mean < 1.0, "animated: mean channel error {mean}");
+    // importing the file draws the same picture again
+    let mut ed = fanimate_editor::Editor::untitled();
+    ed.doc = Document::new("back", 200.0, 120.0, 24.0);
+    ed.import_svg("g.svg", svg.as_bytes()).unwrap();
+    let back = render_to_rgba(&gpu, &ed.doc, 1.0, w, h).expect("renders");
+    let mean = mean_error(&expected, &back);
+    assert!(mean < 1.0, "imported: mean channel error {mean}");
+}

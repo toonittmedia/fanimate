@@ -68,6 +68,12 @@ A request without an `id` is a notification: it runs and nothing is answered. A 
 | `set_document` | any of `name`, `width`, `height`, `fps`, `start`, `end` | |
 | `set_layer_transform` | `id`, optional `frame` (0, the rest pose, by default), `x`, `y`, `rotation` (degrees), `scale_x`, `scale_y`, `opacity` | On frame 0 the value changes; on a later frame a key is set and one is seeded on frame 0 |
 | `add_shape` | `layer`, `shape` (`kind` `rectangle` or `ellipse`, `x`, `y`, `width`, `height`, `radius`, `fill`, `stroke`, `stroke_width`; colours like `#e63946`) | The shape's index |
+| `add_path` | `layer`, `path` (`d`: SVG path data in the layer's space, optional `name`, `fill`, `stroke`, `stroke_width`) | The shape's index |
+| `move_layer` | `id`, `target`, `place` (`above`, `below` or `into`) | Puts a layer directly in front of or behind another, or on top inside a group, switch or bone layer, for the whole animation |
+| `set_layer_keys` | `id`, `keys` (a list of up to 5000: each takes what `set_layer_transform` takes, and an optional `interp`) | Sets them all in one undo step, or none when one is wrong; returns how many |
+| `bind_layer` | `id`, optional `bone` | Attaches the artwork in a layer (or in all of a group) to a bone of the bone layer around it, or without `bone` smoothly to the bones near each point; returns how many layers |
+| `set_gradient` | `layer`, `index`, `gradient` (`kind` `linear` or `radial`; `stops`, a list of 2 to 32 `{at, color}` with `at` from 0 to 1; for a linear one `angle` in degrees, 0 left to right and 90 (the default) top to bottom; or `start` and `end`, `[x, y]` fractions of the shape's box, which are the centre and a point on the edge of a radial one) | Fills a shape with a gradient in place of its colour. It is the same on every frame; giving the shape a plain colour ends it |
+| `remove_gradient` | `layer`, `index` | Leaves the shape in one colour; returns whether it had a gradient |
 | `offset_shape` | `layer`, `index`, `distance` | Add an offset outline beside a shape: outside it, or inside when `distance` is negative; returns the new shape's index |
 | `palette` | | The colours the artwork uses (fills, strokes, colour keys and the page), most used first: a list of `color` (`#RRGGBB`, or `#RRGGBBAA` when see-through) and `count` |
 | `replace_colour` | `from`, `to` (`#RRGGBB` or `#RRGGBBAA`) | Replaces a colour with another everywhere it is used, in one undo step; returns how many paints changed (0 when the colour is not used or both are the same) |
@@ -81,14 +87,14 @@ A request without an `id` is a notification: it runs and nothing is answered. A 
 | `save_pose` | `layer`, optional `name`, `frame` | The pose's index: the whole rig on that frame (0 is the rest pose), kept as a one-frame action |
 | `mirror_pose` | `layer`, `index` | The index of a new pose, the left-for-right mirror of the pose by the bones' names (`arm L` swaps with `arm R`) |
 | `insert_action` | `layer`, `index`, `frame` | Puts an action or pose into the timeline from that frame |
-| `import_svg` | `svg` (the file's text), `name` | The new layer's id: each top-level group becomes a vector layer and each `<text>` a text layer |
+| `import_svg` | `svg` (the file's text), `name` | The new layer's id: each top-level group becomes a vector layer, shapes outside a group make layers where the file draws them, and each `<text>` becomes a text layer. Linear and radial gradient fills are kept; a gradient on an outline becomes one colour |
 | `controllers` | `layer`, optional `frame` | The bone layer's master controllers: `index`, `name`, `kind` (`slider`, `pad`), `x`, `y` (0 to 1 on that frame), `links` |
 | `add_controller` | `layer`, `name`, `kind` (`slider` or `pad`) | The controller's index |
 | `rename_controller` | `layer`, `index`, `name` | |
 | `retarget_action` | `from`, `action`, `to` | Copies an action of bone layer `from` onto bone layer `to` by bone names (case, spaces, dots and underscores do not matter), keeping each bone's turn from its own rest angle; bones with no match and shapes' point keys are left out; returns the new action's index in `to` |
 | `curves` | `layer` | The layer's keyed curves, what the graph editor draws: `channel` (`position`, `rotation`, `scale`, `opacity`, `order`, `bone:<id>`), `component` (0, or 0 and 1 for x and y), and `keys` of `frame`, `value` (degrees for angles, percent for opacity) and `interp` (as the file writes it) |
 | `move_key` | `layer`, `channel`, `component`, `frame`, `to_frame`, `value` | Moves the key on `frame` to `to_frame` and sets that curve's value there; the key stays between its neighbours; returns the frame it landed on |
-| `set_key_interpolation` | `layer`, `channel`, `frame`, `interp` | `"smooth"`, `"linear"`, `"step"`, `{"ease": "bounce"}` or `{"bezier": [x1, y1, x2, y2]}` in thousandths; returns whether it changed |
+| `set_key_interpolation` | `layer`, `channel`, `frame`, `interp` | `"smooth"`, `"linear"`, `"step"`, `{"ease": "bounce"}` or `{"bezier": [x1, y1, x2, y2]}`, in fractions as CSS writes a curve (or in thousandths, as the file does); returns whether it changed |
 | `remove_controller` | `layer`, `index` | |
 | `link_controller` | `layer`, `controller`, `action`, `axis` (`x` or `y`), `from`, `to` | The controller plays the action as its value goes from `from` (action on its first frame) to `to` (its last); linking the same action and axis again replaces the link; Smart Bone actions cannot be linked |
 | `unlink_controller` | `layer`, `controller`, `action` | Whether it had a link to take away |
@@ -96,6 +102,7 @@ A request without an `id` is a notification: it runs and nothing is answered. A 
 | `add_bone_layer` | `name` | The new bone layer's id |
 | `add_bone` | `layer`, `name`, optional `parent` (a bone id), `x`, `y`, `length` | The bone's id (ids never change when bones are moved or removed) |
 | `set_bone_angle` | `layer`, `bone`, `degrees`, optional `frame` | Keyed by the keying rule: frame 0 is the rest pose |
+| `set_bone_keys` | `layer`, `keys` (a list of up to 5000: `bone`, `degrees`, optional `frame` and `interp`) | Sets them all in one undo step, or none when one is wrong; returns how many |
 | `bake_spring` | `layer`, `bones` (ids), optional `stiffness`, `damping`, `inertia`, `gravity`, `wind`, `start`, `end` | How many keys were written: the bones follow their keys on a spring, thrown by the bones above, and the swing replaces their keys on every frame of the range |
 | `import_captions` | `content` (SRT or WebVTT text), optional `name` | `{layer, captions, skipped, cut_off}`: a switch layer with one text layer per caption, shown at its time |
 | `export_captions` | `layer`, `format` (`"srt"` or `"vtt"`) | The captions as text |
@@ -103,6 +110,7 @@ A request without an `id` is a notification: it runs and nothing is answered. A 
 | `import_ora` | `data` (the `.ora` file, base64), `name` | Imports an OpenRaster file (Krita, MyPaint, GIMP) as a group of image layers, each with its place, opacity and visibility; blend modes other than normal are shown as normal. Returns the group's id |
 | `restyle_captions` | `layer` (one caption's text layer) | How many other captions in its set changed to look like it (look, animators and place, not the words) |
 | `undo`, `redo` | | Whether there was a step to undo or redo |
+| `render_frame` | optional `frame`, `frames` (up to 12), `region` (`x`, `y`, `width`, `height` in canvas pixels), `size` (longest side, 1024, at most 2048) | A picture of the project as an export would draw it: the playhead's frame, the frame named, several frames on one numbered sheet, or a part of the canvas enlarged. `frames`, `columns`, `width`, `height` and `image` (`mime`, and `data` as base64 PNG); an MCP client gets the picture as an image. Answered by the host, which needs a graphics adapter; needs `read` |
 | `save` | optional `path` | Writes the project (this host only; needs the `save` permission) |
 | `quit` | | Ends the session (this host only) |
 
@@ -201,4 +209,4 @@ Then `fanimate-cli render title.fnm -o frame.png --frame 30` or `fanimate-cli ex
 
 Until Fanimate 1.0 the API is **unstable**: the version ends in `-unstable`, and `crates/fanimate-api/api-surface.txt` lists the Rust surface so that a change is a visible diff. Method and parameter names follow the Rust calls. After the 1.0 freeze, changes follow semantic versioning and a deprecated call keeps working for two major releases. This is a plan, and the freeze is a Gate 1 criterion, not a promise made today.
 
-Not built yet: a local socket, permissions for plugins, the Python package, the TypeScript and WASM hosts, and calls for freehand drawing, bones, Smart Bones, actions, keys on the timeline and rendering (the API grows with each milestone; `fanimate-cli render` and `export` render a saved file).
+Not built yet: a local socket, permissions for plugins, the Python package, the TypeScript and WASM hosts, and calls for freehand drawing, bones, Smart Bones, actions and keys on the timeline (the API grows with each milestone; `fanimate-cli render` and `export` render a saved file).

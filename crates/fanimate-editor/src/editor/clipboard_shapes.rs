@@ -238,7 +238,8 @@ impl Editor {
                     .as_ref()
                     .filter(|w| w.len() == count)
                     .map(|w| kept.iter().map(|&k| w[k]).collect());
-                c.path = open;
+                c.path = path;
+                c.recut(open);
                 c.path_keys.clear();
                 c.rect = None;
                 partial_points += kept.len();

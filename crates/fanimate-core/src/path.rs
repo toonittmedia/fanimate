@@ -430,6 +430,11 @@ pub struct Shape {
     /// in step shows the edges again instead of hiding the wrong ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_edge_flags: Vec<bool>,
+    /// Version 7: a gradient fill. Read it with [`gradient`](Self::gradient)
+    /// and change it with [`set_gradient`](Self::set_gradient): it counts
+    /// only while the fill's colour is the one that stands for it.
+    #[serde(default, rename = "gradient", skip_serializing_if = "Option::is_none")]
+    pub gradient_fill: Option<crate::Gradient>,
 }
 
 fn shown() -> bool {
@@ -466,6 +471,7 @@ impl Shape {
             trim: full_trim(),
             trim_keys: Vec::new(),
             hidden_edge_flags: Vec::new(),
+            gradient_fill: None,
         }
     }
 
@@ -573,6 +579,11 @@ impl Shape {
     /// Move the shape by `t`, scaling its stroke width by `t`'s average
     /// scale, as the renderer does.
     pub fn transform(&mut self, t: Affine2) {
+        if self.gradient_fill.is_some() {
+            let mut moved = self.path.clone();
+            moved.transform(t);
+            self.carry_gradient(&moved, t);
+        }
         self.path.transform(t);
         for key in &mut self.path_keys {
             key.value.transform(t);

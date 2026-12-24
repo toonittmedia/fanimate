@@ -248,6 +248,38 @@ pub struct TransformChange {
     pub opacity: Option<f32>,
 }
 
+/// One key for [`Api::set_layer_keys`]: a change, and how the curve leaves it.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct TransformKey {
+    #[serde(flatten)]
+    pub change: TransformChange,
+    pub interp: Option<serde_json::Value>,
+}
+
+/// One key for [`Api::set_bone_keys`].
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct BoneKey {
+    pub bone: u32,
+    /// The angle relative to the bone's parent.
+    pub degrees: f32,
+    /// 0, the rest pose, when left out.
+    pub frame: Option<i32>,
+    pub interp: Option<serde_json::Value>,
+}
+
+/// A path for [`Api::add_path`].
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct PathSpec {
+    /// SVG path data.
+    pub d: String,
+    pub name: Option<String>,
+    /// A colour like `#RRGGBB` or `#RRGGBBAA`; black when there is no stroke either.
+    pub fill: Option<String>,
+    pub stroke: Option<String>,
+    /// The outline width, 4 when there is a stroke colour and no width.
+    pub stroke_width: Option<f32>,
+}
+
 /// A shape to draw on a vector layer: its box, and how it looks.
 #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
 #[serde(default)]
@@ -267,6 +299,33 @@ pub struct ShapeSpec {
     pub stroke: Option<String>,
     /// The outline width, 4 when there is a stroke colour and no width.
     pub stroke_width: Option<f32>,
+}
+
+/// A gradient for [`Api::set_gradient`].
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct GradientSpec {
+    /// `"linear"` or `"radial"`.
+    pub kind: String,
+    /// Two or more colours and where they are.
+    pub stops: Vec<GradientStopSpec>,
+    /// The way a linear gradient runs in degrees: 0 left to right, 90 (when
+    /// nothing says otherwise) top to bottom.
+    pub angle: Option<f32>,
+    /// Where it starts and ends in place of `angle`, or a radial one's centre
+    /// and a point on its edge: fractions of the shape's box, `[0, 0]` its
+    /// top left and `[1, 1]` its bottom right.
+    pub start: Option<[f32; 2]>,
+    pub end: Option<[f32; 2]>,
+}
+
+/// One colour of a [`GradientSpec`].
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+pub struct GradientStopSpec {
+    /// From 0, the start (or centre), to 1, the end (or edge).
+    pub at: f32,
+    /// A colour like `#RRGGBB` or `#RRGGBBAA`.
+    pub color: String,
 }
 
 /// A value for `set_text_animator_value`: a number, a pair `[x, y]`, or a
@@ -1006,93 +1065,116 @@ impl<'a> Api<'a> {
     /// as it is.
     pub fn set_layer_transform(&mut self, id: u32, change: TransformChange) -> Result<(), ApiError> {
         self.require(id)?;
-        let frame = change.frame.unwrap_or(0);
-        if !(0..=MAX_FRAME).contains(&frame) {
-            return Err(ApiError::new(
-                ErrorCode::InvalidArgument,
-                format!("a frame is from 0 (the rest pose) to {MAX_FRAME}"),
-            ));
+        check_transform(&change)?;
+        self.check_unlocked(id)?;
+        self.edit("Transform layer", |ed| write_transform(ed, id, &change))
+    }
+
+    /// Set many keys of a layer's transform in one call, one undo step. Each
+    /// key is what [`set_layer_transform`](Self::set_layer_transform) takes,
+    /// with how the curve leaves it. If one is wrong, none is set. Returns
+    /// how many were set.
+    pub fn set_layer_keys(&mut self, id: u32, keys: Vec<TransformKey>) -> Result<usize, ApiError> {
+        self.require(id)?;
+        check_key_count(keys.len())?;
+        self.check_unlocked(id)?;
+        let mut ready = Vec::with_capacity(keys.len());
+        for key in keys {
+            let TransformKey { change, interp } = key;
+            check_transform(&change)?;
+            ready.push((change, interp.map(parse_interpolation).transpose()?));
         }
-        let numbers = [
-            change.x,
-            change.y,
-            change.rotation,
-            change.scale_x,
-            change.scale_y,
-            change.opacity,
-        ];
-        if numbers.iter().flatten().any(|n| !n.is_finite()) {
-            return Err(ApiError::new(
-                ErrorCode::InvalidArgument,
-                "a transform needs numbers",
-            ));
-        }
+        let channels = ["position", "rotation", "scale", "opacity"]
+            .map(|name| self.channel_of(id, name))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        self.edit("Set keys", |ed| {
+            for (change, interp) in &ready {
+                write_transform(ed, id, change)?;
+                let Some(interp) = interp else { continue };
+                let set = [
+                    change.x.is_some() || change.y.is_some(),
+                    change.rotation.is_some(),
+                    change.scale_x.is_some() || change.scale_y.is_some(),
+                    change.opacity.is_some(),
+                ];
+                for (&channel, _) in channels.iter().zip(set).filter(|(_, set)| *set) {
+                    ease_key(ed, id, channel, change.frame.unwrap_or(0), *interp);
+                }
+            }
+            Ok(ready.len())
+        })
+    }
+
+    /// Put a layer directly above or below `target` in the stack, or on top
+    /// of the layers inside it (`place` is `"above"`, `"below"` or
+    /// `"into"`). The order is changed for the whole animation, wherever the
+    /// playhead is.
+    pub fn move_layer(&mut self, id: u32, target: u32, place: &str) -> Result<(), ApiError> {
+        self.require(id)?;
+        self.require(target)?;
+        self.check_unlocked(id)?;
+        let place = match place {
+            "above" => fanimate_editor::Placement::Above,
+            "below" => fanimate_editor::Placement::Below,
+            "into" => fanimate_editor::Placement::Into,
+            other => {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("a layer goes \"above\", \"below\" or \"into\" another, not \"{other}\""),
+                ));
+            }
+        };
+        self.edit("Move layer", |ed| {
+            ed.place_layer(LayerId(id), LayerId(target), place)
+                .map_err(|e| ApiError::new(ErrorCode::InvalidArgument, e))
+        })
+    }
+
+    /// Attach artwork inside a bone layer to its bones: to one bone, or with
+    /// no `bone` to the bones around each point, so it bends smoothly. A
+    /// group attaches everything in it. Returns how many layers it covered.
+    pub fn bind_layer(&mut self, id: u32, bone: Option<u32>) -> Result<usize, ApiError> {
+        self.require(id)?;
+        self.check_unlocked(id)?;
+        let index = match bone {
+            None => None,
+            Some(bone) => {
+                let rig = self.editor.enclosing_rig(LayerId(id)).ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("layer {id} is not inside a bone layer"),
+                    )
+                })?;
+                Some(
+                    self.skeleton(rig.0)?
+                        .index_of(bone)
+                        .ok_or_else(|| ApiError::no_bone(rig.0, bone))?,
+                )
+            }
+        };
+        self.edit("Bind layer", |ed| {
+            ed.bind_layer(LayerId(id), index)
+                .map_err(|e| ApiError::new(ErrorCode::InvalidArgument, e))
+        })
+    }
+
+    fn check_unlocked(&self, id: u32) -> Result<(), ApiError> {
         if self.editor.is_locked(LayerId(id)) {
             return Err(ApiError::new(
                 ErrorCode::InvalidArgument,
                 format!("layer {id} is locked"),
             ));
         }
-        self.edit("Transform layer", |ed| {
-            let keying = ed.keying();
-            let Some(layer) = ed.doc.find_mut(LayerId(id)) else {
-                return Err(ApiError::no_layer(id));
-            };
-            let at = layer.transform.sample(frame as f32);
-            if change.x.is_some() || change.y.is_some() {
-                let to = fanimate_core::Vec2::new(
-                    change.x.unwrap_or(at.position.x),
-                    change.y.unwrap_or(at.position.y),
-                );
-                layer.transform.position.write(frame, to, keying);
-            }
-            if let Some(degrees) = change.rotation {
-                layer
-                    .transform
-                    .rotation
-                    .write(frame, degrees.to_radians(), keying);
-            }
-            if change.scale_x.is_some() || change.scale_y.is_some() {
-                let to = fanimate_core::Vec2::new(
-                    change.scale_x.unwrap_or(at.scale.x),
-                    change.scale_y.unwrap_or(at.scale.y),
-                );
-                layer.transform.scale.write(frame, to, keying);
-            }
-            if let Some(opacity) = change.opacity {
-                layer.opacity.write(frame, opacity.clamp(0.0, 1.0), keying);
-            }
-            Ok(())
-        })
+        Ok(())
     }
 
     /// Draw a shape on a vector layer, on top of its others. Returns its
     /// index in the layer.
     pub fn add_shape(&mut self, layer: u32, shape: ShapeSpec) -> Result<usize, ApiError> {
-        match self.editor.doc.find(LayerId(layer)).map(|l| &l.kind) {
-            Some(LayerKind::Vector { .. }) => {}
-            Some(_) => {
-                return Err(ApiError::new(
-                    ErrorCode::InvalidArgument,
-                    format!("layer {layer} is not a vector layer"),
-                ));
-            }
-            None => return Err(ApiError::no_layer(layer)),
-        }
-        let colour = |hex: &Option<String>, what: &str| -> Result<Option<fanimate_core::Color>, ApiError> {
-            hex.as_deref()
-                .map(|h| {
-                    fanimate_core::Color::from_hex(h).map_err(|_| {
-                        ApiError::new(
-                            ErrorCode::InvalidArgument,
-                            format!("the {what} \"{h}\" is not a colour like #RRGGBB or #RRGGBBAA"),
-                        )
-                    })
-                })
-                .transpose()
-        };
-        let fill = colour(&shape.fill, "fill")?;
-        let stroke = colour(&shape.stroke, "stroke")?;
+        self.require_vector(layer)?;
+        let fill = colour(shape.fill.as_deref(), "fill")?;
+        let stroke = colour(shape.stroke.as_deref(), "stroke")?;
         let width = shape
             .stroke_width
             .unwrap_or(if stroke.is_some() { 4.0 } else { 0.0 });
@@ -1144,6 +1226,116 @@ impl<'a> Api<'a> {
                 ));
             }
         };
+        self.push_shape(layer, built)
+    }
+
+    /// Draw a path of straight lines and curves on a vector layer, written as
+    /// SVG path data (`M`, `L`, `C`, `Q`, `A`, `Z` and the rest), in the
+    /// layer's space. Returns its index.
+    pub fn add_path(&mut self, layer: u32, path: PathSpec) -> Result<usize, ApiError> {
+        self.require_vector(layer)?;
+        let fill = colour(path.fill.as_deref(), "fill")?;
+        let stroke = colour(path.stroke.as_deref(), "stroke")?;
+        let width = path.stroke_width.unwrap_or(4.0);
+        if !width.is_finite() || !(0.0..=1.0e6).contains(&width) {
+            return Err(ApiError::new(
+                ErrorCode::InvalidArgument,
+                "a stroke width is a number that is not negative",
+            ));
+        }
+        let name = match &path.name {
+            Some(name) => check_name(name, "a shape")?.to_owned(),
+            None => "Path".to_owned(),
+        };
+        let outline = fanimate_editor::path_from_svg(&path.d)
+            .map_err(|e| ApiError::new(ErrorCode::InvalidArgument, e))?;
+        let style = fanimate_core::Style {
+            fill: fill.or(stroke.is_none().then_some(fanimate_core::Color::BLACK)),
+            stroke: stroke.map(|color| fanimate_core::Stroke { color, width }),
+        };
+        self.push_shape(layer, fanimate_core::Shape::new(name, outline, style))
+    }
+
+    /// Fill shape `index` of vector layer `layer` with a gradient in place of
+    /// its colour. It is the same on every frame.
+    pub fn set_gradient(&mut self, layer: u32, index: usize, gradient: GradientSpec) -> Result<(), ApiError> {
+        let bad = |what: &str| ApiError::new(ErrorCode::InvalidArgument, what);
+        let mut stops = Vec::with_capacity(gradient.stops.len());
+        for s in &gradient.stops {
+            let color = colour(Some(&s.color), "color")?.ok_or_else(|| bad("a stop needs a colour"))?;
+            stops.push(fanimate_core::GradientStop { at: s.at, color });
+        }
+        stops.sort_by(|a, b| a.at.total_cmp(&b.at));
+        let mut made = match gradient.kind.as_str() {
+            "linear" => fanimate_core::Gradient::linear(
+                fanimate_core::Vec2::new(0.5, 0.0),
+                fanimate_core::Vec2::new(0.5, 1.0),
+                stops,
+            ),
+            "radial" => fanimate_core::Gradient::radial(stops),
+            other => {
+                return Err(bad(&format!(
+                    "a gradient is \"linear\" or \"radial\", not \"{other}\""
+                )));
+            }
+        };
+        if let Some(problem) = made.problem() {
+            return Err(bad(&format!("the gradient {problem}")));
+        }
+        self.require_vector(layer)?;
+        self.edit("Set gradient", |ed| {
+            let Some(outline) = ed
+                .layer_shapes(LayerId(layer))
+                .and_then(|s| s.get(index))
+                .map(|s| s.path.tight_box())
+            else {
+                return Err(bad(&format!("there is no shape {index} on layer {layer}")));
+            };
+            let outline = outline.ok_or_else(|| bad("that shape has no outline to fill"))?;
+            if let Some(degrees) = gradient.angle {
+                if made.kind != fanimate_core::GradientKind::Linear {
+                    return Err(bad("only a linear gradient has an angle"));
+                }
+                made.set_angle(degrees.to_radians(), outline);
+            }
+            if gradient.start.is_some() || gradient.end.is_some() {
+                let start = gradient.start.map_or(made.start, Into::into);
+                let end = gradient.end.map_or(made.end, Into::into);
+                if start == end {
+                    return Err(bad("a gradient's start and end are two different points"));
+                }
+                made.set_line(start, end, outline);
+            }
+            if let Some(problem) = made.problem() {
+                return Err(bad(&format!("the gradient {problem}")));
+            }
+            ed.set_gradient(LayerId(layer), index, Some(made));
+            Ok(())
+        })
+    }
+
+    /// Take the gradient off shape `index` of `layer`, leaving it filled with
+    /// the one colour closest to it. Returns whether it had one.
+    pub fn remove_gradient(&mut self, layer: u32, index: usize) -> Result<bool, ApiError> {
+        self.require_vector(layer)?;
+        self.edit("Remove gradient", |ed| {
+            let had = match ed.layer_shapes(LayerId(layer)).and_then(|s| s.get(index)) {
+                Some(shape) => shape.gradient().is_some(),
+                None => {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("there is no shape {index} on layer {layer}"),
+                    ));
+                }
+            };
+            if had {
+                ed.set_gradient(LayerId(layer), index, None);
+            }
+            Ok(had)
+        })
+    }
+
+    fn push_shape(&mut self, layer: u32, built: fanimate_core::Shape) -> Result<usize, ApiError> {
         self.edit("Add shape", |ed| {
             match ed.doc.find_mut(LayerId(layer)).map(|l| &mut l.kind) {
                 Some(LayerKind::Vector { shapes }) => {
@@ -1153,6 +1345,17 @@ impl<'a> Api<'a> {
                 _ => Err(ApiError::no_layer(layer)),
             }
         })
+    }
+
+    fn require_vector(&self, layer: u32) -> Result<(), ApiError> {
+        match self.editor.doc.find(LayerId(layer)).map(|l| &l.kind) {
+            Some(LayerKind::Vector { .. }) => Ok(()),
+            Some(_) => Err(ApiError::new(
+                ErrorCode::InvalidArgument,
+                format!("layer {layer} is not a vector layer"),
+            )),
+            None => Err(ApiError::no_layer(layer)),
+        }
     }
 
     /// Offset Path: add a shape `distance` outside shape `index` of `layer`
@@ -1492,6 +1695,49 @@ impl<'a> Api<'a> {
         })
     }
 
+    /// Set many bone angles in one call, one undo step: a whole walk, or a
+    /// pose of every bone. If one is wrong, none is set. Returns how many
+    /// were set.
+    pub fn set_bone_keys(&mut self, layer: u32, keys: Vec<BoneKey>) -> Result<usize, ApiError> {
+        check_key_count(keys.len())?;
+        let mut ready = Vec::with_capacity(keys.len());
+        for key in keys {
+            let frame = key.frame.unwrap_or(0);
+            if !key.degrees.is_finite() || !(0..=MAX_FRAME).contains(&frame) {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("an angle must be a number, on a frame from 0 to {MAX_FRAME}"),
+                ));
+            }
+            let index = self
+                .skeleton(layer)?
+                .index_of(key.bone)
+                .ok_or_else(|| ApiError::no_bone(layer, key.bone))?;
+            let ease = match key.interp {
+                Some(interp) => Some((
+                    self.channel_of(layer, &format!("bone:{}", key.bone))?,
+                    parse_interpolation(interp)?,
+                )),
+                None => None,
+            };
+            ready.push((index, frame, key.degrees.to_radians(), ease));
+        }
+        self.edit("Set bone keys", |ed| {
+            let keying = ed.keying();
+            for (index, frame, angle, ease) in &ready {
+                if let Some(LayerKind::Bone { skeleton, .. }) =
+                    ed.doc.find_mut(LayerId(layer)).map(|l| &mut l.kind)
+                {
+                    skeleton.bones[*index].angle.write(*frame, *angle, keying);
+                }
+                if let Some((channel, interp)) = ease {
+                    ease_key(ed, layer, *channel, *frame, *interp);
+                }
+            }
+            Ok(ready.len())
+        })
+    }
+
     /// Make bones follow their keys on a spring, thrown about by the bones
     /// above them, and write the swing as keys on every frame from `start` to
     /// `end` (the whole animation when left out), replacing their keys there.
@@ -1805,7 +2051,8 @@ impl<'a> Api<'a> {
 
     /// Change how the curve leaves the key on `frame` of a property:
     /// `interp` is written as in the project file (`"smooth"`, `"linear"`,
-    /// `{"ease":"overshoot"}`, `{"bezier":[x1, y1, x2, y2]}` in thousandths).
+    /// `{"ease":"overshoot"}`, `{"bezier":[x1, y1, x2, y2]}`); the curve's numbers
+    /// are fractions, as in CSS, or thousandths, as in the file.
     /// Returns whether it changed.
     pub fn set_key_interpolation(
         &mut self,
@@ -2214,7 +2461,121 @@ fn collect(layer: &Layer, parent: Option<u32>, out: &mut Vec<LayerInfo>) {
 /// An interpolation as the API writes it (`"smooth"`, `{"ease":"overshoot"}`,
 /// `{"bezier":[x1, y1, x2, y2]}`), refused when it is not one or its curve is
 /// out of range.
-fn parse_interpolation(value: serde_json::Value) -> Result<fanimate_core::Interpolation, ApiError> {
+/// The most keys one call sets.
+const MAX_KEYS: usize = 5000;
+
+fn check_key_count(count: usize) -> Result<(), ApiError> {
+    if (1..=MAX_KEYS).contains(&count) {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        ErrorCode::InvalidArgument,
+        format!("a call sets 1 to {MAX_KEYS} keys"),
+    ))
+}
+
+fn check_transform(change: &TransformChange) -> Result<(), ApiError> {
+    if !(0..=MAX_FRAME).contains(&change.frame.unwrap_or(0)) {
+        return Err(ApiError::new(
+            ErrorCode::InvalidArgument,
+            format!("a frame is from 0 (the rest pose) to {MAX_FRAME}"),
+        ));
+    }
+    let numbers = [
+        change.x,
+        change.y,
+        change.rotation,
+        change.scale_x,
+        change.scale_y,
+        change.opacity,
+    ];
+    if numbers.iter().flatten().any(|n| !n.is_finite()) {
+        return Err(ApiError::new(
+            ErrorCode::InvalidArgument,
+            "a transform needs numbers",
+        ));
+    }
+    Ok(())
+}
+
+/// Write a checked change by the keying rule.
+fn write_transform(ed: &mut Editor, id: u32, change: &TransformChange) -> Result<(), ApiError> {
+    let frame = change.frame.unwrap_or(0);
+    let keying = ed.keying();
+    let Some(layer) = ed.doc.find_mut(LayerId(id)) else {
+        return Err(ApiError::no_layer(id));
+    };
+    let at = layer.transform.sample(frame as f32);
+    if change.x.is_some() || change.y.is_some() {
+        let to = fanimate_core::Vec2::new(
+            change.x.unwrap_or(at.position.x),
+            change.y.unwrap_or(at.position.y),
+        );
+        layer.transform.position.write(frame, to, keying);
+    }
+    if let Some(degrees) = change.rotation {
+        layer
+            .transform
+            .rotation
+            .write(frame, degrees.to_radians(), keying);
+    }
+    if change.scale_x.is_some() || change.scale_y.is_some() {
+        let to = fanimate_core::Vec2::new(
+            change.scale_x.unwrap_or(at.scale.x),
+            change.scale_y.unwrap_or(at.scale.y),
+        );
+        layer.transform.scale.write(frame, to, keying);
+    }
+    if let Some(opacity) = change.opacity {
+        layer.opacity.write(frame, opacity.clamp(0.0, 1.0), keying);
+    }
+    Ok(())
+}
+
+/// Set how the curve leaves a key that was just written. On the rest pose
+/// there may be no key, only the value itself: then there is nothing to ease.
+fn ease_key(
+    ed: &mut Editor,
+    layer: u32,
+    channel: fanimate_core::ChannelId,
+    frame: i32,
+    interp: fanimate_core::Interpolation,
+) {
+    let _ = ed.change_key_curve(LayerId(layer), channel, frame, interp);
+}
+
+fn colour(hex: Option<&str>, what: &str) -> Result<Option<fanimate_core::Color>, ApiError> {
+    hex.map(|h| {
+        fanimate_core::Color::from_hex(h).map_err(|_| {
+            ApiError::new(
+                ErrorCode::InvalidArgument,
+                format!("the {what} \"{h}\" is not a colour like #RRGGBB or #RRGGBBAA"),
+            )
+        })
+    })
+    .transpose()
+}
+
+/// Fractions, as CSS writes a curve (`[0.25, 0.1, 0.25, 1]`), in thousandths,
+/// as the file keeps it. No useful curve in thousandths has every number
+/// within 3 of 0, so the two cannot be mistaken for each other.
+fn bezier_in_thousandths(value: &mut serde_json::Value) {
+    let Some(numbers) = value.get_mut("bezier").and_then(|b| b.as_array_mut()) else {
+        return;
+    };
+    let read: Option<Vec<f64>> = numbers.iter().map(serde_json::Value::as_f64).collect();
+    if let Some(read) = read
+        && read.iter().all(|n| n.abs() <= 3.0)
+    {
+        *numbers = read
+            .iter()
+            .map(|n| serde_json::Value::from((n * 1000.0).round() as i64))
+            .collect();
+    }
+}
+
+fn parse_interpolation(mut value: serde_json::Value) -> Result<fanimate_core::Interpolation, ApiError> {
+    bezier_in_thousandths(&mut value);
     let interp: fanimate_core::Interpolation = serde_json::from_value(value).map_err(|e| {
         ApiError::new(
             ErrorCode::InvalidArgument,
@@ -2226,7 +2587,7 @@ fn parse_interpolation(value: serde_json::Value) -> Result<fanimate_core::Interp
     {
         return Err(ApiError::new(
             ErrorCode::InvalidArgument,
-            "a curve's x values are 0 to 1000 and its y values -2000 to 3000",
+            "a curve's x values are 0 to 1 and its y values -2 to 3",
         ));
     }
     Ok(interp)

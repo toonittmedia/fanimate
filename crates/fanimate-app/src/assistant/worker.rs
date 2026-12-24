@@ -69,7 +69,7 @@ pub fn start(
     ctx: egui::Context,
     config: Config,
     history: Vec<Message>,
-    text: String,
+    message: Message,
     jobs: Sender<Job>,
 ) -> Run {
     let cancel = Arc::new(AtomicBool::new(false));
@@ -105,7 +105,7 @@ pub fn start(
                     &mut host,
                     &settings,
                     &mut history,
-                    &text,
+                    message,
                     &flag,
                     &mut |event| match event {
                         AgentEvent::Said(words) => send(Event::Said(words)),

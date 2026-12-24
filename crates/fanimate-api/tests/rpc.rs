@@ -1,6 +1,6 @@
 //! The JSON form of the API, the way a script host or a plugin process uses it.
 
-use fanimate_api::rpc::{self, METHODS};
+use fanimate_api::rpc::{self, HOST_METHODS, METHODS};
 use fanimate_api::{API_VERSION, Api};
 use fanimate_core::Document;
 use fanimate_editor::Editor;
@@ -145,8 +145,8 @@ fn the_method_list_names_every_method_the_dispatcher_knows_and_nothing_else() {
         .iter()
         .map(|m| m["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), METHODS.len());
-    for method in METHODS {
+    assert_eq!(names.len(), METHODS.len() + HOST_METHODS.len());
+    for method in METHODS.iter().chain(HOST_METHODS) {
         assert!(names.contains(&method.name));
         // calling it with nothing must be answered (a result or an error), never a panic,
         // and it must not be "no such method"

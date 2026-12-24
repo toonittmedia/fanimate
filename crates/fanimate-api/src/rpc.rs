@@ -44,7 +44,11 @@ pub fn required(method: &str) -> Option<Permission> {
         "auth" | "quit" => None,
         "save" => Some(Permission::Save),
         "shutdown" => Some(Permission::Edit),
-        other => METHODS.iter().find(|m| m.name == other).map(Method::permission),
+        other => METHODS
+            .iter()
+            .chain(HOST_METHODS)
+            .find(|m| m.name == other)
+            .map(Method::permission),
     }
 }
 
@@ -65,6 +69,16 @@ const fn edit(name: &'static str, params: &'static str, about: &'static str) -> 
         about,
     }
 }
+
+/// Calls that belong to the table but that the host answers, because they
+/// need something this crate must not have (a graphics device). A host that
+/// can draw runs them before [`call`]; one that cannot answers them with an
+/// error that says so.
+pub const HOST_METHODS: &[Method] = &[query(
+    "render_frame",
+    "frame: number (optional), frames: [number] (optional), region: object (optional) {x, y, width, height}, size: number (optional)",
+    "A picture of the project as an export would draw it, to check work by eye: one frame (the playhead when none is named), or up to 12 frames on one numbered sheet, or a region of the canvas enlarged. size is the longest side in pixels (1024, at most 2048)",
+)];
 
 /// Every method [`call`] knows, queries first.
 pub const METHODS: &[Method] = &[
@@ -198,7 +212,7 @@ pub const METHODS: &[Method] = &[
     ),
     edit(
         "set_key_interpolation",
-        "layer: number, channel: string, frame: number, interp: \"smooth\" | \"linear\" | \"step\" | {\"ease\": name} | {\"bezier\": [x1, y1, x2, y2]}",
+        "layer: number, channel: string, frame: number, interp: \"smooth\" | \"linear\" | \"step\" | {\"ease\": \"ease_in\" | \"ease_out\" | \"ease_in_out\" | \"overshoot\" | \"bounce\" | \"elastic\"} | {\"bezier\": [x1, y1, x2, y2]} (fractions, as in CSS)",
         "Change how the curve leaves a key; returns whether it changed",
     ),
     edit(
@@ -313,6 +327,16 @@ pub const METHODS: &[Method] = &[
         "Draw a rectangle or an ellipse, returns its index",
     ),
     edit(
+        "set_gradient",
+        "layer: number, index: number, gradient: object (kind linear or radial, stops as a list of {at: 0 to 1, color}, angle in degrees with 90 top to bottom, or start and end as [x, y] fractions of the shape's box)",
+        "Fill a shape with a gradient in place of its colour",
+    ),
+    edit(
+        "remove_gradient",
+        "layer: number, index: number",
+        "Take a shape's gradient off, leaving one colour; returns whether it had one",
+    ),
+    edit(
         "offset_shape",
         "layer: number, index: number, distance: number",
         "Add an offset outline beside a shape: outside it, or inside when distance is negative; returns the new shape's index",
@@ -357,6 +381,31 @@ pub const METHODS: &[Method] = &[
         "layers: [number]",
         "Build a skeleton from the names and places of layers and bind them to it in a new bone layer; returns the layer, bones, layers bound and names left out",
     ),
+    edit(
+        "add_path",
+        "layer: number, path: object (d: SVG path data, name, fill, stroke, stroke_width)",
+        "Draw a path of lines and curves in the layer's space, returns its index",
+    ),
+    edit(
+        "move_layer",
+        "id: number, target: number, place: \"above\" | \"below\" | \"into\"",
+        "Change the stacking order: put a layer directly in front of (above) or behind (below) another, or inside a group",
+    ),
+    edit(
+        "set_layer_keys",
+        "id: number, keys: [object] (each: frame, any of x, y, rotation, scale_x, scale_y, opacity, and interp as in set_key_interpolation)",
+        "Set many keys of a layer's transform in one call, returns how many. Use it for any movement with more than one key",
+    ),
+    edit(
+        "set_bone_keys",
+        "layer: number, keys: [object] (each: bone, degrees, frame, and interp as in set_key_interpolation)",
+        "Set many bone angles over many frames in one call, returns how many. Use it for a pose or a whole walk",
+    ),
+    edit(
+        "bind_layer",
+        "id: number, bone: number (optional)",
+        "Attach artwork inside a bone layer to one bone, or without a bone to the bones around each point, so it bends smoothly",
+    ),
     edit("undo", "", "Undo the last step; returns whether anything changed"),
     edit(
         "redo",
@@ -399,6 +448,7 @@ pub fn call(api: &mut Api<'_>, method: &str, params: &Value) -> Result<Value, Ap
         "api.methods" => Ok(Value::Array(
             METHODS
                 .iter()
+                .chain(HOST_METHODS)
                 .map(|m| json!({"name": m.name, "params": m.params, "edits": m.edits, "permission": m.permission().as_str(), "about": m.about}))
                 .collect(),
         )),
@@ -707,6 +757,15 @@ pub fn call(api: &mut Api<'_>, method: &str, params: &Value) -> Result<Value, Ap
             Ok(Value::Null)
         }
         "add_shape" => json_of(api.add_shape(param(params, "layer")?, param(params, "shape")?)?),
+        "set_gradient" => {
+            api.set_gradient(
+                param(params, "layer")?,
+                param(params, "index")?,
+                param(params, "gradient")?,
+            )?;
+            Ok(Value::Null)
+        }
+        "remove_gradient" => json_of(api.remove_gradient(param(params, "layer")?, param(params, "index")?)?),
         "offset_shape" => json_of(api.offset_shape(
             param(params, "layer")?,
             param(params, "index")?,
@@ -744,8 +803,21 @@ pub fn call(api: &mut Api<'_>, method: &str, params: &Value) -> Result<Value, Ap
         )?),
         "suggest_inbetween" => json_of(api.suggest_inbetween(param(params, "layer")?)?),
         "auto_rig" => json_of(api.auto_rig(param(params, "layers")?)?),
+        "add_path" => json_of(api.add_path(param(params, "layer")?, param(params, "path")?)?),
+        "move_layer" => {
+            let place: String = param(params, "place")?;
+            api.move_layer(param(params, "id")?, param(params, "target")?, &place)?;
+            Ok(Value::Null)
+        }
+        "set_layer_keys" => json_of(api.set_layer_keys(param(params, "id")?, param(params, "keys")?)?),
+        "set_bone_keys" => json_of(api.set_bone_keys(param(params, "layer")?, param(params, "keys")?)?),
+        "bind_layer" => json_of(api.bind_layer(param(params, "id")?, optional(params, "bone")?)?),
         "undo" => json_of(api.undo()?),
         "redo" => json_of(api.redo()?),
+        host if HOST_METHODS.iter().any(|m| m.name == host) => Err(ApiError::new(
+            ErrorCode::InvalidArgument,
+            format!("this host cannot run \"{host}\": it has nothing to draw with"),
+        )),
         other => Err(ApiError::new(
             ErrorCode::NotFound,
             format!("there is no method \"{other}\""),
@@ -810,7 +882,7 @@ pub fn handle_line_as(api: &mut Api<'_>, line: &str, permissions: Permissions) -
             ),
         );
         failure(id, e)
-    } else if METHODS.iter().any(|m| m.name == method) {
+    } else if METHODS.iter().chain(HOST_METHODS).any(|m| m.name == method) {
         match call(api, method, &params) {
             Ok(result) => reply(id, result),
             Err(e) => failure(id, e),

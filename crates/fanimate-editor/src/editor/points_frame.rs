@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fanimate_core::{Affine2, LayerId, Path, PathCmd, Vec2};
+use fanimate_core::{Affine2, Gradient, LayerId, Path, PathCmd, Vec2};
 
 use super::handles::{axis, keep_open, wrap_pi};
 use super::{Editor, Handle, HandleMods, SelectionFrame, StatusKind, plural};
@@ -33,6 +33,9 @@ struct Start {
     world: Affine2,
     /// The numbers of the chosen points.
     points: BTreeSet<usize>,
+    /// The shape's gradient when every one of its points is chosen and none
+    /// is keyed: it turns with them.
+    gradient: Option<Gradient>,
 }
 
 pub(super) struct PointsDrag {
@@ -200,8 +203,10 @@ impl Editor {
                 if points.is_empty() {
                     return None;
                 }
+                let whole = points.len() == count && shape.path_keys.is_empty();
                 Some(Start {
                     key,
+                    gradient: shape.gradient().filter(|_| whole).cloned(),
                     path: shape.path_at(at).into_owned(),
                     world,
                     points,
@@ -289,6 +294,11 @@ impl Editor {
                 }
                 shape.key_path(frame, path, keying.interp);
             } else {
+                if let Some(g) = &s.gradient
+                    && let (Some(from), Some(to)) = (s.path.tight_box(), path.tight_box())
+                {
+                    shape.gradient_fill = Some(g.carried(local, from, to));
+                }
                 shape.set_path_at(frame, path, keying);
             }
         }

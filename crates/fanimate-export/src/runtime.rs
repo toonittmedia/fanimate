@@ -193,6 +193,9 @@ pub fn bake_with(doc: &Document, range: Option<(i32, i32)>, tolerance: f32) -> R
             if item.shape.hidden_edges().is_some() || item.shape.trim != Vec2::new(0.0, 1.0) {
                 report.add("hidden edges and stroke exposure drawn as whole strokes");
             }
+            if item.shape.gradient().is_some() {
+                report.add("gradients drawn as one colour");
+            }
             if style.fill.is_some_and(|c| c.a * item.opacity < 0.999)
                 || style.stroke.is_some_and(|s| s.color.a * item.opacity < 0.999)
             {

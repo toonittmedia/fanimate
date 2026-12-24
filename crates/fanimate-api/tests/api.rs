@@ -1925,3 +1925,228 @@ fn offset_shape_adds_an_offset_outline_beside_a_shape() {
     };
     assert_eq!(count, 1);
 }
+
+#[test]
+fn a_layer_goes_behind_another_wherever_the_playhead_is() {
+    let mut ed = fresh();
+    let mut api = Api::new(&mut ed);
+    let boy = api.add_layer("vector", "Boy", None).unwrap();
+    let sun = api.add_layer("vector", "Sun", None).unwrap();
+    let group = api.add_layer("group", "Sky", None).unwrap();
+    ed.go_to(20);
+    let selected = ed.selection.clone();
+    let mut api = Api::new(&mut ed);
+    api.move_layer(sun, boy, "below").unwrap();
+    assert_eq!(
+        api.move_layer(sun, boy, "into").unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    assert!(api.move_layer(sun, sun, "above").is_err());
+    assert!(api.move_layer(sun, boy, "beside").is_err());
+    assert_eq!(
+        api.move_layer(99, boy, "above").unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    let ids = |ed: &Editor| ed.doc.layers.iter().map(|l| l.id.0).collect::<Vec<_>>();
+    assert_eq!(ids(&ed), [sun, boy, group], "the first layer is drawn first");
+    assert_eq!((ed.frame, &ed.selection), (20.0, &selected));
+    Api::new(&mut ed).move_layer(sun, group, "into").unwrap();
+    assert_eq!(ids(&ed), [boy, group]);
+    ed.run(Action::Undo);
+    assert_eq!(ids(&ed), [sun, boy, group]);
+}
+
+#[test]
+fn many_keys_are_one_step_and_one_bad_key_sets_none() {
+    let mut ed = fresh();
+    let mut api = Api::new(&mut ed);
+    let ball = api.add_layer("vector", "Ball", None).unwrap();
+    let keys = |json: &str| serde_json::from_str::<Vec<fanimate_api::TransformKey>>(json).unwrap();
+    let set = api.set_layer_keys(
+        ball,
+        keys(
+            r#"[{"x": 10, "y": 5}, {"frame": 12, "x": 200, "interp": {"bezier": [0.25, 0.1, 0.25, 1]}},
+                {"frame": 24, "x": 400, "rotation": 90, "interp": {"ease": "bounce"}}]"#,
+        ),
+    );
+    assert_eq!(set.unwrap(), 3);
+    let position = &ed
+        .doc
+        .find(fanimate_core::LayerId(ball))
+        .unwrap()
+        .transform
+        .position;
+    assert_eq!(position.keys.len(), 3);
+    assert_eq!(position.sample(24.0), fanimate_core::Vec2::new(400.0, 5.0));
+    assert_eq!(
+        position.keys[1].interp,
+        fanimate_core::Interpolation::Bezier(fanimate_core::Bezier([250, 100, 250, 1000]))
+    );
+    let before = ed.history.cursor();
+    let mut api = Api::new(&mut ed);
+    assert!(
+        api.set_layer_keys(ball, keys(r#"[{"frame": 30, "x": 1}, {"frame": -4, "x": 2}]"#))
+            .is_err()
+    );
+    assert!(
+        api.set_layer_keys(ball, keys(r#"[{"frame": 30, "x": 1, "interp": "wobbly"}]"#))
+            .is_err()
+    );
+    assert!(api.set_layer_keys(ball, Vec::new()).is_err());
+    assert_eq!(ed.history.cursor(), before);
+    ed.run(Action::Undo);
+    let position = &ed
+        .doc
+        .find(fanimate_core::LayerId(ball))
+        .unwrap()
+        .transform
+        .position;
+    assert!(position.keys.is_empty(), "all of them were one step");
+}
+
+#[test]
+fn a_path_is_drawn_from_svg_data() {
+    let mut ed = fresh();
+    let mut api = Api::new(&mut ed);
+    let art = api.add_layer("vector", "Leaf", None).unwrap();
+    let path = |d: &str| fanimate_api::PathSpec {
+        d: d.into(),
+        fill: Some("#22aa44".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        api.add_path(art, path("M0 0 C 40 -40, 80 -40, 120 0 Q 60 60 0 0 Z"))
+            .unwrap(),
+        0
+    );
+    // a straight line has no height, and is still a path
+    assert_eq!(api.add_path(art, path("M 0,10 H 90")).unwrap(), 1);
+    for bad in ["", "hello", "10 10 L 5 5", "M0 0\"/><script>", "M0 0 L 9e9 9e9"] {
+        assert_eq!(
+            api.add_path(art, path(bad)).unwrap_err().code,
+            ErrorCode::InvalidArgument,
+            "{bad}"
+        );
+    }
+    let LayerKind::Vector { shapes } = &ed.doc.find(fanimate_core::LayerId(art)).unwrap().kind else {
+        panic!("a vector layer")
+    };
+    assert_eq!(shapes.len(), 2);
+    assert_eq!(
+        shapes[0].path.on_curve_points()[1],
+        fanimate_core::Vec2::new(120.0, 0.0)
+    );
+}
+
+#[test]
+fn artwork_is_bound_and_posed_through_the_api() {
+    let mut ed = fresh();
+    let mut api = Api::new(&mut ed);
+    let rig = api.add_bone_layer("Leg").unwrap();
+    let art = api.add_layer("vector", "Skin", None).unwrap();
+    api.add_path(
+        art,
+        fanimate_api::PathSpec {
+            d: "M90 0 L110 0 L110 100 L110 200 L90 200 L90 100 Z".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(api.bind_layer(art, None).is_err(), "it is not inside the rig yet");
+    api.move_layer(art, rig, "into").unwrap();
+    assert!(api.bind_layer(art, None).is_err(), "the rig has no bones yet");
+    let thigh = api.add_bone(rig, "Thigh", None, 100.0, 0.0, 100.0).unwrap();
+    let shin = api.add_bone(rig, "Shin", Some(thigh), 100.0, 0.0, 100.0).unwrap();
+    assert_eq!(api.bind_layer(art, None).unwrap(), 1);
+    let keys = [(thigh, 20.0, 1), (shin, -30.0, 1), (shin, 0.0, 12)]
+        .map(|(bone, degrees, frame)| fanimate_api::BoneKey {
+            bone,
+            degrees,
+            frame: Some(frame),
+            interp: Some("linear".into()),
+        })
+        .to_vec();
+    assert_eq!(api.set_bone_keys(rig, keys.clone()).unwrap(), 3);
+    let mut wrong = keys;
+    wrong[2].bone = 77;
+    assert_eq!(
+        api.set_bone_keys(rig, wrong).unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    let shape = |ed: &Editor| match &ed.doc.find(fanimate_core::LayerId(art)).unwrap().kind {
+        LayerKind::Vector { shapes } => shapes[0].clone(),
+        _ => panic!("a vector layer"),
+    };
+    assert!(shape(&ed).skin.is_some());
+    Api::new(&mut ed).bind_layer(art, Some(shin)).unwrap();
+    assert!(shape(&ed).skin.is_none());
+    assert_eq!(shape(&ed).bone, Some(1));
+}
+
+#[test]
+fn a_shape_is_filled_with_a_gradient_and_goes_back_to_one_colour() {
+    let mut ed = fresh();
+    let mut api = Api::new(&mut ed);
+    let layer = api.add_layer("vector", "Sky", None).unwrap();
+    let shape = fanimate_api::ShapeSpec {
+        kind: "rectangle".into(),
+        width: 200.0,
+        height: 100.0,
+        ..Default::default()
+    };
+    let index = api.add_shape(layer, shape).unwrap();
+    let stop = |at, color: &str| fanimate_api::GradientStopSpec {
+        at,
+        color: color.into(),
+    };
+    let spec = fanimate_api::GradientSpec {
+        kind: "linear".into(),
+        stops: vec![stop(1.0, "#ffffff"), stop(0.0, "#0000ff")],
+        ..Default::default()
+    };
+    api.set_gradient(layer, index, spec.clone()).unwrap();
+    // what is wrong is refused and changes nothing
+    for bad in [
+        fanimate_api::GradientSpec {
+            kind: "conical".into(),
+            ..spec.clone()
+        },
+        fanimate_api::GradientSpec {
+            stops: vec![stop(0.0, "#ffffff")],
+            ..spec.clone()
+        },
+        fanimate_api::GradientSpec {
+            stops: vec![stop(0.0, "blue-ish"), stop(1.0, "#ffffff")],
+            ..spec.clone()
+        },
+        fanimate_api::GradientSpec {
+            stops: vec![stop(0.0, "#000000"), stop(7.0, "#ffffff")],
+            ..spec.clone()
+        },
+        fanimate_api::GradientSpec {
+            kind: "radial".into(),
+            angle: Some(10.0),
+            ..spec.clone()
+        },
+        fanimate_api::GradientSpec {
+            end: Some([0.5, 0.0]),
+            ..spec.clone()
+        },
+    ] {
+        assert!(api.set_gradient(layer, index, bad).is_err());
+    }
+    assert!(api.set_gradient(layer, 9, spec.clone()).is_err());
+    let gradient = |ed: &Editor| match &ed.doc.find(fanimate_core::LayerId(layer)).unwrap().kind {
+        LayerKind::Vector { shapes } => shapes[0].gradient().cloned(),
+        _ => panic!(),
+    };
+    let g = gradient(&ed).expect("filled with it");
+    assert_eq!((g.start.y, g.end.y), (0.0, 1.0), "top to bottom unless told");
+    assert_eq!(g.stops[0].color, fanimate_core::Color::rgb(0.0, 0.0, 1.0));
+    let mut api = Api::new(&mut ed);
+    assert!(api.remove_gradient(layer, index).unwrap());
+    assert!(!api.remove_gradient(layer, index).unwrap());
+    assert!(gradient(&ed).is_none());
+    ed.run(Action::Undo);
+    assert_eq!(gradient(&ed), Some(g), "one undo step brings it back");
+}

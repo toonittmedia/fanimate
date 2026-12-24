@@ -22,8 +22,9 @@ use std::fmt::Write;
 use fanimate_core::eval::Evaluator;
 use fanimate_core::{Affine2, Color, Document, Path, Vec2, camera_at};
 
+use crate::gradient::{Defs, Fill, fill_of};
 use crate::report::Report;
-use crate::svg::{num, paint, path_data};
+use crate::svg::{num, path_data};
 
 /// The most frames one animated SVG bakes.
 pub const MAX_FRAMES: usize = 5_000;
@@ -36,6 +37,7 @@ const COMPOSITING_NOTE: &str = "masks, clips, blend modes and flattened groups d
 #[derive(Clone, Debug, PartialEq)]
 struct Look {
     d: String,
+    /// `#rrggbb`, or the `url(#...)` of a gradient.
     color: String,
     alpha: String,
     /// A stroke's width.
@@ -65,6 +67,7 @@ pub fn animated(doc: &Document, range: Option<(i32, i32)>) -> Result<(String, Re
     let mut index: HashMap<(u32, usize, String, bool), usize> = HashMap::new();
     let mut evaluator = Evaluator::for_render();
     let mut items = Vec::new();
+    let mut defs = Defs::default();
 
     for n in 0..count {
         let frame = start + n as i32;
@@ -107,17 +110,24 @@ pub fn animated(doc: &Document, range: Option<(i32, i32)>) -> Result<(String, Re
                 continue;
             }
             let part = format!("{:?}", item.part);
-            let translucent = |c: Color| c.a * item.opacity < 0.999;
-            if style.fill.is_some_and(translucent) || style.stroke.is_some_and(|s| translucent(s.color)) {
+            let fill = fill_of(item);
+            if fill.as_ref().is_some_and(|f| f.is_translucent(item.opacity))
+                || style.stroke.is_some_and(|s| s.color.a * item.opacity < 0.999)
+            {
                 report.add("translucent shapes blended in sRGB, so they can look different from the canvas");
             }
-            if let Some(fill) = style.fill {
+            if let Some(fill) = fill {
                 let d = path_data(&item.shape.path, t);
                 if !d.is_empty() {
+                    // a gradient that moves is a new one on every frame it does
+                    let (color, a) = match fill {
+                        Fill::Color(c) => (hex(c), c.a),
+                        Fill::Gradient(g, m) => (defs.add(g, m), 1.0),
+                    };
                     let look = Look {
                         d,
-                        color: hex(fill),
-                        alpha: num((fill.a * item.opacity).clamp(0.0, 1.0)),
+                        color,
+                        alpha: num((a * item.opacity).clamp(0.0, 1.0)),
                         width: None,
                     };
                     let key = (item.layer.0, item.index, part.clone(), false);
@@ -180,13 +190,14 @@ pub fn animated(doc: &Document, range: Option<(i32, i32)>) -> Result<(String, Re
     let dur = format!("{}s", num(seconds.max(0.001)));
     for track in &tracks {
         write_track(&mut out, track, &dur, count);
-        if out.len() > MAX_BYTES {
+        if out.len() + defs.len() > MAX_BYTES {
             return Err(format!(
                 "This animation would make an SVG of more than {} MB. Export a shorter range, or use Lottie, which keeps files smaller.",
                 MAX_BYTES / (1024 * 1024)
             ));
         }
     }
+    out.push_str(&defs.element());
     out.push_str("</svg>\n");
     Ok((out, report))
 }
@@ -281,21 +292,13 @@ fn write_track(out: &mut String, track: &Track, dur: &str, count: usize) {
     let hidden_first = track.frames[0].is_none();
     let _ = write!(out, "<path d=\"{}\"", first.d);
     if track.stroke {
-        let _ = write!(
-            out,
-            " fill=\"none\"{}",
-            paint("stroke", color_of(&first.color), 1.0)
-        );
+        let _ = write!(out, " fill=\"none\" stroke=\"{}\"", first.color);
         let _ = write!(out, " stroke-width=\"{}\"", first.width.as_deref().unwrap_or("1"));
         if track.round {
             out.push_str(" stroke-linecap=\"round\" stroke-linejoin=\"round\"");
         }
     } else {
-        let _ = write!(
-            out,
-            "{} fill-rule=\"nonzero\"",
-            paint("fill", color_of(&first.color), 1.0)
-        );
+        let _ = write!(out, " fill=\"{}\" fill-rule=\"nonzero\"", first.color);
     }
     if first.alpha != "1" {
         let _ = write!(out, " {opacity_attr}=\"{}\"", first.alpha);
@@ -343,15 +346,40 @@ fn write_track(out: &mut String, track: &Track, dur: &str, count: usize) {
     out.push_str("</path>\n");
 }
 
-/// The colour a `#rrggbb` string names, for reuse of the one-frame writer.
-fn color_of(hex: &str) -> Color {
-    Color::from_hex(hex).unwrap_or(Color::BLACK)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use fanimate_core::{Interpolation, LayerKind, Shape, Style};
+
+    #[test]
+    fn a_gradient_is_written_once_and_a_moving_one_steps_through_its_places() {
+        use fanimate_core::{Gradient, GradientStop};
+        let mut s = square();
+        s.set_gradient(Some(Gradient::radial(vec![
+            GradientStop {
+                at: 0.0,
+                color: Color::WHITE,
+            },
+            GradientStop {
+                at: 1.0,
+                color: Color::BLACK,
+            },
+        ])));
+        let (mut doc, id) = doc_with(vec![s]);
+        let (still, report) = animated(&doc, None).unwrap();
+        assert!(report.is_empty(), "{report:?}");
+        assert_eq!(still.matches("<radialGradient").count(), 1);
+        assert!(still.contains(" fill=\"url(#g1)\""), "{still}");
+        let position = &mut doc.find_mut(id).unwrap().transform.position;
+        position.set_key(1, Vec2::ZERO, Interpolation::Linear);
+        position.set_key(5, Vec2::new(40.0, 0.0), Interpolation::Linear);
+        let (moving, _) = animated(&doc, None).unwrap();
+        assert_eq!(moving.matches("<radialGradient").count(), 5);
+        assert!(
+            moving.contains("values=\"url(#g1);url(#g2);url(#g3);url(#g4);url(#g5)\""),
+            "{moving}"
+        );
+    }
 
     fn doc_with(shapes: Vec<Shape>) -> (Document, fanimate_core::LayerId) {
         let mut doc = Document::new("anim", 200.0, 100.0, 10.0);

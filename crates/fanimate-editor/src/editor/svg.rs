@@ -3,15 +3,19 @@
 //! Each top-level group of the file (an Inkscape or Illustrator layer)
 //! becomes a vector layer, inside a group named after the file, so
 //! artwork drawn elsewhere arrives in pieces ready to rig. Shapes keep
-//! their outlines and solid colours. What Fanimate cannot draw yet
-//! (gradients, filters and the like) is simplified or left out, and the
+//! their outlines, colours and gradients. What Fanimate cannot draw yet
+//! (patterns, filters and the like) is simplified or left out, and the
 //! import says so rather than dropping it silently. Text comes in as text
 //! layers (see `svg_text`), above the shapes: SVG's drawing order between
 //! text and shapes is not kept.
 
 use std::collections::HashMap;
 
-use fanimate_core::{Color, Layer, LayerId, LayerKind, Path, Shape, Style, Vec2};
+use fanimate_core::gradient::thin_stops;
+use fanimate_core::{
+    Affine2, Color, Gradient, GradientKind, GradientStop, Layer, LayerId, LayerKind, Path, Shape, Spread,
+    Style, Vec2,
+};
 use usvg::roxmltree;
 use usvg::tiny_skia_path::PathSegment;
 
@@ -27,6 +31,7 @@ const REFIT_TOLERANCE: f32 = 0.1;
 #[derive(Default, Debug, PartialEq)]
 struct Notes {
     text: usize,
+    /// Gradients on outlines, and any fill's that has no size.
     gradients: usize,
     patterns: usize,
     dashes: usize,
@@ -55,7 +60,7 @@ impl Notes {
             out.push(format!("{p} left out (import pictures on their own)"));
         }
         let fills = self.gradients + self.patterns;
-        if let Some(g) = count(fills, "gradient or pattern", "gradients and patterns") {
+        if let Some(g) = count(fills, "gradient line or pattern", "gradient lines and patterns") {
             let colour = if fills == 1 {
                 "a solid colour"
             } else {
@@ -205,11 +210,25 @@ fn read(name: &str, bytes: &[u8]) -> Result<(Pieces, Vec2, Notes, Vec<SvgText>),
     {
         root = only;
     }
+    // shapes outside a group make layers too, each where the file draws them
     let mut pieces: Pieces = Vec::new();
     let mut loose = Vec::new();
+    let mut named = false;
+    let mut flush = |loose: &mut Vec<Shape>, pieces: &mut Pieces| {
+        if !loose.is_empty() {
+            let title = if std::mem::replace(&mut named, true) {
+                format!("Layer {}", pieces.len() + 1)
+            } else {
+                stem(name)
+            };
+            pieces.push((title, std::mem::take(loose)));
+        }
+    };
     for node in root.children() {
         match node {
-            usvg::Node::Group(g) => {
+            // (usvg wraps a lone shape with a transform or opacity in a group of its own)
+            usvg::Node::Group(g) if !(g.id().is_empty() && matches!(g.children(), [usvg::Node::Path(_)])) => {
+                flush(&mut loose, &mut pieces);
                 let mut shapes = Vec::new();
                 collect(g, 1.0, &mut shapes, &mut notes);
                 if !shapes.is_empty() {
@@ -226,9 +245,7 @@ fn read(name: &str, bytes: &[u8]) -> Result<(Pieces, Vec2, Notes, Vec<SvgText>),
             other => collect_node(other, 1.0, &mut loose, &mut notes),
         }
     }
-    if !loose.is_empty() {
-        pieces.insert(0, (stem(name), loose));
-    }
+    flush(&mut loose, &mut pieces);
     let size = tree.size();
     let page = Vec2::new(size.width(), size.height());
     let (texts, text_skipped) = match roxmltree::Document::parse(text) {
@@ -310,9 +327,12 @@ fn shape(p: &usvg::Path, opacity: f32, notes: &mut Notes) -> Option<Shape> {
     if path.cmds.is_empty() || !path.points().all(|v| v.is_finite()) {
         return None;
     }
-    let fill = p
-        .fill()
-        .map(|f| paint(f.paint(), opacity * f.opacity().get(), notes));
+    let fade = p.fill().map_or(1.0, |f| opacity * f.opacity().get());
+    let gradient = p.fill().and_then(|f| gradient(f.paint(), affine(ts), fade));
+    let fill = p.fill().map(|f| match &gradient {
+        Some((g, _)) => g.flat,
+        None => paint(f.paint(), fade, notes),
+    });
     // the renderer fills by the non-zero rule; outlines that overlap
     // themselves are refitted when the file asks for even-odd
     if p.fill().is_some_and(|f| f.rule() == usvg::FillRule::EvenOdd) && subpaths(&path) > 1 {
@@ -327,19 +347,96 @@ fn shape(p: &usvg::Path, opacity: f32, notes: &mut Notes) -> Option<Shape> {
             width: s.width().get() * scale,
         }
     });
-    Some(Shape::new(p.id(), path, Style { fill, stroke }))
+    let mut shape = Shape::new(p.id(), path, Style { fill, stroke });
+    if let Some((mut g, frame)) = gradient
+        && let Some(outline) = shape.path.tight_box()
+    {
+        let to_box = outline.to_shape().inverse();
+        for p in [&mut g.start, &mut g.end, &mut g.side]
+            .into_iter()
+            .chain(g.focus.as_mut())
+        {
+            *p = to_box.transform_point2(frame.transform_point2(*p));
+        }
+        if g.problem().is_none() {
+            shape.set_gradient(Some(g));
+        } else {
+            notes.gradients += 1;
+        }
+    }
+    Some(shape)
+}
+
+fn affine(t: usvg::Transform) -> Affine2 {
+    Affine2::from_cols_array(&[t.sx, t.ky, t.kx, t.sy, t.tx, t.ty])
+}
+
+/// A gradient paint, with its points still in its own space, and the way from
+/// there to the shape's. `None` for any other paint, and for a gradient with
+/// no length, which SVG fills with one colour.
+fn gradient(paint: &usvg::Paint, to_shape: Affine2, opacity: f32) -> Option<(Gradient, Affine2)> {
+    let (base, kind, start, end, side, focus, inner) = match paint {
+        usvg::Paint::LinearGradient(g) => {
+            let (a, b) = (Vec2::new(g.x1(), g.y1()), Vec2::new(g.x2(), g.y2()));
+            let base: &usvg::BaseGradient = g;
+            (base, GradientKind::Linear, a, b, a + (b - a).perp(), None, 0.0)
+        }
+        usvg::Paint::RadialGradient(g) => {
+            let (c, r) = (Vec2::new(g.cx(), g.cy()), g.r().get());
+            let f = Vec2::new(g.fx(), g.fy());
+            let base: &usvg::BaseGradient = g;
+            (
+                base,
+                GradientKind::Radial,
+                c,
+                c + Vec2::new(r, 0.0),
+                c + Vec2::new(0.0, r),
+                (f != c).then_some(f),
+                (g.fr().get() / r).clamp(0.0, 1.0),
+            )
+        }
+        _ => return None,
+    };
+    let frame = to_shape * affine(base.transform());
+    let across = frame.transform_vector2(end - start);
+    let area = across.perp_dot(frame.transform_vector2(side - start)).abs();
+    if !(area.is_finite() && area > 1.0e-6) {
+        return None;
+    }
+    let mut stops: Vec<GradientStop> = base
+        .stops()
+        .iter()
+        .map(|s| GradientStop {
+            // a first circle that has a size starts the colours further out
+            at: inner + s.offset().get() * (1.0 - inner),
+            color: rgb(s.color(), s.opacity().get() * opacity),
+        })
+        .collect();
+    if stops.len() < 2 {
+        return None;
+    }
+    thin_stops(&mut stops);
+    let mut g = Gradient::new(kind, start, end, side, stops);
+    g.focus = focus;
+    g.spread = match base.spread_method() {
+        usvg::SpreadMethod::Pad => Spread::Pad,
+        usvg::SpreadMethod::Reflect => Spread::Reflect,
+        usvg::SpreadMethod::Repeat => Spread::Repeat,
+    };
+    Some((g, frame))
+}
+
+fn rgb(c: usvg::Color, a: f32) -> Color {
+    Color::rgba(
+        f32::from(c.red) / 255.0,
+        f32::from(c.green) / 255.0,
+        f32::from(c.blue) / 255.0,
+        a,
+    )
 }
 
 /// A paint as one colour: a gradient's average, a pattern's grey.
 fn paint(paint: &usvg::Paint, opacity: f32, notes: &mut Notes) -> Color {
-    let rgb = |c: usvg::Color, a: f32| {
-        Color::rgba(
-            f32::from(c.red) / 255.0,
-            f32::from(c.green) / 255.0,
-            f32::from(c.blue) / 255.0,
-            a,
-        )
-    };
     let average = |stops: &[usvg::Stop]| {
         let n = stops.len().max(1) as f32;
         let sum = stops.iter().fold([0.0f32; 4], |acc, s| {
@@ -363,6 +460,40 @@ fn paint(paint: &usvg::Paint, opacity: f32, notes: &mut Notes) -> Color {
             Color::rgba(0.5, 0.5, 0.5, opacity)
         }
     }
+}
+
+/// The outline that SVG path data (the `d` of a `<path>`) draws.
+pub fn path_from_svg(data: &str) -> Result<Path, String> {
+    const MOST: usize = 200_000;
+    let data = data.trim();
+    let known =
+        |c: char| c.is_ascii_digit() || c.is_ascii_whitespace() || "+-.,eEMmLlHhVvCcSsQqTtAaZz".contains(c);
+    if data.len() > MOST {
+        return Err(format!("path data is at most {MOST} characters"));
+    }
+    if !data.starts_with(['M', 'm']) || !data.chars().all(known) {
+        return Err("path data starts with M and holds only SVG path commands and numbers".to_owned());
+    }
+    let file = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><path fill="#000" stroke="#000" d="{data}"/></svg>"##
+    );
+    let tree = usvg::Tree::from_str(&file, &usvg::Options::default())
+        .map_err(|e| format!("the path could not be read: {e}"))?;
+    fn first(group: &usvg::Group) -> Option<&usvg::Path> {
+        group.children().iter().find_map(|node| match node {
+            usvg::Node::Path(path) => Some(&**path),
+            usvg::Node::Group(group) => first(group),
+            _ => None,
+        })
+    }
+    let path = first(tree.root())
+        .map(|p| convert(p.data()))
+        .ok_or("the path draws nothing")?;
+    let far = |p: &Vec2| !p.is_finite() || p.abs().max_element() > 1.0e6;
+    if path.on_curve_points().iter().any(far) {
+        return Err("the path goes too far from the page".to_owned());
+    }
+    Ok(path)
 }
 
 /// A tiny-skia path as ours. Quadratic curves become cubic ones.
@@ -491,9 +622,77 @@ mod tests {
         let id = ed.import_svg("icon.svg", svg.as_bytes()).unwrap();
         let layer = ed.doc.find(id).unwrap();
         assert_eq!(layer.name, "icon");
-        let fill = vector(layer)[0].style.fill.unwrap();
-        assert!((fill.r - 0.5).abs() < 0.01, "gradient averaged: {fill:?}");
-        assert!(ed.status.as_ref().unwrap().1.contains("became a solid colour"));
+        let shape = &vector(layer)[0];
+        let fill = shape.style.fill.unwrap();
+        assert!((fill.r - 0.5).abs() < 0.01, "one colour stands for it: {fill:?}");
+        let g = shape.gradient().expect("the gradient came in");
+        assert!(g.start.abs_diff_eq(Vec2::ZERO, 1e-4) && g.end.abs_diff_eq(Vec2::new(1.0, 0.0), 1e-4));
+        assert_eq!(ed.status.as_ref().unwrap().1, "Imported icon.svg");
+        assert!(fanimate_fnm::validate(&ed.doc).is_clean());
+    }
+
+    #[test]
+    fn gradients_keep_their_place_kind_and_opacity_and_a_gradient_line_is_one_colour() {
+        let mut ed = Editor::untitled();
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 100 50">
+            <defs>
+              <linearGradient id="a" gradientUnits="userSpaceOnUse" x1="10" y1="0" x2="30" y2="0" spreadMethod="reflect"
+                gradientTransform="translate(10 0)"><stop offset="0.2" stop-color="#f00"/>
+                <stop offset="1" stop-color="#00f" stop-opacity="0.5"/></linearGradient>
+              <radialGradient id="b" cx="0.5" cy="0.5" r="0.5" fx="0.25" fy="0.5">
+                <stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#000"/></radialGradient>
+            </defs>
+            <rect x="10" y="10" width="40" height="20" fill="url(#a)" opacity="0.5"/>
+            <ellipse cx="80" cy="25" rx="10" ry="20" fill="url(#b)" stroke="url(#b)"/></svg>"##;
+        let id = ed.import_svg("art.svg", svg.as_bytes()).unwrap();
+        let shapes = vector(ed.doc.find(id).unwrap());
+        let (g, place) = shapes[0].placed_gradient().unwrap();
+        // the view box doubles everything: from x 40 to x 80
+        assert!(
+            place
+                .transform_point2(Vec2::ZERO)
+                .abs_diff_eq(Vec2::new(40.0, 0.0), 1e-2)
+        );
+        assert!(
+            place
+                .transform_point2(Vec2::X)
+                .abs_diff_eq(Vec2::new(80.0, 0.0), 1e-2)
+        );
+        assert_eq!((g.kind, g.spread), (GradientKind::Linear, Spread::Reflect));
+        assert!((g.stops[0].at - 0.2).abs() < 1e-6);
+        assert!((g.stops[0].color.a - 0.5).abs() < 1e-2 && (g.stops[1].color.a - 0.25).abs() < 1e-2);
+        let (g, place) = shapes[1].placed_gradient().unwrap();
+        assert_eq!(g.kind, GradientKind::Radial);
+        assert!(
+            place
+                .transform_point2(Vec2::Y)
+                .abs_diff_eq(Vec2::new(160.0, 90.0), 1e-1),
+            "an oval"
+        );
+        assert!(g.focus_in_frame().abs_diff_eq(Vec2::new(-0.5, 0.0), 1e-3));
+        let status = &ed.status.as_ref().unwrap().1;
+        assert!(
+            status.contains("1 gradient line or pattern became a solid colour"),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn shapes_outside_a_group_keep_their_place_in_the_drawing_order() {
+        let mut ed = Editor::untitled();
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30">
+            <rect id="back" width="30" height="30" opacity="0.5"/><rect id="wall" width="20" height="20"/>
+            <g id="body"><rect width="9" height="9"/><rect width="8" height="8"/></g>
+            <rect id="hat" width="5" height="5" transform="rotate(9)"/></svg>"##;
+        let id = ed.import_svg("art.svg", svg.as_bytes()).unwrap();
+        let layers = ed.doc.find(id).unwrap().kind.children().unwrap();
+        let got: Vec<(&str, usize)> = layers
+            .iter()
+            .map(|l| (l.name.as_str(), vector(l).len()))
+            .collect();
+        assert_eq!(got, [("art", 2), ("body", 2), ("Layer 3", 1)]);
+        assert_eq!(vector(&layers[0])[1].name, "wall");
+        assert_eq!(vector(&layers[2])[0].name, "hat");
     }
 
     #[test]

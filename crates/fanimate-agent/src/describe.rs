@@ -15,6 +15,48 @@ pub struct Step {
     pub frame: Option<i32>,
 }
 
+/// The line for a call that only looks, shown while an agent works.
+pub fn looked(method: &str, params: &Value, name_of: &dyn Fn(u32) -> Option<String>) -> String {
+    if method == "render_frame" {
+        let frames: Vec<i64> = params["frames"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_i64)
+            .collect();
+        return match (frames.as_slice(), params["frame"].as_i64()) {
+            ([first, .., last], _) => {
+                format!("Looked at {} frames, {first} to {last}", frames.len())
+            }
+            ([one], _) => format!("Looked at frame {one}"),
+            ([], Some(one)) => format!("Looked at frame {one}"),
+            ([], None) => "Looked at the current frame".to_owned(),
+        };
+    }
+    let name = params["layer"]
+        .as_u64()
+        .or_else(|| params["id"].as_u64())
+        .and_then(|id| u32::try_from(id).ok())
+        .and_then(name_of);
+    let what = match method {
+        "document" => "the project's settings",
+        "layers" => "the layers",
+        "bones" => "the bones",
+        "fonts" => "the fonts",
+        "curves" | "keys" => "the keys",
+        "actions" => "the actions",
+        "controllers" => "the controllers",
+        _ => match name {
+            Some(name) => return format!("Looked at \"{name}\""),
+            None => return "Looked at the project".to_owned(),
+        },
+    };
+    match name {
+        Some(name) => format!("Looked at {what} of \"{name}\""),
+        None => format!("Looked at {what}"),
+    }
+}
+
 /// The line for a call that worked, or `None` for a query. `name_of` gives a
 /// layer's name from its id.
 pub fn step(
@@ -76,6 +118,24 @@ pub fn step(
             };
             (format!("Drew {article} {kind}{}", on(target)), target)
         }
+        "add_path" => (format!("Drew a path{}", on(target)), target),
+        "set_gradient" => (format!("Filled a shape with a gradient{}", on(target)), target),
+        "remove_gradient" => (format!("Took a gradient off a shape{}", on(target)), target),
+        "move_layer" => {
+            let other = number("target").and_then(name_of);
+            let place = match text_param("place") {
+                Some("below") => "behind",
+                Some("into") => "into",
+                _ => "in front of",
+            };
+            let quoted = |name: Option<String>, or: &str| name.map_or(or.to_owned(), |n| format!("\"{n}\""));
+            let name = quoted(target.and_then(name_of), "a layer");
+            let other = quoted(other, "another layer");
+            (format!("Moved {name} {place} {other}"), target)
+        }
+        "set_layer_keys" => (keys_set("key", result, params, &on(target)), target),
+        "set_bone_keys" => (keys_set("bone key", result, params, &on(target)), target),
+        "bind_layer" => (format!("Attached artwork to the bones{}", on(target)), target),
         "import_svg" => (
             format!("Imported artwork \"{}\"", text_param("name").unwrap_or("")),
             made,
@@ -136,7 +196,10 @@ pub fn step(
             format!("Renamed a layer to \"{}\"", text_param("name").unwrap_or("")),
             target,
         ),
-        "delete_layer" => (format!("Deleted layer {}", target.unwrap_or(0)), None),
+        "delete_layer" => match target.and_then(name_of) {
+            Some(name) => (format!("Deleted layer \"{name}\""), None),
+            None => ("Deleted a layer".to_owned(), None),
+        },
         "set_document" => ("Changed the project settings".to_owned(), None),
         "bake_spring" => (format!("Baked spring motion{}", on(target)), target),
         "bake_expression" => (format!("Baked an expression into keys{}", on(target)), target),
@@ -147,8 +210,33 @@ pub fn step(
     Some(Step {
         text,
         layer,
-        frame: frame.filter(|f| *f != 0),
+        frame: frame
+            .or_else(|| key_frames(params).map(|(_, last)| last))
+            .filter(|f| *f != 0),
     })
+}
+
+/// The first and last frame of a call's `keys`.
+fn key_frames(params: &Value) -> Option<(i32, i32)> {
+    let frames = params.get("keys")?.as_array()?.iter().map(|key| {
+        key.get("frame")
+            .and_then(Value::as_i64)
+            .and_then(|f| i32::try_from(f).ok())
+            .unwrap_or(0)
+    });
+    Some((frames.clone().min()?, frames.max()?))
+}
+
+/// "Set 24 keys on "Ball", frames 0 to 48".
+fn keys_set(what: &str, result: &Value, params: &Value, on: &str) -> String {
+    let count = result.as_u64().unwrap_or(0);
+    let plural = if count == 1 { "" } else { "s" };
+    match key_frames(params) {
+        Some((first, last)) if first != last => {
+            format!("Set {count} {what}{plural}{on}, frames {first} to {last}")
+        }
+        _ => format!("Set {count} {what}{plural}{on}"),
+    }
 }
 
 #[cfg(test)]
@@ -166,6 +254,63 @@ mod tests {
 
     fn step_of(method: &str, params: Value, result: Value) -> Option<Step> {
         step(method, &params, &result, &names)
+    }
+
+    #[test]
+    fn many_keys_and_moves_are_told_in_words() {
+        let say = |method: &str, params: Value, result: Value| step_of(method, params, result).unwrap();
+        let keys = say(
+            "set_layer_keys",
+            json!({"id": 3, "keys": [{"x": 1}, {"frame": 24, "x": 9}]}),
+            json!(2),
+        );
+        assert_eq!(keys.text, "Set 2 keys on \"Title\", frames 0 to 24");
+        assert_eq!(keys.frame, Some(24));
+        let one = say(
+            "set_bone_keys",
+            json!({"layer": 3, "keys": [{"bone": 1, "degrees": 5}]}),
+            json!(1),
+        );
+        assert_eq!(
+            (one.text.as_str(), one.frame),
+            ("Set 1 bone key on \"Title\"", None)
+        );
+        let moved = say(
+            "move_layer",
+            json!({"id": 3, "target": 8, "place": "below"}),
+            Value::Null,
+        );
+        assert_eq!(moved.text, "Moved \"Title\" behind another layer");
+        assert_eq!(
+            say("delete_layer", json!({"id": 3}), Value::Null).text,
+            "Deleted layer \"Title\""
+        );
+        assert_eq!(
+            say("delete_layer", json!({"id": 9}), Value::Null).text,
+            "Deleted a layer"
+        );
+    }
+
+    #[test]
+    fn looking_is_told_in_words() {
+        let name = |id| (id == 4).then(|| "Boy".to_owned());
+        let say = |method: &str, params: Value| looked(method, &params, &name);
+        assert_eq!(
+            say("render_frame", serde_json::json!({"frames": [1, 12, 96]})),
+            "Looked at 3 frames, 1 to 96"
+        );
+        assert_eq!(
+            say("render_frame", serde_json::json!({"frame": 12})),
+            "Looked at frame 12"
+        );
+        assert_eq!(say("render_frame", Value::Null), "Looked at the current frame");
+        assert_eq!(
+            say("bones", serde_json::json!({"layer": 4})),
+            "Looked at the bones of \"Boy\""
+        );
+        assert_eq!(say("layer", serde_json::json!({"id": 4})), "Looked at \"Boy\"");
+        assert_eq!(say("layers", Value::Null), "Looked at the layers");
+        assert_eq!(say("anything_new", Value::Null), "Looked at the project");
     }
 
     #[test]

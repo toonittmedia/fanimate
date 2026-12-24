@@ -299,6 +299,8 @@ pub struct UiState {
     pub toggle_assistant: bool,
     pub open_assistant: bool,
     pub assistant_shown: bool,
+    /// Files let go over the window, and when, until it is known where.
+    pub dropped: Option<(Vec<PathBuf>, f64)>,
     /// The docked panels on screen, for the Window menu.
     pub panels_shown: Vec<Tab>,
     pub window: titlebar::WindowState,
@@ -1376,8 +1378,12 @@ fn export_captions_dialog(shell: &mut Shell) {
     }
 }
 
+/// How long a drop waits for the pointer to say where it was, in seconds.
+const DROP_WAIT: f64 = 0.25;
+
 /// Files dropped on the window: projects open as tabs, and pictures, Photoshop
-/// and SVG files and sound are imported into the front document.
+/// and SVG files and sound are imported into the front document. Pictures
+/// dropped on the Assistant go with the message being written.
 fn handle_dropped_files(ctx: &egui::Context, shell: &mut Shell) {
     let dropped: Vec<PathBuf> = ctx.input(|i| {
         i.raw
@@ -1386,6 +1392,34 @@ fn handle_dropped_files(ctx: &egui::Context, shell: &mut Shell) {
             .map(|f| f.path().to_path_buf())
             .collect()
     });
+    if let Some(waiting) = &mut shell.ui.dropped {
+        waiting.0.extend(dropped);
+    } else if !dropped.is_empty() {
+        shell.ui.dropped = Some((dropped, ctx.input(|i| i.time)));
+    }
+    let Some((_, since)) = &shell.ui.dropped else {
+        return;
+    };
+    // The pointer is not followed while a file is dragged over the window, so where it was let
+    // go is only known once the pointer reports again.
+    let since = *since;
+    let (moved, at, now) = ctx.input(|i| {
+        let moved = i.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_)));
+        (moved, i.pointer.latest_pos(), i.time)
+    });
+    if !moved && now - since < DROP_WAIT {
+        ctx.request_repaint();
+        return;
+    }
+    let Some((dropped, _)) = shell.ui.dropped.take() else {
+        return;
+    };
+    let on_assistant = moved
+        && shell.ui.assistant_shown
+        && at.is_some_and(|at| shell.assistant.place.is_some_and(|p| p.contains(at)));
+    if on_assistant && crate::assistant::dropped(ctx, shell, &dropped) {
+        return;
+    }
     for path in dropped {
         if is_importable(&path) {
             if shell.docs.home_front() {

@@ -392,7 +392,17 @@ pub fn show(ui: &mut Ui, p: &Palette, blocks: &[Block]) {
                 ui.horizontal_top(|ui| {
                     ui.add_space(8.0 + *depth as f32 * 16.0);
                     let marker = number.map_or_else(|| "•".to_owned(), |n| format!("{n}."));
-                    ui.label(RichText::new(marker).color(p.text_muted));
+                    // one width for every marker, so the text of all the items lines up
+                    let width = if number.is_some() { 20.0 } else { 8.0 };
+                    let row = ui.spacing().interact_size.y;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, row),
+                        egui::Layout::right_to_left(egui::Align::TOP),
+                        |ui| {
+                            ui.set_min_width(width);
+                            ui.label(RichText::new(marker).color(p.text_muted));
+                        },
+                    );
                     ui.vertical(|ui| show_spans(ui, p, text, 13.0, false));
                 });
                 ui.add_space(2.0);

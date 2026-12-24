@@ -1580,6 +1580,7 @@ dependencies = [
 name = "fanimate-app"
 version = "0.6.1"
 dependencies = [
+ "arboard",
  "cpal",
  "ed25519-compact",
  "eframe",
@@ -1666,6 +1667,7 @@ name = "fanimate-export"
 version = "0.6.1"
 dependencies = [
  "fanimate-core",
+ "fanimate-editor",
  "fanimate-fnm",
  "fanimate-import",
  "fanimate-oscodec",

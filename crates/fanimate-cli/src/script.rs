@@ -11,11 +11,13 @@
 
 use std::io::{BufRead, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use fanimate_api::{API_VERSION, Api, ApiError, ErrorCode, Permissions, rpc};
 use fanimate_core::Document;
 use fanimate_editor::Editor;
+use fanimate_export::snapshot;
 use serde_json::{Value, json};
 
 /// The longest request line read, in bytes. A longer one ends the session
@@ -93,7 +95,7 @@ fn answer(
 ) -> (Option<String>, Step) {
     let host = serde_json::from_str::<Value>(line).ok().and_then(|request| {
         let method = request.get("method")?.as_str()?.to_owned();
-        matches!(method.as_str(), "save" | "quit" | "shutdown").then_some((method, request))
+        matches!(method.as_str(), "save" | "quit" | "shutdown" | "render_frame").then_some((method, request))
     });
     let Some((method, request)) = host else {
         return (
@@ -118,6 +120,14 @@ fn answer(
     match method.as_str() {
         "quit" => return (reply(rpc::reply(id, Value::Null)), Step::Quit),
         "shutdown" => return (reply(rpc::reply(id, Value::Null)), Step::Shutdown),
+        "render_frame" => {
+            let params = request.get("params").cloned().unwrap_or(Value::Null);
+            let text = match look(editor, &params) {
+                Ok(picture) => rpc::reply(id, picture),
+                Err(e) => rpc::failure(id, e),
+            };
+            return (reply(text), Step::Go);
+        }
         _ => {}
     }
     let path = request
@@ -142,6 +152,24 @@ fn answer(
             Step::Go,
         ),
     }
+}
+
+/// `render_frame`: a picture of the project, for the hosts in this program.
+/// The graphics device is opened by the first call and kept.
+pub fn look(editor: &Editor, params: &Value) -> Result<Value, ApiError> {
+    static GPU: OnceLock<Result<fanimate_render::Gpu, String>> = OnceLock::new();
+    let bad = |e: String| ApiError::new(ErrorCode::InvalidArgument, e);
+    let request = snapshot::Request::from_params(params).map_err(bad)?;
+    let gpu = GPU
+        .get_or_init(|| {
+            fanimate_render::Gpu::headless()
+                .map_err(|e| format!("there is no graphics adapter to render with: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| ApiError::new(ErrorCode::Io, e.clone()))?;
+    snapshot::take(gpu, &editor.doc.mainline(), &request, editor.current_frame())
+        .and_then(|picture| picture.to_json())
+        .map_err(bad)
 }
 
 /// A random token of 32 hex digits, from the system's source of randomness.

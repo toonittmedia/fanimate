@@ -22,8 +22,8 @@ pub use axis_lock::{Axis, AxisLock};
 pub use editor::{
     AlignTo, AnimatorProp, BoneRef, CaptionImport, ConvertTo, DrawStyle, Editor, Focus, Handle, HandleMods,
     Loss, MouthCue, Outcome, PAUSE_TO_EDIT, Placement, PointRef, PropValue, RadiusTarget, SOUND_EXTENSIONS,
-    SelectMode, SelectionFrame, ShapeBuilderState, SoundInfo, StatusKind, TxError, parse_rhubarb, sound_info,
-    sound_to_wav,
+    SelectMode, SelectionFrame, ShapeBuilderState, SoundInfo, StatusKind, TxError, parse_rhubarb,
+    path_from_svg, sound_info, sound_to_wav,
 };
 pub use editor::{Clipboards, KeyRef, KeySelect, KeyTarget};
 pub use history::History;

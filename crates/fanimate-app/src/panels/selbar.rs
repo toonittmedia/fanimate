@@ -285,18 +285,24 @@ fn swatches(ui: &mut egui::Ui, shell: &mut Shell) {
     let Some(&(first_layer, first_index)) = targets.first() else {
         return;
     };
-    let Some(style) = shell
+    let Some(shape) = shell
         .editor
         .layer_shapes(first_layer)
         .and_then(|s| s.get(first_index))
-        .map(|s| s.style_at(shell.editor.frame))
     else {
         return;
     };
-    let mut fill = style.fill.map_or(Color32::TRANSPARENT, to_color32);
-    let r = crate::colour_pick::colour_button(ui, &mut fill).on_hover_text("Fill");
-    if r.changed() {
-        restyle(shell, &r, &targets, |s| s.fill = Some(from_color32(fill)));
+    let style = shape.style_at(shell.editor.frame);
+    if let Some(g) = shape.gradient().cloned() {
+        if super::gradient::swatch(ui, &g).clicked() {
+            super::gradient::open(ui.ctx(), shell, first_layer, first_index);
+        }
+    } else {
+        let mut fill = style.fill.map_or(Color32::TRANSPARENT, to_color32);
+        let r = crate::colour_pick::colour_button(ui, &mut fill).on_hover_text("Fill");
+        if r.changed() {
+            restyle(shell, &r, &targets, |s| s.fill = Some(from_color32(fill)));
+        }
     }
     let mut stroke = style.stroke.map_or(Color32::TRANSPARENT, |s| to_color32(s.color));
     let r = crate::colour_pick::colour_button(ui, &mut stroke).on_hover_text("Stroke");

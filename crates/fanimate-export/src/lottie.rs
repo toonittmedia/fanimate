@@ -16,9 +16,10 @@ use fanimate_core::eval::Evaluator;
 
 /// What a Lottie made of a project with masks, clips or blend modes says about them.
 const COMPOSITING_NOTE: &str = "masks, clips, blend modes and flattened groups drawn as plain layers";
-use fanimate_core::{Affine2, Document, Path, PathCmd, Vec2, camera_at};
+use fanimate_core::{Affine2, Document, Gradient, GradientKind, Path, PathCmd, Spread, Vec2, camera_at};
 use serde_json::{Value, json};
 
+use crate::gradient::{Fill, fill_of};
 use crate::report::Report;
 
 /// The most frames one export bakes.
@@ -53,8 +54,72 @@ struct State {
     polys: Vec<Poly>,
     color: [f32; 3],
     alpha: f32,
+    /// A gradient, in place of `color`.
+    gradient: Option<Ramp>,
     /// A stroke's width and whether its ends and corners are round.
     stroke: Option<(f32, bool)>,
+}
+
+/// A gradient the way Lottie has one: a line, or a circle with a focus.
+#[derive(Clone, Debug, PartialEq)]
+struct Ramp {
+    radial: bool,
+    from: [f32; 2],
+    to: [f32; 2],
+    /// How far the focus is from the centre, in hundredths of the radius, and
+    /// its angle from the line to `to`, in degrees.
+    focus: [f32; 2],
+    /// How many stops.
+    count: usize,
+    /// The stops as Lottie lists them: place, red, green and blue of each,
+    /// then place and opacity of each when any is see-through.
+    stops: Vec<f32>,
+}
+
+impl Ramp {
+    fn new(g: &Gradient, m: Affine2, report: &mut Report) -> Self {
+        let (x, y, from) = (m.matrix2.x_axis, m.matrix2.y_axis, m.translation);
+        let radial = g.kind == GradientKind::Radial;
+        let mut focus = [0.0, 0.0];
+        let to = if radial {
+            let r = m.matrix2.determinant().abs().sqrt();
+            if (x.length() - y.length()).abs() > 0.02 * r || x.dot(y).abs() > 0.02 * r * r {
+                report.add("oval gradients drawn round");
+            }
+            let to = from + x.normalize_or(Vec2::X) * r;
+            let f = m.transform_vector2(g.focus_in_frame());
+            if f != Vec2::ZERO {
+                let angle = (to - from).angle_to(f).to_degrees();
+                focus = [round2((f.length() / r).min(0.99) * 100.0), round2(angle)];
+            }
+            to
+        } else {
+            // Lottie's colours change at right angles to the line, so take the
+            // line to where the end colour crosses that
+            let n = y.perp();
+            from + n * (x.dot(n) / n.length_squared())
+        };
+        if g.spread != Spread::Pad {
+            report.add("repeating gradients drawn once");
+        }
+        let mut stops: Vec<f32> = g
+            .stops
+            .iter()
+            .flat_map(|s| [s.at, s.color.r, s.color.g, s.color.b])
+            .collect();
+        if g.stops.iter().any(|s| s.color.a < 0.999) {
+            stops.extend(g.stops.iter().flat_map(|s| [s.at, s.color.a]));
+        }
+        let point = |p: Vec2| [round2(p.x), round2(p.y)];
+        Self {
+            radial,
+            from: point(from),
+            to: point(to),
+            focus,
+            count: g.stops.len(),
+            stops: stops.into_iter().map(round3).collect(),
+        }
+    }
 }
 
 struct Track {
@@ -97,6 +162,7 @@ pub fn lottie(doc: &Document, range: Option<(i32, i32)>) -> Result<Lottie, Strin
                 polys: polys(&path, camera),
                 color: [doc.background.r, doc.background.g, doc.background.b].map(round3),
                 alpha: round3(doc.background.a),
+                gradient: None,
                 stroke: None,
             };
             put(
@@ -126,14 +192,26 @@ pub fn lottie(doc: &Document, range: Option<(i32, i32)>) -> Result<Lottie, Strin
             } else {
                 item.shape.name.clone()
             };
-            if let Some(fill) = style.fill {
+            if let (Some(flat), Some(fill)) = (style.fill, fill_of(item)) {
+                let translucent = fill.is_translucent(item.opacity);
+                let (flat, gradient) = match fill {
+                    Fill::Color(c) => (c, None),
+                    Fill::Gradient(g, m) => (flat.with_alpha(1.0), Some(Ramp::new(g, m, &mut report))),
+                };
+                // a gradient is another kind of paint in Lottie, and keeps its
+                // number of stops, so a drawing painted another way has its own track
+                let mut part = part.clone();
+                if let Some(g) = &gradient {
+                    part.push_str(&format!(" {}{}", g.radial, g.stops.len()));
+                }
                 let state = State {
                     polys: polys(&item.shape.path, t),
-                    color: [fill.r, fill.g, fill.b].map(round3),
-                    alpha: round3(fill.a * item.opacity),
+                    color: [flat.r, flat.g, flat.b].map(round3),
+                    alpha: round3(flat.a * item.opacity),
+                    gradient,
                     stroke: None,
                 };
-                if state.alpha < 0.999 {
+                if translucent {
                     report.add(
                         "translucent shapes blended in sRGB, so they can look different from the canvas",
                     );
@@ -143,7 +221,7 @@ pub fn lottie(doc: &Document, range: Option<(i32, i32)>) -> Result<Lottie, Strin
                     &mut index,
                     count,
                     n,
-                    (item.layer.0, item.index, part.clone(), false),
+                    (item.layer.0, item.index, part, false),
                     &name,
                     state,
                 );
@@ -171,6 +249,7 @@ pub fn lottie(doc: &Document, range: Option<(i32, i32)>) -> Result<Lottie, Strin
                         polys: polys(&source, t),
                         color: [stroke.color.r, stroke.color.g, stroke.color.b].map(round3),
                         alpha: round3(stroke.color.a * item.opacity),
+                        gradient: None,
                         stroke: Some((round3(width), widths.is_some())),
                     };
                     if state.alpha < 0.999 {
@@ -467,6 +546,34 @@ fn layer(track: &Track, ind: usize, keys: &mut usize) -> Value {
             "ty": "st", "nm": "Stroke", "c": c, "o": o, "w": w,
             "lc": if round { 2 } else { 1 }, "lj": if round { 2 } else { 1 }, "ml": 4,
         }));
+    } else if let Some(g) = &template.gradient {
+        let ramps: Vec<&Ramp> = shown
+            .iter()
+            .map(|(s, _)| s.gradient.as_ref().unwrap_or(g))
+            .collect();
+        let point = |p: &[f32; 2]| json!([p[0], p[1]]);
+        let mut part = |pick: fn(&Ramp) -> [f32; 2]| {
+            let values: Vec<[f32; 2]> = ramps.iter().map(|r| pick(r)).collect();
+            let (v, k) = property(&values, first, point, point, true);
+            local += k;
+            v
+        };
+        let (from, to) = (part(|r| r.from), part(|r| r.to));
+        let mut one = |pick: fn(&Ramp) -> f32| {
+            let values: Vec<f32> = ramps.iter().map(|r| pick(r)).collect();
+            let (v, k) = property(&values, first, |v| json!([v]), |v| json!(v), true);
+            local += k;
+            v
+        };
+        let (h, a) = (one(|r| r.focus[0]), one(|r| r.focus[1]));
+        let stops: Vec<&Vec<f32>> = ramps.iter().map(|r| &r.stops).collect();
+        let (k, n) = property(&stops, first, |s| json!(s), |s| json!(s), true);
+        local += n;
+        items.push(json!({
+            "ty": "gf", "nm": "Gradient fill", "o": o, "r": 1, "bm": 0,
+            "g": { "p": g.count, "k": k },
+            "s": from, "e": to, "t": if g.radial { 2 } else { 1 }, "h": h, "a": a,
+        }));
     } else {
         items.push(json!({ "ty": "fl", "nm": "Fill", "c": c, "o": o, "r": 1 }));
     }
@@ -506,6 +613,56 @@ fn layer(track: &Track, ind: usize, keys: &mut usize) -> Value {
 mod tests {
     use super::*;
     use fanimate_core::{Color, Interpolation, LayerKind, Shape, Stroke, Style};
+
+    #[test]
+    fn gradients_are_gradient_fills_that_move_with_the_shape() {
+        use fanimate_core::GradientStop;
+        let stops = |a: f32| {
+            vec![
+                GradientStop {
+                    at: 0.0,
+                    color: Color::WHITE,
+                },
+                GradientStop {
+                    at: 1.0,
+                    color: Color::rgba(0.0, 0.0, 0.0, a),
+                },
+            ]
+        };
+        let path = Path::rect(Vec2::ZERO, Vec2::new(40.0, 20.0), 0.0);
+        let mut line = Shape::new("line", path.clone(), Style::default());
+        line.set_gradient(Some(Gradient::linear(Vec2::ZERO, Vec2::X, stops(1.0))));
+        let mut round = Shape::new("round", path, Style::default());
+        let mut g = Gradient::radial(stops(0.5));
+        g.focus = Some(Vec2::new(0.5, 0.75));
+        round.set_gradient(Some(g));
+        let (mut doc, id) = doc_with(vec![line, round]);
+        let position = &mut doc.find_mut(id).unwrap().transform.position;
+        position.set_key(1, Vec2::ZERO, Interpolation::Linear);
+        position.set_key(5, Vec2::new(40.0, 0.0), Interpolation::Linear);
+        let l = lottie(&doc, None).unwrap();
+        assert!(l.report.count("oval gradients drawn round") > 0);
+        let fill = |i: usize| &layers(&l)[i]["shapes"][0]["it"][1];
+        let round = fill(0);
+        assert_eq!(
+            (&round["ty"], &round["t"], &round["g"]["p"]),
+            (&json!("gf"), &json!(2), &json!(2))
+        );
+        assert_eq!(
+            round["g"]["k"]["k"].as_array().unwrap().len(),
+            12,
+            "colours, then opacities"
+        );
+        // straight down: a quarter turn from the line to the edge
+        assert_eq!(round["a"]["k"], json!(90.0));
+        let line = fill(1);
+        assert_eq!(
+            (&line["t"], &line["g"]["k"]["k"].as_array().unwrap().len()),
+            (&json!(1), &8)
+        );
+        assert_eq!(line["s"]["a"], 1, "it moves");
+        assert_eq!(line["e"]["k"][0]["s"], json!([40.0, 0.0]));
+    }
 
     fn doc_with(shapes: Vec<Shape>) -> (Document, fanimate_core::LayerId) {
         let mut doc = Document::new("anim", 200.0, 100.0, 24.0);
@@ -640,6 +797,7 @@ mod tests {
             ),
             color: [0.0; 3],
             alpha: 1.0,
+            gradient: None,
             stroke: None,
         };
         let track = Track {

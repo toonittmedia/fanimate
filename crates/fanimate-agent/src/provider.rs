@@ -9,12 +9,15 @@ use std::sync::atomic::AtomicBool;
 
 use serde_json::Value;
 
+use crate::mcp::Picture;
 use crate::tools::Tool;
 
 /// A piece of a message.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Block {
     Text(String),
+    /// A picture the user sent.
+    Picture(Picture),
     /// The model asking for a tool.
     ToolUse {
         id: String,
@@ -26,6 +29,8 @@ pub enum Block {
         id: String,
         content: String,
         is_error: bool,
+        /// What `render_frame` drew.
+        picture: Option<Picture>,
     },
 }
 
@@ -59,6 +64,12 @@ impl Message {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+}
+
+impl From<&str> for Message {
+    fn from(text: &str) -> Self {
+        Self::user(text)
     }
 }
 

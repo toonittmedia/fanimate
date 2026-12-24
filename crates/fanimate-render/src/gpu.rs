@@ -8,7 +8,7 @@ mod compose;
 
 pub use compose::Composition;
 
-use crate::tess::{Mesh, Run, Vertex};
+use crate::tess::{Mesh, RAMP_LEN, Run, Vertex};
 
 const SHADER: &str = r#"
 struct Globals {
@@ -19,6 +19,15 @@ struct Globals {
 
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
+
+// a gradient, or a kind of 0 for flat colour and pictures (see `Ramp` in tess.rs)
+struct Ramp {
+    kind: vec4<f32>,
+    focus: vec4<f32>,
+    colors: array<vec4<f32>, 32>,
+    places: array<vec4<f32>, 8>,
+};
+@group(2) @binding(0) var<uniform> ramp: Ramp;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -35,10 +44,53 @@ fn vs(@location(0) p: vec2<f32>, @location(1) c: vec4<f32>, @location(2) uv: vec
     return o;
 }
 
+fn place(i: i32) -> f32 {
+    return ramp.places[i / 4][i % 4];
+}
+
+// the gradient's colour at p, a point in its own space: linear light, premultiplied
+fn gradient(p: vec2<f32>) -> vec4<f32> {
+    var t = p.x;
+    if (ramp.kind.x > 1.5) {
+        // how far p is from the focus to the circle's edge, going through p
+        let f = ramp.focus.xy;
+        let d = p - f;
+        let b = dot(f, d);
+        let c = 1.0 - dot(f, f);
+        t = (b + sqrt(max(b * b + dot(d, d) * c, 0.0))) / c;
+    }
+    if (ramp.kind.y > 1.5) {
+        t = fract(t);
+    } else if (ramp.kind.y > 0.5) {
+        t = 1.0 - abs(t - 2.0 * floor(t / 2.0) - 1.0);
+    }
+    var c = ramp.colors[0];
+    let n = i32(ramp.kind.z);
+    for (var i = 1; i < n; i++) {
+        let a = place(i - 1);
+        let b = place(i);
+        if (t >= b) {
+            c = ramp.colors[i];
+            continue;
+        }
+        if (t > a) {
+            c = mix(ramp.colors[i - 1], ramp.colors[i], (t - a) / (b - a));
+        }
+        break;
+    }
+    // colours mix in sRGB, as in SVG, and are blended in linear light
+    let s = max(c.rgb, vec3<f32>(0.0));
+    let lin = select(pow((s + 0.055) / 1.055, vec3<f32>(2.4)), s / 12.92, s <= vec3<f32>(0.04045));
+    return vec4<f32>(lin * c.a, c.a);
+}
+
 @fragment
 fn fs(i: VOut) -> @location(0) vec4<f32> {
     // flat colour samples a white pixel; pictures are straight alpha
     let t = textureSample(tex, samp, i.uv);
+    if (ramp.kind.x > 0.5) {
+        return gradient(i.uv) * i.color;
+    }
     return vec4<f32>(t.rgb * t.a, t.a) * i.color;
 }
 "#;
@@ -106,7 +158,19 @@ pub struct Renderer {
     /// Uploaded pictures by media name, with the bytes they came from so a
     /// changed file is uploaded again.
     textures: HashMap<String, (std::sync::Arc<fanimate_core::MediaFile>, wgpu::BindGroup)>,
+    ramp_layout: wgpu::BindGroupLayout,
+    /// The frame's gradients, [`RAMP_STRIDE`] bytes apart. The first is none
+    /// at all, for flat colour and pictures.
+    ramps: wgpu::Buffer,
+    ramp_group: wgpu::BindGroup,
+    /// Which of them each run of the frame uses.
+    ramp_of_run: Vec<u32>,
 }
+
+/// The bytes of one gradient, and how far apart they are in the buffer (a
+/// multiple of 256, the most a graphics card may ask for).
+const RAMP_BYTES: usize = RAMP_LEN * 16;
+const RAMP_STRIDE: usize = RAMP_BYTES.next_multiple_of(256);
 
 impl Renderer {
     /// `format` is the target texture format; `sample_count` is 1 or 4.
@@ -174,9 +238,22 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let ramp_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fanimate gradient"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: std::num::NonZeroU64::new(RAMP_BYTES as u64),
+                },
+                count: None,
+            }],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("fanimate shapes"),
-            bind_group_layouts: &[Some(&layout), Some(&texture_layout)],
+            bind_group_layouts: &[Some(&layout), Some(&texture_layout), Some(&ramp_layout)],
             immediate_size: 0,
         });
         let pipeline = create_scene_pipeline(
@@ -189,6 +266,9 @@ impl Renderer {
             "fanimate shapes",
         );
 
+        // new buffers are all zeros, so the first gradient is already none
+        let ramps = empty_buffer(device, wgpu::BufferUsages::UNIFORM);
+        let ramp_group = ramp_bind_group(device, &ramp_layout, &ramps);
         let pixel = |rgba: [u8; 4]| texture_bind_group(device, queue, &texture_layout, &sampler, 1, 1, &rgba);
         Self {
             format,
@@ -207,6 +287,39 @@ impl Renderer {
             texture_layout,
             sampler,
             textures: HashMap::new(),
+            ramp_layout,
+            ramps,
+            ramp_group,
+            ramp_of_run: Vec::new(),
+        }
+    }
+
+    /// Upload the gradients of `runs` for this frame.
+    fn upload_ramps(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, runs: &[Run]) {
+        self.ramp_of_run.clear();
+        let mut bytes = Vec::new();
+        for run in runs {
+            let at = match &run.ramp {
+                None => 0,
+                Some(ramp) => {
+                    bytes.resize(bytes.len().next_multiple_of(RAMP_STRIDE).max(RAMP_STRIDE), 0);
+                    let at = bytes.len() / RAMP_STRIDE;
+                    bytes.extend_from_slice(bytemuck::cast_slice(ramp.as_slice()));
+                    at as u32
+                }
+            };
+            self.ramp_of_run.push(at);
+        }
+        let before = self.ramps.size();
+        upload(
+            device,
+            queue,
+            &mut self.ramps,
+            wgpu::BufferUsages::UNIFORM,
+            &bytes,
+        );
+        if self.ramps.size() != before {
+            self.ramp_group = ramp_bind_group(device, &self.ramp_layout, &self.ramps);
         }
     }
 
@@ -275,6 +388,7 @@ impl Renderer {
                 self.texture(device, queue, media, name);
             }
         }
+        self.upload_ramps(device, queue, runs);
         let RenderTarget { view: target, size } = target;
         let g = [view.scale.x, view.scale.y, view.offset.x, view.offset.y];
         queue.write_buffer(&self.globals, 0, bytemuck::cast_slice(&g));
@@ -363,30 +477,30 @@ impl Renderer {
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_vertex_buffer(0, self.vertices.slice(..));
                 pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-                let total = mesh.indices.len() as u32;
-                // everything before the first run, and any run, is drawn
-                // with its picture or the white pixel
-                let mut starts: Vec<(u32, Option<&str>)> = vec![(0, None)];
-                starts.extend(runs.iter().map(|r| (r.first, r.media.as_deref())));
-                for (i, &(first, name)) in starts.iter().enumerate() {
-                    let end = starts.get(i + 1).map_or(total, |s| s.0).min(total);
-                    if first >= end {
-                        continue;
-                    }
-                    let group = match name {
-                        None => &self.white,
-                        Some(n) => match media.get(n) {
-                            Some(_) => self.textures.get(n).map_or(&self.missing, |t| &t.1),
-                            None => &self.missing,
-                        },
-                    };
-                    pass.set_bind_group(1, group, &[]);
-                    pass.draw_indexed(first..end, 0, 0..1);
-                }
+                self.draw_range(&mut pass, runs, media, 0, mesh.indices.len() as u32);
             }
         }
         queue.submit([encoder.finish()]);
     }
+}
+
+fn ramp_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    ramps: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("fanimate gradient"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: ramps,
+                offset: 0,
+                size: std::num::NonZeroU64::new(RAMP_BYTES as u64),
+            }),
+        }],
+    })
 }
 
 /// The pipeline that draws the mesh's triangles, laying them down with `blend`.

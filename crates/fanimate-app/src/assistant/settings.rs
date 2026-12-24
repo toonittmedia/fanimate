@@ -5,7 +5,19 @@
 //! Keys are not here: they are in `keys.rs`, never in the settings file that
 //! is saved with the window layout, and never in a project.
 
+use std::collections::BTreeMap;
+
+use fanimate_agent::cli::{AgentKind, Mode, Model};
 use serde::{Deserialize, Serialize};
+
+/// What answers in the panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Engine {
+    /// An agent installed on this computer, with its own account.
+    Agent(AgentKind),
+    /// A provider reached with a key, or a local model.
+    Key,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProviderKind {
@@ -76,6 +88,15 @@ impl ProviderKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiSettings {
+    /// What the user chose to talk to, or nothing yet (see [`AiSettings::engine`]).
+    pub chosen: Option<Engine>,
+    /// Whether an agent asks before what it does outside Fanimate.
+    pub mode: Mode,
+    /// The model chosen for each agent (`AgentKind::id`); none is its own default.
+    pub agent_models: BTreeMap<String, String>,
+    /// The models each agent last said it has, id and name, to choose from
+    /// before it is started.
+    pub known_models: BTreeMap<String, Vec<(String, String)>>,
     pub provider: ProviderKind,
     pub anthropic_model: String,
     pub openrouter_model: String,
@@ -97,6 +118,10 @@ pub struct AiSettings {
 impl Default for AiSettings {
     fn default() -> Self {
         Self {
+            chosen: None,
+            mode: Mode::Ask,
+            agent_models: BTreeMap::new(),
+            known_models: BTreeMap::new(),
             provider: ProviderKind::Anthropic,
             anthropic_model: ProviderKind::Anthropic.default_model().to_owned(),
             openrouter_model: ProviderKind::OpenRouter.default_model().to_owned(),
@@ -125,6 +150,52 @@ impl AiSettings {
             ProviderKind::OpenRouter => &mut self.openrouter_model,
             ProviderKind::Custom => &mut self.custom_model,
         }
+    }
+
+    /// What answers: what the user chose, else the provider they had set up
+    /// before agents could be run, else the first agent installed here.
+    pub fn engine(&self, installed: &[AgentKind]) -> Engine {
+        match self.chosen {
+            Some(engine) => engine,
+            None if self.is_allowed() => Engine::Key,
+            None => installed.first().map_or(Engine::Key, |kind| Engine::Agent(*kind)),
+        }
+    }
+
+    pub fn agent_model(&self, kind: AgentKind) -> Option<&str> {
+        self.agent_models.get(kind.id()).map(String::as_str)
+    }
+
+    /// The name of the model chosen for an agent.
+    pub fn agent_model_name(&self, kind: AgentKind) -> &str {
+        let Some(id) = self.agent_model(kind) else {
+            return "Default model";
+        };
+        self.known_models
+            .get(kind.id())
+            .and_then(|known| known.iter().find(|(known, _)| known == id))
+            .map_or(id, |(_, name)| name)
+    }
+
+    pub fn learn_models(&mut self, kind: AgentKind, models: Vec<Model>) {
+        self.known_models.insert(
+            kind.id().to_owned(),
+            models.into_iter().map(|m| (m.id, m.name)).collect(),
+        );
+    }
+
+    pub fn agent_allowed(&self, kind: AgentKind) -> bool {
+        self.allowed.contains(&agent_target(kind))
+    }
+
+    pub fn allow_agent(&mut self, kind: AgentKind) {
+        if !self.agent_allowed(kind) {
+            self.allowed.push(agent_target(kind));
+        }
+    }
+
+    pub fn stop_allowing_agent(&mut self, kind: AgentKind) {
+        self.allowed.retain(|a| *a != agent_target(kind));
     }
 
     /// What the chosen destination is called in the panel.
@@ -169,6 +240,11 @@ impl AiSettings {
     pub fn is_local(&self) -> bool {
         self.provider == ProviderKind::Custom && is_loopback(&self.custom_url)
     }
+}
+
+/// The identity a permission to use an agent is remembered under.
+fn agent_target(kind: AgentKind) -> String {
+    format!("agent:{}", kind.id())
 }
 
 /// The host part of an address (`example.com` from `https://example.com:8080/v1`).
@@ -244,6 +320,46 @@ mod tests {
         *ai.model_mut() = "x/y".into();
         ai.provider = ProviderKind::Anthropic;
         assert_eq!(ai.model(), "claude-sonnet-5-5");
+    }
+
+    #[test]
+    fn an_installed_agent_answers_unless_a_provider_was_set_up() {
+        let mut ai = AiSettings::default();
+        let installed = [AgentKind::Codex, AgentKind::Antigravity];
+        assert_eq!(ai.engine(&[]), Engine::Key);
+        assert_eq!(ai.engine(&installed), Engine::Agent(AgentKind::Codex));
+        ai.allow();
+        assert_eq!(
+            ai.engine(&installed),
+            Engine::Key,
+            "what worked before still does"
+        );
+        ai.chosen = Some(Engine::Agent(AgentKind::Claude));
+        assert_eq!(ai.engine(&installed), Engine::Agent(AgentKind::Claude));
+    }
+
+    #[test]
+    fn using_an_agent_is_allowed_one_agent_at_a_time() {
+        let mut ai = AiSettings::default();
+        ai.allow_agent(AgentKind::Claude);
+        assert!(ai.agent_allowed(AgentKind::Claude) && !ai.agent_allowed(AgentKind::Codex));
+        assert!(!ai.is_allowed(), "the key's provider is another destination");
+        ai.stop_allowing_agent(AgentKind::Claude);
+        assert!(!ai.agent_allowed(AgentKind::Claude));
+    }
+
+    #[test]
+    fn a_chosen_model_is_shown_by_name() {
+        let mut ai = AiSettings::default();
+        assert_eq!(ai.agent_model_name(AgentKind::Claude), "Default model");
+        ai.agent_models.insert("claude".into(), "haiku".into());
+        assert_eq!(ai.agent_model_name(AgentKind::Claude), "haiku");
+        let haiku = Model {
+            id: "haiku".into(),
+            name: "Haiku 5.5".into(),
+        };
+        ai.learn_models(AgentKind::Claude, vec![haiku]);
+        assert_eq!(ai.agent_model_name(AgentKind::Claude), "Haiku 5.5");
     }
 
     #[test]

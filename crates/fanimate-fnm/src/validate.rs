@@ -734,6 +734,17 @@ impl Checker {
                 shape.rect = None;
             }
         }
+        if let Some(problem) = shape.gradient_fill.as_ref().and_then(|g| g.problem()) {
+            self.issue(
+                Severity::Warning,
+                sloc,
+                format!("the gradient {problem}; it is put right, or left as one colour"),
+                true,
+            );
+            if self.repair {
+                shape.gradient_fill = shape.gradient_fill.as_ref().and_then(|g| g.repaired());
+            }
+        }
         self.hidden_edges(shape, sloc);
         self.widths(shape, sloc);
         self.path_keys(shape, sloc, end);
@@ -1465,6 +1476,36 @@ mod tests {
         assert_eq!(shapes[0].path.cmds[1], PathCmd::LineTo(Vec2::ZERO));
         // the point that was a number is kept
         assert_eq!(shapes[0].path.cmds[0], PathCmd::MoveTo(Vec2::ZERO));
+    }
+
+    #[test]
+    fn a_damaged_gradient_is_put_right_or_becomes_its_one_colour() {
+        use fanimate_core::{Color, Gradient, GradientStop, Path, Shape, Style, Vec2};
+        let stop = |at: f32, color| GradientStop { at, color };
+        let check = |change: fn(&mut Gradient)| {
+            let mut g = Gradient::linear(
+                Vec2::ZERO,
+                Vec2::ONE,
+                vec![stop(0.0, Color::BLACK), stop(1.0, Color::WHITE)],
+            );
+            change(&mut g);
+            let mut shape = Shape::new("s", Path::circle(Vec2::ZERO, 5.0), Style::default());
+            shape.set_gradient(Some(g));
+            let mut doc = Document::new("g", 10.0, 10.0, 24.0);
+            let layer = doc.new_layer("v", LayerKind::vector(vec![shape]));
+            doc.layers.push(layer);
+            assert!(!validate(&doc).is_clean());
+            repair(&mut doc);
+            assert!(validate(&doc).is_clean());
+            let LayerKind::Vector { shapes } = &doc.layers[0].kind else {
+                unreachable!()
+            };
+            assert!(shapes[0].style.fill.is_some());
+            shapes[0].gradient().map(|g| g.stops.len())
+        };
+        assert_eq!(check(|g| g.stops.reverse()), Some(2));
+        assert_eq!(check(|g| g.stops.truncate(1)), None);
+        assert_eq!(check(|g| g.end.x = f32::INFINITY), None);
     }
 
     #[test]

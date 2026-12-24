@@ -723,7 +723,10 @@ impl Layer {
             (ChannelId::Order, _) => &self.order.keys,
             (ChannelId::Bone(i), LayerKind::Bone { skeleton, .. }) => &skeleton.bones.get(i)?.angle.keys,
             (ChannelId::Shape(i), LayerKind::Vector { shapes }) => &shapes.get(i)?.path_keys,
-            (ChannelId::FillColor(i), LayerKind::Vector { shapes }) => &shapes.get(i)?.fill_keys,
+            // a gradient has no one colour to key
+            (ChannelId::FillColor(i), LayerKind::Vector { shapes }) => {
+                &shapes.get(i).filter(|s| s.gradient().is_none())?.fill_keys
+            }
             (ChannelId::StrokeColor(i), LayerKind::Vector { shapes }) => &shapes.get(i)?.stroke_keys,
             (ChannelId::Trim(i), LayerKind::Vector { shapes }) => &shapes.get(i)?.trim_keys,
             (ChannelId::Switch, LayerKind::Switch { switch, .. }) => switch,

@@ -12,7 +12,7 @@ use std::path::Path;
 
 use fanimate_core::anim::Key;
 use fanimate_core::frames::Cel;
-use fanimate_core::{Document, LayerKind, Shape, evaluate, samples};
+use fanimate_core::{Color, Document, Gradient, GradientStop, LayerKind, Shape, Vec2, evaluate, samples};
 use fanimate_render::{Mesh, Tessellator};
 
 type Files = BTreeMap<String, Vec<u8>>;
@@ -162,6 +162,15 @@ fn every_layer() -> Document {
             shapes = s.clone();
         }
     });
+    let stop = |at, r| GradientStop {
+        at,
+        color: Color::rgba(r, 0.2, 0.4, 0.9),
+    };
+    let mut gradient = Gradient::radial(vec![stop(0.0, 0.1), stop(0.4, 0.6), stop(1.0, 0.9)]);
+    gradient.focus = Some(Vec2::new(0.6, 0.4));
+    if let Some(first) = shapes.first_mut() {
+        first.set_gradient(Some(gradient));
+    }
     let mut cels = Vec::new();
     for (i, frame) in [0, 6, 12].into_iter().enumerate() {
         let mut cel = Cel::new(frame);

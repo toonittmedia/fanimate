@@ -53,6 +53,9 @@ impl Backend for Local {
                 format!("\"{method}\" needs the \"{}\" permission", needed.as_str()),
             )));
         }
+        if method == "render_frame" {
+            return crate::script::look(&self.editor, params).map_err(failure);
+        }
         let before = self.editor.revision();
         let answer = rpc::call(&mut Api::new(&mut self.editor), method, params).map_err(failure)?;
         // a project file is kept up to date as the agent works, so closing the
@@ -199,5 +202,28 @@ mod tests {
         // no link file is published in the test environment unless an app runs
         let answers = run(app(), r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
         assert!(answers[0]["result"]["tools"].as_array().unwrap().len() > 50);
+    }
+
+    // needs a graphics adapter; Windows only, as the other GPU tests outside fanimate-render
+    #[cfg(windows)]
+    #[test]
+    fn an_agent_sees_what_it_drew() {
+        if fanimate_render::Gpu::headless().is_err() {
+            return;
+        }
+        let answers = run(
+            Local::new(
+                open(None).unwrap(),
+                None,
+                Permissions::parse_list("read").unwrap(),
+            ),
+            &[
+                call(1, "render_frame", r#"{"size": 64}"#),
+                call(2, "render_frame", r#"{"frame": -4}"#),
+            ]
+            .join("\n"),
+        );
+        assert_eq!(answers[0]["result"]["content"][1]["type"], "image");
+        assert_eq!(answers[1]["result"]["isError"], true);
     }
 }

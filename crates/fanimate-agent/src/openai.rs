@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicBool;
 use serde_json::{Value, json};
 
 use crate::http::{Http, Post};
+use crate::mcp::Picture;
 use crate::provider::{
     Block, Completion, Message, Provider, ProviderError, Request, Role, Stop, error_message,
 };
@@ -81,7 +82,39 @@ fn message(m: &Message) -> Vec<Value> {
                     out.push(json!({"role": "tool", "tool_call_id": id, "content": content}));
                 }
             }
-            if !text.is_empty() {
+            // a tool's answer is words only in this API, so its pictures follow
+            // as a message of their own
+            let show = |p: &Picture| {
+                json!({
+                    "type": "image_url",
+                    "image_url": {"url": format!("data:{};base64,{}", p.mime, p.data)}
+                })
+            };
+            let pictures: Vec<Value> = m
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    Block::ToolResult { picture: Some(p), .. } => Some(show(p)),
+                    _ => None,
+                })
+                .collect();
+            if !pictures.is_empty() {
+                let mut content = vec![json!({"type": "text", "text": "What render_frame drew:"})];
+                content.extend(pictures);
+                out.push(json!({"role": "user", "content": content}));
+            }
+            let mut sent: Vec<Value> = m
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    Block::Picture(p) => Some(show(p)),
+                    _ => None,
+                })
+                .collect();
+            if !sent.is_empty() {
+                sent.push(json!({"type": "text", "text": text}));
+                out.push(json!({"role": "user", "content": sent}));
+            } else if !text.is_empty() {
                 out.push(json!({"role": "user", "content": text}));
             }
             out
@@ -226,11 +259,13 @@ mod tests {
                         id: "c1".into(),
                         content: "[]".into(),
                         is_error: false,
+                        picture: None,
                     },
                     Block::ToolResult {
                         id: "c2".into(),
                         content: "{}".into(),
                         is_error: false,
+                        picture: None,
                     },
                 ],
             },
@@ -303,5 +338,54 @@ mod tests {
         assert!(parse(&json!({"choices": []})).is_err());
         let c = parse(&json!({"choices": [{"message": {}}]})).unwrap();
         assert!(c.blocks.is_empty());
+    }
+
+    #[test]
+    fn a_picture_the_user_sent_goes_before_the_words() {
+        let picture = Picture {
+            mime: "image/png".into(),
+            data: "QUJD".into(),
+        };
+        let sent = Message {
+            role: Role::User,
+            blocks: vec![Block::Picture(picture), Block::Text("Draw this".into())],
+        };
+        let out = message(&sent);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0]["content"][0]["image_url"]["url"],
+            "data:image/png;base64,QUJD"
+        );
+        assert_eq!(out[0]["content"][1]["text"], "Draw this");
+    }
+
+    #[test]
+    fn a_picture_follows_the_tool_answers() {
+        let result = |id: &str, picture| Block::ToolResult {
+            id: id.into(),
+            content: "{}".into(),
+            is_error: false,
+            picture,
+        };
+        let out = message(&Message {
+            role: Role::User,
+            blocks: vec![
+                result(
+                    "c1",
+                    Some(crate::mcp::Picture {
+                        mime: "image/png".into(),
+                        data: "QUJD".into(),
+                    }),
+                ),
+                result("c2", None),
+            ],
+        });
+        // every call is answered before anything else is said
+        let roles: Vec<&str> = out.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["tool", "tool", "user"]);
+        assert_eq!(
+            out[2]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,QUJD"
+        );
     }
 }

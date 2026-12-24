@@ -55,6 +55,13 @@ pub struct CanvasGpu {
     pub shapes: usize,
 }
 
+/// A size a texture can have. A window stretched past what the graphics card
+/// can draw (another program can ask for any size, and several screens can be
+/// joined into one) would otherwise end the program.
+fn fit(size: [u32; 2], most: u32) -> [u32; 2] {
+    size.map(|side| side.clamp(1, most.max(1)))
+}
+
 impl CanvasGpu {
     pub fn new(rs: &RenderState) -> Self {
         Self {
@@ -83,7 +90,7 @@ impl CanvasGpu {
         extra: Option<&Shape>,
         overlays: &Overlays,
     ) -> egui::TextureId {
-        let size = [size[0].max(1), size[1].max(1)];
+        let size = fit(size, rs.device.limits().max_texture_dimension_2d);
         if self.target.as_ref().is_none_or(|t| t.size != size) {
             self.recreate(rs, size);
         }
@@ -258,5 +265,17 @@ impl CanvasGpu {
             id,
             size,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_canvas_is_never_larger_than_the_graphics_card_allows() {
+        assert_eq!(fit([1366, 65195], 8192), [1366, 8192]);
+        assert_eq!(fit([0, 0], 8192), [1, 1]);
+        assert_eq!(fit([800, 600], 8192), [800, 600]);
     }
 }
