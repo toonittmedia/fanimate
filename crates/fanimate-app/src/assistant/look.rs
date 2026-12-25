@@ -5,6 +5,7 @@
 //! opens one graphics device when the first picture is asked for and keeps
 //! it, so later ones are quick and the canvas never waits.
 
+use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 
 use eframe::egui::ColorImage;
@@ -18,11 +19,18 @@ type Deliver = Box<dyn FnOnce(Result<Snapshot, String>) + Send>;
 /// What the thread does with its graphics device (or why there is none).
 type Task = Box<dyn FnOnce(&Result<Gpu, String>) + Send>;
 
+/// A picture for the panel: the small copy it shows, and a larger one as a
+/// PNG, to preview.
+pub struct Drawn {
+    pub small: ColorImage,
+    pub full: Arc<[u8]>,
+}
+
 /// A frame before and after some changes.
 pub struct Compared {
     pub frame: i32,
-    pub before: ColorImage,
-    pub after: ColorImage,
+    pub before: Drawn,
+    pub after: Drawn,
 }
 
 /// The last of the frames given that looks clearly different in the two
@@ -44,10 +52,22 @@ fn compare(gpu: &Gpu, before: &Document, after: &Document, frames: &[i32]) -> Op
         .into_iter()
         .filter(|d| d.0 >= most.div_ceil(2))
         .max_by_key(|d| d.1)?;
+    // the one frame that is shown is drawn again, large enough to preview
+    let request = Request {
+        size: Some(f64::from(FULL)),
+        ..Request::default()
+    };
+    let large = |doc, small: &Snapshot| {
+        let large = snapshot::take(gpu, doc, &request, frame).ok()?;
+        Some(Drawn {
+            small: self::small(small)?,
+            full: full(&large)?,
+        })
+    };
     Some(Compared {
         frame,
-        before: thumbnail(&old)?,
-        after: thumbnail(&new)?,
+        before: large(before, &old)?,
+        after: large(after, &new)?,
     })
 }
 
@@ -65,8 +85,31 @@ fn difference(a: &Snapshot, b: &Snapshot) -> u64 {
 /// The widest a picture is in the transcript, in pixels.
 const THUMB: u32 = 320;
 
+/// The longest side of the copy kept to preview, in pixels.
+const FULL: u32 = 1280;
+
+/// The copies of a picture the panel keeps.
+pub fn thumbnail(picture: &Snapshot) -> Option<Drawn> {
+    Some(Drawn {
+        small: small(picture)?,
+        full: full(picture)?,
+    })
+}
+
+/// A PNG of the picture, no longer than [`FULL`] on a side.
+fn full(picture: &Snapshot) -> Option<Arc<[u8]>> {
+    let image = image::RgbaImage::from_raw(picture.width, picture.height, picture.rgba.clone())?;
+    let mut image = image::DynamicImage::from(image);
+    if picture.width.max(picture.height) > FULL {
+        image = image.thumbnail(FULL, FULL);
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner().into())
+}
+
 /// A small copy of a picture, to show beside the step that asked for it.
-pub fn thumbnail(picture: &Snapshot) -> Option<ColorImage> {
+fn small(picture: &Snapshot) -> Option<ColorImage> {
     let full = image::RgbaImage::from_raw(picture.width, picture.height, picture.rgba.clone())?;
     let (width, height) = (picture.width.max(1), picture.height.max(1));
     let to = [THUMB.min(width), (height * THUMB.min(width) / width).max(1)];
@@ -157,7 +200,7 @@ mod tests {
         after.background = Color::rgb(1.0, 0.0, 0.0);
         let shown = compare(&gpu, &before, &after, &[1, 5]).expect("a difference");
         assert_eq!(shown.frame, 5);
-        assert_ne!(shown.before.pixels[0], shown.after.pixels[0]);
+        assert_ne!(shown.before.small.pixels[0], shown.after.small.pixels[0]);
         assert!(compare(&gpu, &before, &before, &[1]).is_none());
     }
 
@@ -169,9 +212,13 @@ mod tests {
             rgba: vec![255; (width * height * 4) as usize],
             frames: vec![1],
             columns: 1,
+            trails: Default::default(),
         };
-        assert_eq!(thumbnail(&picture(1024, 1280)).unwrap().size, [320, 400]);
-        assert_eq!(thumbnail(&picture(100, 50)).unwrap().size, [100, 50]);
-        assert_eq!(thumbnail(&picture(2000, 1)).unwrap().size, [320, 1]);
+        assert_eq!(small(&picture(1024, 1280)).unwrap().size, [320, 400]);
+        assert_eq!(small(&picture(100, 50)).unwrap().size, [100, 50]);
+        assert_eq!(small(&picture(2000, 1)).unwrap().size, [320, 1]);
+        let kept = thumbnail(&picture(2048, 1024)).unwrap().full;
+        let kept = image::load_from_memory(&kept).unwrap();
+        assert_eq!((kept.width(), kept.height()), (1280, 640), "large, within reason");
     }
 }

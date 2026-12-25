@@ -36,7 +36,9 @@ mod physics;
 mod points;
 mod points_frame;
 mod poses;
+mod presets;
 mod raster;
+mod sequence;
 mod shapes;
 mod shapesel;
 pub(crate) mod sound;
@@ -44,19 +46,23 @@ pub(crate) mod svg;
 mod svg_text;
 mod text;
 mod tools_e;
+mod video;
 pub use arrange::{AlignTo, ConvertTo, Loss};
-pub use bones::BoneRef;
+pub use bones::{BonePart, BoneRef};
 pub use captions::CaptionImport;
 pub use clipboard_shapes::Focus;
 pub use draw::DrawStyle;
 pub use handles::{Handle, HandleMods, SelectionFrame};
 pub use keys::{KeyRef, KeySelect, KeyTarget};
 pub use points::PointRef;
+pub use presets::{CameraKey, CameraMove, PresetReport, RunSettings, WalkSettings};
+pub use sequence::{MAX_SEQUENCE_BYTES, MAX_SEQUENCE_PICTURES, SequencePicture, numbered};
 pub use shapesel::RadiusTarget;
 pub use sound::{MouthCue, SOUND_EXTENSIONS, SoundInfo, parse_rhubarb, sound_info, sound_to_wav};
 pub use svg::path_from_svg;
 pub use text::{AnimatorProp, PropValue};
 pub use tools_e::ShapeBuilderState;
+pub use video::VideoFile;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectMode {
@@ -143,6 +149,7 @@ pub struct Editor {
     pub key_interp: Interpolation,
     /// The settings the next Bake Spring Motion uses.
     pub spring: fanimate_core::physics::SpringParams,
+    pub spring_extra: physics::SpringExtra,
     pub tool: Tool,
     pub history: History,
     /// Groups collapsed in the Layers panel.
@@ -218,6 +225,8 @@ pub struct Editor {
     /// The points `points_pivot` was placed for: it only counts while the
     /// choice is still exactly these, however the choice came to change.
     points_pivot_for: BTreeSet<PointRef>,
+    /// What gestures laid over movements replaced, for the next one there.
+    gestures: Vec<presets::GestureKeys>,
     /// The pivot picker is armed: the next canvas click places the pivot.
     pub pivot_pick: bool,
     /// How near (in document units) the picked pivot has to come to one of
@@ -282,6 +291,7 @@ impl Editor {
             playing: false,
             key_interp: Interpolation::Smooth,
             spring: fanimate_core::physics::SpringParams::default(),
+            spring_extra: physics::SpringExtra::default(),
             tool: Tool::default(),
             history: History::default(),
             collapsed: HashSet::new(),
@@ -321,6 +331,7 @@ impl Editor {
             points_drag: None,
             points_pivot: None,
             points_pivot_for: BTreeSet::new(),
+            gestures: Vec::new(),
             pivot_pick: false,
             pivot_snap: 8.0,
         }
@@ -667,6 +678,7 @@ impl Editor {
             }
             ConvertTextToShapes => self.text_to_shapes(),
             BakeSpring => self.bake_spring_selected(),
+            RemoveSpring => self.remove_spring_selected(),
             SetTextPath => self.set_text_path_from_selection(),
             RestyleCaptions => match self.selected_text() {
                 Some(id) => match self.restyle_captions(id) {
@@ -768,6 +780,7 @@ impl Editor {
             MoveLayerUp => self.move_selected(true),
             MoveLayerDown => self.move_selected(false),
             ToggleVisibility => self.toggle_visibility(),
+            ToggleRender => self.toggle_render(),
             PlayPause => self.playing = !self.playing,
             NextFrame => self.step(1),
             PrevFrame => self.step(-1),
@@ -811,6 +824,48 @@ impl Editor {
             AddChannelKey(ch) => self.add_channel_key(ch),
             DeleteChannelKey(ch) => self.delete_channel_key(ch),
             SetChannelInterpolation(ch, interp) => self.set_channel_interpolation(ch, interp),
+            Walk => {
+                let done = self.walk(self.primary(), WalkSettings::default());
+                self.report_preset("Walk cycle", done);
+            }
+            Run => {
+                let done = self.run_cycle(self.primary(), RunSettings::default());
+                self.report_preset("Run cycle", done);
+            }
+            Jump => {
+                let done = self.jump(self.primary(), None, None);
+                self.report_preset("Jump", done);
+            }
+            Idle => {
+                let done = self.idle(self.primary(), None, None, None);
+                self.report_preset("Idle", done);
+            }
+            TalkGesture => {
+                let done = self.talk_gesture(self.primary(), None, None, None);
+                self.report_preset("Talk gesture", done);
+            }
+            Wave => {
+                let done = self.wave(self.primary(), None, None, None);
+                self.report_preset("Wave", done);
+            }
+            Blink => {
+                // the selected character first, then whatever has eyes
+                let done = self
+                    .blink(self.primary(), None, None, None)
+                    .or_else(|_| self.blink(None, None, None, None));
+                self.report_preset("Blink", done);
+            }
+            Bounce => {
+                let done = match self.primary() {
+                    Some(id) => self.bounce(id, None, None, None),
+                    None => Err("Select the layer to bounce".into()),
+                };
+                self.report_preset("Bounce", done);
+            }
+            CameraMove(kind) => {
+                let done = self.camera_move(kind, self.primary(), None, None);
+                self.report_preset(kind.label(), done);
+            }
             ResetCamera => self.reset_camera(),
             SetKeyInterpolation(interp) => self.key_interp = interp,
             Tool(t) => self.set_tool(t),
@@ -823,14 +878,23 @@ impl Editor {
                 use crate::action::Tool as T;
                 self.set_tool(if bone { T::AddBone } else { T::AddPoint });
             }
+            TransformPointsOrBone => {
+                use crate::action::Tool as T;
+                self.set_tool(if self.tool_groups().contains(&crate::ToolGroup::Bone) {
+                    T::TransformBone
+                } else {
+                    T::TranslatePoints
+                });
+            }
             New | NewPreset(_) | Open | OpenFolder | OpenOther | OpenSample(_) | CloseDocument
             | CloseOtherDocuments | NextDocument | PreviousDocument | ShowHome | Save | SaveAs
-            | SaveAsFolder | Import | ImportCaptions | ExportCaptions | ExportSvgFrame | ExportLottie
-            | ExportSpriteSheet | ExportAnimatedSvg | ExportRuntime | ExportOtio | ExportOpenRaster
-            | ExportVideo | RenderQueue | RenderPreviewFrame | LipSync | CheckForUpdates | InstallUpdate
-            | Workspace(_) | Quit | ToggleOnionSkin | ToggleLightTable | LookThroughCamera | Preferences
-            | CommandPalette | AskAssistant | LayerProperties | ZoomIn | ZoomOut | FitView | ActualSize
-            | RotateViewLeft | RotateViewRight | ResetViewRotation => {
+            | SaveAsFolder | PackageProject | Import | ImportSequence | ImportCaptions | RelinkVideo
+            | ExportCaptions | ExportSvgFrame | ExportLottie | ExportSpriteSheet | ExportAnimatedSvg
+            | ExportRuntime | ExportOtio | ExportOpenRaster | ExportVideo | RenderQueue
+            | RenderPreviewFrame | LipSync | CheckForUpdates | InstallUpdate | Workspace(_) | Quit
+            | ToggleOnionSkin | ToggleLightTable | LookThroughCamera | Preferences | CommandPalette
+            | AskAssistant | LayerProperties | ZoomIn | ZoomOut | FitView | ActualSize | RotateViewLeft
+            | RotateViewRight | ResetViewRotation => {
                 return Outcome::App(action);
             }
         }
@@ -863,7 +927,7 @@ impl Editor {
             GoToHistory(state) => state != self.history.cursor(),
             Cut | Copy => self.can_copy_focused(),
             CutLayers | CopyLayers | Duplicate | DeleteLayers | GroupLayers | MoveLayerUp | MoveLayerDown
-            | ToggleVisibility => has_sel,
+            | ToggleVisibility | ToggleRender => has_sel,
             // Delete acts on what has focus: keys, points, shapes or a bone
             Delete => {
                 self.focus == Focus::Timeline && self.has_selected_keys()
@@ -879,6 +943,7 @@ impl Editor {
             DeleteBone => self.selected_bone().is_some(),
             NewAction => self.actions_layer().is_some(),
             BakeSpring => self.selected_bone().is_some() && !self.playing,
+            RemoveSpring => self.selected_swing().is_some() && !self.playing,
             NewSmartBoneAction => self
                 .actions_layer()
                 .is_some_and(|l| self.selected_bone().is_some_and(|b| b.layer == l)),
@@ -958,6 +1023,9 @@ impl Editor {
                 .and_then(|id| self.captions_of(id))
                 .is_some_and(|cues| !cues.is_empty()),
             ImportCaptions => !self.playing,
+            RelinkVideo => self
+                .primary()
+                .is_some_and(|id| matches!(self.doc.find(id).map(|l| &l.kind), Some(LayerKind::Video(_)))),
             SetTextPath => self.selected_text().is_some() && self.selection.len() > 1,
             RestyleCaptions => self
                 .selected_text()
@@ -1598,6 +1666,40 @@ impl Editor {
         self.checkpoint(if visible { "Show layer" } else { "Hide layer" });
         if let Some(l) = self.doc.find_mut(id) {
             l.visible = visible;
+        }
+    }
+
+    /// Mark a layer as reference only, or put it back into renders.
+    pub fn set_render(&mut self, id: LayerId, render: bool) {
+        if self.doc.find(id).is_none_or(|l| l.no_render != render) {
+            return;
+        }
+        self.checkpoint(if render {
+            "Render layer"
+        } else {
+            "Do not render layer"
+        });
+        if let Some(l) = self.doc.find_mut(id) {
+            l.no_render = !render;
+        }
+    }
+
+    fn toggle_render(&mut self) {
+        let roots = self.selected_roots();
+        let Some(first) = roots.first().and_then(|id| self.doc.find(*id)) else {
+            return;
+        };
+        // if the first renders, leave all out; else render all
+        let render = first.no_render;
+        self.checkpoint(if render {
+            "Render layers"
+        } else {
+            "Do not render layers"
+        });
+        for id in roots {
+            if let Some(l) = self.doc.find_mut(id) {
+                l.no_render = !render;
+            }
         }
     }
 

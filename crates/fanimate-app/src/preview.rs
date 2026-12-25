@@ -58,12 +58,14 @@ impl Preview {
         let doc: Document = editor.doc.mainline().into_owned();
         let frame = editor.current_frame();
         let (w, h) = preview_size(doc.width, doc.height);
+        let project = editor.path.clone();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let result = fanimate_render::Gpu::headless()
                 .map_err(|e| format!("There is no graphics adapter to render with: {e}"))
                 .and_then(|gpu| {
-                    fanimate_render::render_to_rgba(&gpu, &doc, frame as f32, w, h)
+                    let project = project.as_deref();
+                    fanimate_export::video::originals::render_to_rgba(&gpu, &doc, frame as f32, w, h, project)
                         .map_err(|e| format!("The frame could not be rendered: {e}"))
                 })
                 .map(|rgba| Rendered {

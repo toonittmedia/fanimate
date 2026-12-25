@@ -310,6 +310,7 @@ pub struct UiState {
     pub show_update: bool,
     /// The Save As dialog, while open.
     pub save_as: Option<crate::saveas::SaveForm>,
+    pub package: Option<crate::package::PackageForm>,
     /// The Style panel's palette: the document revision it was worked out for, and the colours.
     pub palette_cache: Option<(u64, Vec<fanimate_core::palette::PaletteEntry>)>,
     /// The Render Preview dialog, while open.
@@ -406,9 +407,14 @@ pub struct Shell {
     pub lipsync: Option<crate::lipsync::Job>,
     /// An export to SVG, Lottie or a sprite sheet in progress.
     pub web_export: Option<crate::web_export::Job>,
+    pub packaging: Option<crate::package::Job>,
     pub export_format: fanimate_export::Format,
     /// What can make each export format here.
     pub video: crate::formats::VideoTools,
+    /// Video layers: their proxies, sound and imports.
+    pub videos: crate::videos::Videos,
+    /// A picture sequence being read from disk.
+    pub sequence: Option<crate::sequence::Reading>,
     /// Renders queued from here, for the status bar.
     pub renders: crate::export::Renders,
     /// A crash from an earlier session, waiting to be reported or not.
@@ -486,7 +492,11 @@ impl FanimateApp {
             styles.restore_current(&settings.current_style);
         }
 
-        let canvas = cc.wgpu_render_state.as_ref().map(CanvasGpu::new);
+        let videos = crate::videos::Videos::new(&cc.egui_ctx);
+        let mut canvas = cc.wgpu_render_state.as_ref().map(CanvasGpu::new);
+        if let Some(canvas) = &mut canvas {
+            canvas.player = videos.player();
+        }
         let gpu_name = cc
             .wgpu_render_state
             .as_ref()
@@ -544,7 +554,10 @@ impl FanimateApp {
                 audio: Default::default(),
                 lipsync: None,
                 web_export: None,
+                packaging: None,
                 export_format: settings.export_format,
+                videos,
+                sequence: None,
                 video: crate::formats::VideoTools::new(settings.ffmpeg.clone()),
                 renders: Default::default(),
                 crash,
@@ -633,6 +646,10 @@ impl eframe::App for FanimateApp {
         let shell = &self.shell;
         let wanted = if let Some((_, fraction)) = shell.renders.active {
             TaskbarProgress::Fraction(fraction)
+        } else if let Some(job) = &shell.packaging {
+            TaskbarProgress::Fraction(job.progress())
+        } else if let Some(fraction) = shell.videos.progress() {
+            TaskbarProgress::Fraction(fraction)
         } else if matches!(
             shell.updater.state(),
             crate::update::State::Downloading(_) | crate::update::State::Installing(_)
@@ -661,10 +678,15 @@ impl eframe::App for FanimateApp {
         if shell.editor.doc.styles != shell.styles.saved() {
             shell.editor.doc.styles = shell.styles.saved().to_vec();
         }
-        shell
-            .audio
-            .follow(&shell.editor.doc, shell.editor.playing, shell.editor.frame);
+        shell.audio.follow(
+            &shell.editor.doc,
+            shell.editor.playing,
+            shell.ui.timeline_scrubbing,
+            shell.editor.frame,
+        );
         crate::lipsync::poll(&ctx, shell);
+        crate::videos::poll(&ctx, shell);
+        crate::sequence::poll(shell);
         crate::web_export::poll(&ctx, shell);
         crate::assistant::pump(&ctx, shell);
         crate::plugins::pump(&ctx, shell);
@@ -705,6 +727,7 @@ impl eframe::App for FanimateApp {
         }
         crate::export::window(&ctx, shell);
         crate::saveas::window(&ctx, shell);
+        crate::package::window(&ctx, shell);
         crate::plugins::window(&ctx, shell);
         crate::preview::window(&ctx, shell);
         crate::whatsnew::window(&ctx, shell);
@@ -748,7 +771,7 @@ impl eframe::App for FanimateApp {
         }
         if std::mem::take(&mut shell.ui.open_assistant) {
             self.layout.show_assistant = true;
-            shell.assistant.focus_input = true;
+            shell.assistant.show(crate::assistant::View::Chat);
         }
         shell.ui.assistant_shown = self.layout.show_assistant;
         if std::mem::take(&mut shell.ui.reset_layout) {
@@ -932,9 +955,11 @@ fn any_modal_open(shell: &Shell) -> bool {
         || u.show_update
         || u.export.is_some()
         || u.save_as.is_some()
+        || u.package.is_some()
         || u.preview.is_some()
         || u.whats_new.is_some()
         || u.confirm_convert.is_some()
+        || shell.assistant.preview.is_some()
         || shell.crash.is_some()
         || !shell.recovery.offered.is_empty()
 }
@@ -951,8 +976,12 @@ fn handle_input(ctx: &egui::Context, shell: &mut Shell) {
         return;
     }
     let (events, layers_chord) = ctx.input(|i| (i.events.clone(), i.modifiers.command && i.modifiers.shift));
+    let selected = text_is_selected(ctx);
     for event in events {
         match event {
+            // text chosen in the Assistant's chat: the clipboard keys are
+            // about it, never about layers or what is on the canvas
+            egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) if selected => {}
             // egui turns Ctrl+C/X/V into these instead of key events
             // a paste needs a document in front, so not on Home
             egui::Event::Paste(_) if shell.docs.home_front() => {}
@@ -1000,6 +1029,14 @@ fn handle_input(ctx: &egui::Context, shell: &mut Shell) {
             _ => {}
         }
     }
+}
+
+/// Whether the person has text selected in a label, which only the
+/// Assistant's chat allows. egui copies it by itself.
+pub(crate) fn text_is_selected(ctx: &egui::Context) -> bool {
+    ctx.plugin::<egui::text_selection::LabelSelectionState>()
+        .lock()
+        .has_selection()
 }
 
 fn chord_of(key: Key, m: Modifiers) -> Chord {
@@ -1074,8 +1111,23 @@ pub fn run_unchecked(ctx: &egui::Context, shell: &mut Shell, action: Action) {
             }
             Action::SaveAs => shell.ui.save_as = Some(crate::saveas::SaveForm::new(shell)),
             Action::SaveAsFolder => save_as_folder(shell),
+            Action::PackageProject => {
+                if shell.packaging.is_some() {
+                    shell
+                        .editor
+                        .set_status(StatusKind::Info, "A package is already being made");
+                } else {
+                    shell.ui.package = Some(crate::package::PackageForm::new(shell));
+                }
+            }
             Action::Import => import_dialog(shell),
+            Action::ImportSequence => crate::sequence::dialog(ctx, shell),
             Action::ImportCaptions => import_captions_dialog(shell),
+            Action::RelinkVideo => {
+                if let Some(id) = shell.editor.primary() {
+                    crate::videos::relink_dialog(shell, id);
+                }
+            }
             Action::ExportCaptions => export_captions_dialog(shell),
             Action::ExportSvgFrame => crate::web_export::start(shell, crate::web_export::Kind::Svg),
             Action::ExportLottie => crate::web_export::start(shell, crate::web_export::Kind::Lottie),
@@ -1234,10 +1286,12 @@ fn zoom_by(shell: &mut Shell, factor: f32) {
 /// Pick pictures, Photoshop or SVG files, or sounds, and import them as
 /// layers.
 /// The kinds of file File > Import (and dropping a file on the window) brings
-/// in as layers: pictures, Photoshop, OpenRaster and SVG files, and sound.
+/// in as layers: pictures, Photoshop, OpenRaster and SVG files, video and
+/// sound.
 fn importable_extensions() -> Vec<&'static str> {
     let mut all = vec!["png", "jpg", "jpeg", "psd", "ora", "svg", "srt", "vtt"];
     all.extend(fanimate_editor::SOUND_EXTENSIONS);
+    all.extend(fanimate_export::video::VIDEO_EXTENSIONS);
     all
 }
 
@@ -1253,6 +1307,10 @@ fn is_importable(path: &Path) -> bool {
 fn import_file(shell: &mut Shell, path: &Path) -> bool {
     if shell.editor.editing_blocked() {
         return false;
+    }
+    // a video is read by FFmpeg off this thread, not into memory here
+    if fanimate_export::video::is_video_path(path) {
+        return crate::videos::import(shell, path);
     }
     let name = path.display().to_string();
     let result = std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| {
@@ -1288,9 +1346,9 @@ fn import_dialog(shell: &mut Shell) {
         return;
     }
     let Some(paths) = rfd::FileDialog::new()
-        .set_title("Import pictures, a Photoshop, OpenRaster or SVG file, or sound")
+        .set_title("Import pictures, video, sound, or a Photoshop, OpenRaster or SVG file")
         .add_filter(
-            "Pictures, Photoshop, OpenRaster and SVG files, and sound",
+            "Pictures, video, sound, Photoshop, OpenRaster and SVG files",
             &importable_extensions(),
         )
         .pick_files()

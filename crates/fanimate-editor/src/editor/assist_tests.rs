@@ -1,5 +1,6 @@
 use super::*;
 use crate::Action;
+use fanimate_core::autorig::View;
 use fanimate_core::{Color, Document, Path, Shape, Style, evaluate};
 
 fn style() -> Style {
@@ -294,6 +295,49 @@ fn auto_rig_builds_bones_binds_the_layers_and_keeps_the_art_where_it_was() {
     ed.run(Action::Undo);
     assert_eq!(ed.doc.layers.len(), 4);
     assert!(matches!(ed.doc.layers[1].kind, LayerKind::Vector { .. }));
+}
+
+#[test]
+fn auto_rig_reads_a_side_view_and_it_walks_as_it_faces() {
+    let mut ed = editor();
+    // facing left: the shoes stick out that way
+    let ids: Vec<LayerId> = [
+        ("thigh far", (380.0, 440.0, 420.0, 560.0)),
+        ("shin far", (384.0, 540.0, 416.0, 650.0)),
+        ("foot far", (355.0, 634.0, 418.0, 660.0)),
+        ("torso", (360.0, 280.0, 440.0, 470.0)),
+        ("thigh near", (380.0, 440.0, 420.0, 560.0)),
+        ("shin near", (384.0, 540.0, 416.0, 650.0)),
+        ("foot near", (355.0, 634.0, 418.0, 660.0)),
+    ]
+    .into_iter()
+    .map(|(name, (a, b, c, d))| vector(&mut ed, name, vec![box_shape(a, b, c, d)]))
+    .collect();
+    let before = ed.doc.clone();
+    let places = corners(&ed);
+    let s = ed.auto_rig(&ids).unwrap();
+    assert_eq!((s.view, s.faces_left, s.bound), (View::Side, true, 7));
+    for (b, a) in places.iter().zip(&corners(&ed)) {
+        assert!(b.distance(*a) < 1.0e-2, "{b:?} moved to {a:?}");
+    }
+    let rigged = ed.doc.clone();
+    let settings = crate::WalkSettings {
+        start: Some(1),
+        end: Some(48),
+        ..Default::default()
+    };
+    ed.walk(Some(s.layer), settings).unwrap();
+    let rig = ed.doc.find(s.layer).unwrap();
+    assert!(
+        rig.transform.position.sample(48.0).x < -100.0,
+        "walks the way it faces"
+    );
+    ed.run(Action::Undo);
+    assert_eq!(ed.doc, rigged);
+    ed.run(Action::Undo);
+    assert_eq!(ed.doc, before, "the rig is one undo step");
+    // the view can be chosen instead
+    assert_eq!(ed.auto_rig_as(&ids, Some(View::Front)).unwrap().view, View::Front);
 }
 
 #[test]

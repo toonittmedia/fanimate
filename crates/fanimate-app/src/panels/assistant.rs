@@ -7,6 +7,8 @@
 //! outside step is a row; when it is done they fold under "Worked for 34s".
 //! Setup (an agent, a provider, a key, permission to send) is in the panel, not
 //! a dialog: it shows by itself until it is done, and the gear brings it back.
+//! The chat, the earlier chats and the settings take turns in the column. What
+//! is said in the chat can be selected and copied, unlike the rest of the app.
 //! The message box runs on `Enter`; `Shift+Enter` is a new line; `@` lists the
 //! layers to name one; pictures are pasted, dropped or chosen. What is sent
 //! with a message (the project's size, the playhead, the selected layers) is
@@ -18,10 +20,12 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use fanimate_agent::cli::{AgentKind, Answer, Mode, StepState};
+use fanimate_editor::StatusKind;
 
 use crate::app::Shell;
 use crate::assistant::{
-    self, Chat, Engine, Entry, From, Message, ProviderKind, Said, Source, StepKind, StepRow, length,
+    self, ArtPick, ArtState, Chat, Engine, Entry, From, ListState, Message, Picture, Preview, ProviderKind,
+    Said, Source, StepKind, StepRow, View, length,
 };
 use crate::icons::{self, Icon};
 use crate::kit;
@@ -35,6 +39,12 @@ const MARGIN: i8 = 10;
 pub fn show(ui: &mut egui::Ui, shell: &mut Shell) {
     let p = shell.palette;
     shell.assistant.place = Some(ui.max_rect());
+    // before the message box, so the preview has its keys first
+    if let Some(preview) = &mut shell.assistant.preview
+        && !preview.show(ui.ctx(), &p)
+    {
+        shell.assistant.preview = None;
+    }
     header(ui, shell);
     if let Some(why) = assistant::unavailable(shell) {
         egui::Frame::NONE
@@ -48,15 +58,85 @@ pub fn show(ui: &mut egui::Ui, shell: &mut Shell) {
         return;
     }
     shell.assistant.installed.look(ui.ctx(), false);
+    assistant::load_models(ui.ctx(), shell);
     shell.assistant.chats.look(ui.ctx());
+    let panel = egui::Frame::NONE.fill(p.panel);
     // the message box is the bottom of the column; the transcript fills what is left
-    egui::Panel::bottom(Id::new("assistant-composer"))
-        .resizable(false)
-        .frame(egui::Frame::NONE.fill(p.panel).inner_margin(Margin::same(MARGIN)))
-        .show(ui, |ui| composer(ui, shell));
+    let chat = shell.assistant.view == View::Chat;
+    if chat || shell.assistant.working().is_some() {
+        egui::Panel::bottom(Id::new("assistant-composer"))
+            .resizable(false)
+            .frame(panel.inner_margin(Margin::same(MARGIN)))
+            .show(ui, |ui| {
+                if chat {
+                    composer(ui, shell);
+                } else {
+                    // work goes on behind the other views, and may be waiting for an answer
+                    status(ui, shell);
+                    if ui.button("Back to chat").clicked() {
+                        shell.assistant.show(View::Chat);
+                    }
+                }
+            });
+    }
     egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.fill(p.panel))
+        .frame(panel)
         .show(ui, |ui| body(ui, shell));
+}
+
+/// A small picture that opens large when clicked.
+fn thumbnail(ui: &mut egui::Ui, picture: &Picture, most: egui::Vec2) -> bool {
+    let size = picture.small.size_vec2();
+    let scale = (most.x / size.x).min(most.y / size.y).min(1.0);
+    let image = egui::Image::new((picture.small.id(), size * scale))
+        .corner_radius(4)
+        .sense(egui::Sense::click());
+    let response = ui
+        .add(image)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Preview");
+    named(response, "Preview the picture").clicked()
+}
+
+/// The preview of picture `at` of a message's pictures.
+fn preview_of<'a>(pictures: impl IntoIterator<Item = (String, &'a Picture)>, at: usize) -> Option<Preview> {
+    let named = pictures
+        .into_iter()
+        .map(|(name, picture)| (name, picture.full.clone()));
+    Preview::new(named.collect(), at)
+}
+
+/// The pictures of a message, under one name: the preview counts them.
+fn message_pictures<'a>(
+    pictures: impl Iterator<Item = &'a Picture>,
+) -> impl Iterator<Item = (String, &'a Picture)> {
+    pictures.map(|p| ("Picture".to_string(), p))
+}
+
+/// What it looked at while working on the message that row `index` belongs to,
+/// and where that row is among them.
+fn looks(entries: &[Entry], index: usize) -> Option<Preview> {
+    let start = entries[..index]
+        .iter()
+        .rposition(|e| matches!(e, Entry::Work(_) | Entry::You(_)))
+        .map_or(0, |i| i + 1);
+    let mut at = 0;
+    let mut seen = Vec::new();
+    for (i, entry) in entries.iter().enumerate().skip(start) {
+        match entry {
+            Entry::Work(_) | Entry::You(_) => break,
+            Entry::Step(step) => {
+                if let Some(picture) = &step.picture {
+                    if i == index {
+                        at = seen.len();
+                    }
+                    seen.push((step.title.clone(), picture));
+                }
+            }
+            _ => {}
+        }
+    }
+    preview_of(seen, at)
 }
 
 /// Give a button that is only an icon its name, for screen readers.
@@ -65,53 +145,57 @@ fn named(button: egui::Response, name: &str) -> egui::Response {
     button
 }
 
+/// An icon button of the header, with what it does.
+fn header_button(ui: &mut egui::Ui, icon: Icon, on: bool, name: &str) -> bool {
+    named(icons::button(ui, icon, 24.0, on, false), name)
+        .on_hover_text(name)
+        .clicked()
+}
+
 fn header(ui: &mut egui::Ui, shell: &mut Shell) {
     let p = shell.palette;
+    let view = shell.assistant.view;
     egui::Frame::NONE
         .inner_margin(Margin::symmetric(MARGIN, 8))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.add(icons::image(ui.ctx(), Icon::Assistant, 16.0, p.accent));
-                ui.label(RichText::new("Assistant").strong().size(13.0).color(p.accent));
+                let title = match view {
+                    View::Chat => {
+                        ui.add(icons::image(ui.ctx(), Icon::Assistant, 16.0, p.accent));
+                        "Assistant"
+                    }
+                    View::History => "Earlier chats",
+                    View::Settings => "Settings",
+                };
+                if view != View::Chat && header_button(ui, Icon::Back, false, "Back to chat") {
+                    shell.assistant.show(View::Chat);
+                }
+                let color = if view == View::Chat { p.accent } else { p.text };
+                ui.label(RichText::new(title).strong().size(13.0).color(color));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if named(
-                        icons::button(ui, Icon::Close, 22.0, false, false),
-                        "Close the Assistant",
-                    )
-                    .on_hover_text("Close the Assistant")
-                    .clicked()
-                    {
+                    if header_button(ui, Icon::Close, false, "Close the Assistant") {
                         shell.ui.toggle_assistant = true;
                     }
-                    if named(
-                        icons::button(ui, Icon::Settings, 22.0, shell.assistant.settings_open, false),
-                        "Agents, keys and other programs",
-                    )
-                    .on_hover_text("Agents, keys and other programs")
-                    .clicked()
-                    {
-                        shell.assistant.settings_open = !shell.assistant.settings_open;
+                    if assistant::unavailable(shell).is_some() {
+                        return;
                     }
-                    let a = &mut shell.assistant;
-                    if (a.chats_open || !a.chats.list.is_empty())
-                        && named(
-                            icons::button(ui, Icon::Chats, 22.0, a.chats_open, false),
-                            "Earlier chats",
-                        )
-                        .on_hover_text("Earlier chats")
-                        .clicked()
-                    {
-                        a.chats_open = !a.chats_open;
-                        a.deleting = None;
+                    if header_button(ui, Icon::Settings, view == View::Settings, "Settings") {
+                        shell.assistant.toggle(View::Settings);
                     }
-                    if !shell.assistant.entries.is_empty()
+                    if (view == View::History || !shell.assistant.chats.list.is_empty())
+                        && header_button(ui, Icon::Chats, view == View::History, "Earlier chats")
+                    {
+                        shell.assistant.toggle(View::History);
+                    }
+                    if view != View::Settings
+                        && !shell.assistant.entries.is_empty()
                         && ui
                             .small_button("New chat")
                             .on_hover_text("Start the conversation over")
                             .clicked()
                     {
                         shell.assistant.clear();
-                        shell.assistant.chats_open = false;
+                        shell.assistant.show(View::Chat);
                     }
                 });
             });
@@ -129,33 +213,53 @@ fn needs_setup(shell: &Shell) -> bool {
 
 fn body(ui: &mut egui::Ui, shell: &mut Shell) {
     let p = shell.palette;
+    let view = shell.assistant.view;
+    // each view keeps its own scroll position
     egui::ScrollArea::vertical()
+        .id_salt(("assistant-body", view as u8))
         .auto_shrink(false)
-        .stick_to_bottom(true)
+        .stick_to_bottom(view == View::Chat)
         .show(ui, |ui| {
             egui::Frame::NONE
                 .inner_margin(Margin::symmetric(MARGIN, 0))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    if shell.assistant.chats_open {
-                        chats(ui, shell);
-                        return;
-                    }
                     // agents take a moment to find: do not ask for a key and then take it back
-                    if !shell.assistant.installed.known() {
-                        kit::note(ui, &p, "Looking for agents on this computer…");
-                        return;
+                    let looking = !shell.assistant.installed.known();
+                    match view {
+                        View::History => chats(ui, shell),
+                        _ if looking => kit::note(ui, &p, "Looking for agents on this computer…"),
+                        View::Settings => settings(ui, shell),
+                        View::Chat => {
+                            if needs_setup(shell) {
+                                heading(ui, &p, "Get started");
+                                connection(ui, shell);
+                            } else if shell.assistant.entries.is_empty() {
+                                examples(ui, shell);
+                            }
+                            transcript(ui, shell);
+                        }
                     }
-                    if shell.assistant.settings_open || needs_setup(shell) {
-                        setup(ui, shell);
-                    }
-                    if shell.assistant.entries.is_empty() && !needs_setup(shell) {
-                        kit::note(ui, &p, "For example: fade the title in over 12 frames.");
-                    }
-                    transcript(ui, shell);
                     ui.add_space(8.0);
                 });
         });
+}
+
+/// A few requests to begin with. One click puts it in the box to change or send.
+fn examples(ui: &mut egui::Ui, shell: &mut Shell) {
+    let p = shell.palette;
+    kit::note(ui, &p, "Try one of these:");
+    for text in [
+        "Fade the title in over 12 frames",
+        "Make the selected layer bounce",
+        "What is in this project?",
+    ] {
+        ui.add_space(4.0);
+        if ui.add(egui::Button::new(text).wrap()).clicked() {
+            text.clone_into(&mut shell.assistant.draft.text);
+            shell.assistant.focus_input = true;
+        }
+    }
 }
 
 /// Earlier chats: this project's first, then the others.
@@ -196,7 +300,7 @@ fn chats(ui: &mut egui::Ui, shell: &mut Shell) {
                     if !row.open {
                         shell.assistant.open_chat(&row.id);
                     }
-                    shell.assistant.chats_open = false;
+                    shell.assistant.show(View::Chat);
                 }
                 Some(ChatClick::AskDelete) => shell.assistant.deleting = Some(row.id),
                 Some(ChatClick::Delete) => {
@@ -339,8 +443,9 @@ fn worked(ui: &mut egui::Ui, p: &Palette, text: &str, open: bool, rows: bool) ->
         .clicked()
 }
 
-/// One row of the work: a thought, a look or a step outside Fanimate.
-fn step_row(ui: &mut egui::Ui, p: &Palette, step: &StepRow) {
+/// One row of the work: a thought, a look or a step outside Fanimate. True
+/// when its picture was clicked.
+fn step_row(ui: &mut egui::Ui, p: &Palette, step: &StepRow) -> bool {
     if step.kind == StepKind::Thought {
         ui.add(
             egui::Label::new(
@@ -351,7 +456,7 @@ fn step_row(ui: &mut egui::Ui, p: &Palette, step: &StepRow) {
             )
             .wrap(),
         );
-        return;
+        return false;
     }
     ui.horizontal(|ui| {
         let title = if step.state == StepState::Failed {
@@ -367,16 +472,63 @@ fn step_row(ui: &mut egui::Ui, p: &Palette, step: &StepRow) {
         ui.add(egui::Label::new(RichText::new(title).size(11.5).color(p.text_muted)).truncate())
             .on_hover_text(&step.title);
     });
-    if let Some(picture) = &step.picture {
-        let size = picture.size_vec2();
-        let scale = (ui.available_width() / size.x).min(140.0 / size.y).min(1.0);
-        ui.add_space(2.0);
-        ui.add(egui::Image::new((picture.id(), size * scale)).corner_radius(4));
-    }
+    let Some(picture) = &step.picture else {
+        return false;
+    };
+    ui.add_space(2.0);
+    thumbnail(ui, picture, egui::vec2(ui.available_width(), 140.0))
+}
+
+/// Let what is drawn from here be selected and copied, as a document can: the
+/// rest of the app's labels are interface text and cannot.
+fn selectable(ui: &mut egui::Ui) {
+    let interaction = &mut ui.style_mut().interaction;
+    interaction.selectable_labels = true;
+    interaction.multi_widget_text_select = true;
+}
+
+/// What the person said. Gives the picture that was clicked.
+fn said_message(ui: &mut egui::Ui, p: &Palette, said: &Said) -> Option<usize> {
+    let mut clicked = None;
+    let response = egui::Frame::NONE
+        .fill(p.raised)
+        .corner_radius(8)
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            clicked = sent_pictures(ui, p, said);
+            if !said.text.is_empty() {
+                ui.label(&said.text);
+            }
+        })
+        .response;
+    copy_menu(&response, "Copy message", said.text.clone());
+    clicked
+}
+
+/// What was answered.
+fn reply_message(ui: &mut egui::Ui, p: &Palette, reply: &assistant::Reply) {
+    let response = ui.scope(|ui| markdown::show(ui, p, &reply.blocks)).response;
+    copy_menu(&response, "Copy message", reply.text.clone());
+}
+
+/// Something that went wrong, set apart so it is not read as an answer.
+fn problem(ui: &mut egui::Ui, p: &Palette, text: &str) {
+    let response = egui::Frame::NONE
+        .stroke(Stroke::new(1.0, p.error))
+        .corner_radius(8)
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(text).color(p.error));
+        })
+        .response;
+    copy_menu(&response, "Copy", text.to_owned());
 }
 
 fn transcript(ui: &mut egui::Ui, shell: &mut Shell) {
     let p = shell.palette;
+    selectable(ui);
     let mut folded = false;
     for index in 0..shell.assistant.entries.len() {
         match &shell.assistant.entries[index] {
@@ -393,28 +545,12 @@ fn transcript(ui: &mut egui::Ui, shell: &mut Shell) {
         }
         match &shell.assistant.entries[index] {
             Entry::You(said) => {
-                let text = said.text.clone();
-                let response = egui::Frame::NONE
-                    .fill(p.raised)
-                    .corner_radius(8)
-                    .inner_margin(Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        sent_pictures(ui, &p, said);
-                        if !text.is_empty() {
-                            ui.label(&text);
-                        }
-                    })
-                    .response;
-                copy_menu(&response, text);
+                if let Some(at) = said_message(ui, &p, said) {
+                    let preview = preview_of(message_pictures(said.pictures.iter()), at);
+                    shell.assistant.preview = preview;
+                }
             }
-            Entry::Reply(reply) => {
-                let response = ui
-                    .scope(|ui| markdown::show(ui, &p, &reply.blocks))
-                    .response
-                    .interact(egui::Sense::click());
-                copy_menu(&response, reply.text.clone());
-            }
+            Entry::Reply(reply) => reply_message(ui, &p, reply),
             Entry::Work(work) => {
                 let Some(seconds) = work.took else {
                     continue;
@@ -426,27 +562,32 @@ fn transcript(ui: &mut egui::Ui, shell: &mut Shell) {
                     work.open = !open;
                 }
             }
-            Entry::Step(step) => step_row(ui, &p, step),
+            Entry::Step(step) => {
+                if step_row(ui, &p, step) {
+                    shell.assistant.preview = looks(&shell.assistant.entries, index);
+                }
+            }
             Entry::Ask(_) => question(ui, shell, index),
             Entry::Notice(text) => {
-                ui.label(RichText::new(text).italics().color(p.text_muted));
+                let response = ui.label(RichText::new(text).italics().color(p.text_muted));
+                copy_menu(&response, "Copy", text.clone());
             }
-            Entry::Problem(text) => {
-                ui.label(RichText::new(text).color(p.error));
-            }
+            Entry::Problem(text) => problem(ui, &p, text),
             Entry::Changes(_) => card(ui, shell, index),
+            Entry::Art(_) => artwork(ui, shell, index),
         }
     }
 }
 
-/// The pictures that went with a message.
-fn sent_pictures(ui: &mut egui::Ui, p: &Palette, said: &Said) {
+/// The pictures that went with a message. Gives the one that was clicked.
+fn sent_pictures(ui: &mut egui::Ui, p: &Palette, said: &Said) -> Option<usize> {
+    let mut clicked = None;
     if !said.pictures.is_empty() {
         ui.horizontal_wrapped(|ui| {
-            for picture in &said.pictures {
-                let size = picture.size_vec2();
-                let scale = (120.0 / size.x).min(90.0 / size.y).min(1.0);
-                ui.add(egui::Image::new((picture.id(), size * scale)).corner_radius(4));
+            for (i, picture) in said.pictures.iter().enumerate() {
+                if thumbnail(ui, picture, egui::vec2(120.0, 90.0)) {
+                    clicked = Some(i);
+                }
             }
         });
     }
@@ -455,6 +596,7 @@ fn sent_pictures(ui: &mut egui::Ui, p: &Palette, said: &Said) {
         1 => kit::note(ui, p, "A picture (not kept)"),
         n => kit::note(ui, p, format!("{n} pictures (not kept)")),
     }
+    clicked
 }
 
 /// What an agent wants to do outside Fanimate, with the three answers.
@@ -465,7 +607,8 @@ fn question(ui: &mut egui::Ui, shell: &mut Shell, index: usize) {
     };
     let mut answer = None;
     let open = question.answer.is_none() && !question.gone;
-    egui::Frame::NONE
+    let detail = question.ask.detail.clone();
+    let response = egui::Frame::NONE
         .fill(p.raised)
         .stroke(Stroke::new(1.0, if open { p.accent } else { p.border }))
         .corner_radius(8)
@@ -506,53 +649,150 @@ fn question(ui: &mut egui::Ui, shell: &mut Shell, index: usize) {
                     });
                 }
             }
-        });
+        })
+        .response;
+    copy_menu(&response, "Copy", detail);
     if let Some(answer) = answer {
         shell.assistant.answer(index, answer);
     }
 }
 
-fn copy_menu(response: &egui::Response, text: String) {
-    menus::context_menu(response, |ui| {
-        if ui.button("Copy").clicked() {
+/// A right-click menu that copies a whole message.
+fn copy_menu(response: &egui::Response, label: &str, text: String) {
+    menus::area_context_menu(response, |ui| {
+        if ui.button(label).clicked() {
             ui.ctx().copy_text(text);
             ui.close();
         }
     });
 }
 
+/// Artwork found online: each with its licence and source, and a button that
+/// downloads it and places it.
+fn artwork(ui: &mut egui::Ui, shell: &mut Shell, index: usize) {
+    let p = shell.palette;
+    let Entry::Art(search) = &shell.assistant.entries[index] else {
+        return;
+    };
+    let id = search.id;
+    let (mut allow, mut add, mut enlarge) = (false, None, None);
+    egui::Frame::NONE
+        .fill(p.raised)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(8)
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(format!("Artwork for \"{}\"", search.query)).strong());
+            match &search.state {
+                ArtState::Asking => {
+                    kit::note(ui, &p, "Your search words go to Openverse.");
+                    allow = ui.add(kit::primary(&p, "Allow searching")).clicked();
+                }
+                ArtState::Searching => {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                        ui.label(RichText::new("Searching").color(p.text_muted));
+                    });
+                }
+                ArtState::Failed(why) => {
+                    ui.label(RichText::new(why).color(p.error));
+                }
+                ArtState::Found(items) if items.is_empty() => {
+                    kit::note(ui, &p, "Nothing public domain or CC0 was found.");
+                }
+                ArtState::Found(items) => {
+                    for (i, item) in items.iter().enumerate() {
+                        ui.add_space(6.0);
+                        ui.horizontal_top(|ui| {
+                            if let Some(picture) = &item.picture
+                                && thumbnail(ui, picture, egui::vec2(72.0, 60.0))
+                            {
+                                enlarge = Some(i);
+                            }
+                            ui.vertical(|ui| {
+                                let found = &item.found;
+                                ui.add(egui::Label::new(&found.title).truncate())
+                                    .on_hover_text(&found.title);
+                                let by = format!("{}, {}", found.license, found.creator);
+                                ui.add(
+                                    egui::Label::new(RichText::new(by).size(11.0).color(p.text_muted))
+                                        .truncate(),
+                                );
+                                ui.horizontal(|ui| {
+                                    match &item.pick {
+                                        ArtPick::Offered | ArtPick::Failed(_) => {
+                                            if ui.small_button("Add to project").clicked() {
+                                                add = Some(i);
+                                            }
+                                        }
+                                        ArtPick::Adding => kit::note(ui, &p, "Downloading"),
+                                        ArtPick::Added => kit::note(ui, &p, "Added"),
+                                    }
+                                    if ui
+                                        .link(RichText::new("Source").size(11.5))
+                                        .on_hover_text(&found.source)
+                                        .clicked()
+                                    {
+                                        crate::links::open(&found.source);
+                                    }
+                                });
+                                if let ArtPick::Failed(why) = &item.pick {
+                                    ui.label(RichText::new(why).size(11.0).color(p.error));
+                                }
+                            });
+                        });
+                    }
+                    ui.add_space(4.0);
+                    kit::note(ui, &p, "From Openverse. Check the source before you publish.");
+                }
+            }
+        });
+    if let (Some(at), ArtState::Found(items)) = (enlarge, &search.state) {
+        // only those with a picture take part, so count the ones before
+        let shown = items[..at].iter().filter(|i| i.picture.is_some()).count();
+        let pictures = items
+            .iter()
+            .filter_map(|i| Some((i.found.title.clone(), i.picture.as_ref()?)));
+        shell.assistant.preview = preview_of(pictures, shown);
+    }
+    let ctx = ui.ctx().clone();
+    if allow {
+        assistant::allow_search(&ctx, shell, id);
+    }
+    if let Some(at) = add {
+        assistant::add_artwork(&ctx, shell, id, at);
+    }
+}
+
 /// A card longer than this folds.
 const CARD_LINES: usize = 4;
 
-/// A frame that changed, before and after, side by side. True when a
-/// picture was clicked.
+/// A frame that changed, before and after, side by side. Gives the picture
+/// that was clicked: 0 is before.
 fn before_and_after(
     ui: &mut egui::Ui,
     p: &Palette,
     frame: i32,
-    before: &egui::TextureHandle,
-    after: &egui::TextureHandle,
-) -> bool {
-    let mut clicked = false;
+    before: &Picture,
+    after: &Picture,
+) -> Option<usize> {
+    let mut clicked = None;
     let gap = 8.0;
     let width = (ui.available_width() - gap) / 2.0;
     ui.add_space(4.0);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         let now = format!("After, frame {frame}");
-        for (name, picture) in [("Before", before), (now.as_str(), after)] {
-            let size = picture.size_vec2();
-            let size = size * (width / size.x).min(170.0 / size.y).min(1.0);
+        for (i, (name, picture)) in [("Before", before), (now.as_str(), after)]
+            .into_iter()
+            .enumerate()
+        {
             ui.vertical(|ui| {
-                ui.set_width(size.x);
-                clicked |= ui
-                    .add(
-                        egui::Image::new((picture.id(), size))
-                            .corner_radius(4)
-                            .sense(egui::Sense::click()),
-                    )
-                    .on_hover_text(format!("Go to frame {frame}"))
-                    .clicked();
+                ui.set_width(width);
+                if thumbnail(ui, picture, egui::vec2(width, 170.0)) {
+                    clicked = Some(i);
+                }
                 ui.label(RichText::new(name).size(11.0).color(p.text_muted));
             });
         }
@@ -577,6 +817,7 @@ fn card(ui: &mut egui::Ui, shell: &mut Shell, index: usize) {
         .filter(|_| !undone)
         .map(|p| (p.frame, p.before.clone(), p.after.clone()));
     let (mut undo, mut show, mut keep, mut toggle) = (false, false, false, false);
+    let mut enlarge = None;
     let response = egui::Frame::NONE
         .fill(p.raised)
         .stroke(Stroke::new(1.0, p.border))
@@ -604,7 +845,7 @@ fn card(ui: &mut egui::Ui, shell: &mut Shell, index: usize) {
                     .clicked();
             }
             if let Some((frame, before, after)) = &pictures {
-                show |= before_and_after(ui, &p, *frame, before, after);
+                enlarge = before_and_after(ui, &p, *frame, before, after);
             }
             // while it works there is nothing to decide yet
             if (running || past) && !undone && !kept {
@@ -630,6 +871,13 @@ fn card(ui: &mut egui::Ui, shell: &mut Shell, index: usize) {
             });
         })
         .response;
+    if let (Some(at), Some((frame, before, after))) = (enlarge, &pictures) {
+        let names = [
+            (format!("Before, frame {frame}"), before),
+            (format!("After, frame {frame}"), after),
+        ];
+        shell.assistant.preview = preview_of(names, at);
+    }
     if toggle && let Entry::Changes(changes) = &mut shell.assistant.entries[index] {
         changes.open = !open;
     }
@@ -637,7 +885,7 @@ fn card(ui: &mut egui::Ui, shell: &mut Shell, index: usize) {
         assistant::keep_card(shell, index);
     }
     let text = lines.join("\n");
-    menus::context_menu(&response, |ui| {
+    menus::area_context_menu(&response, |ui| {
         if ui
             .add_enabled(undoable && !running, egui::Button::new("Undo these changes"))
             .clicked()
@@ -662,81 +910,139 @@ fn card(ui: &mut egui::Ui, shell: &mut Shell, index: usize) {
     }
 }
 
-/// Provider, key, permission and the other programs. Shows by itself until
-/// there is a key and permission.
-fn setup(ui: &mut egui::Ui, shell: &mut Shell) {
-    let p = shell.palette;
-    let title = if needs_setup(shell) {
-        "Get started"
-    } else {
-        "Settings"
-    };
-    kit::section(ui, &p, title, |ui| {
-        engine_rows(ui, shell);
-        ui.add_space(6.0);
-        match assistant::engine(shell) {
-            Engine::Agent(kind) => agent_rows(ui, shell, kind),
-            Engine::Key => {
-                provider_rows(ui, shell);
-                ui.add_space(6.0);
-                permission_rows(ui, shell);
-            }
-        }
-        ui.add_space(8.0);
-        programs_rows(ui, shell);
-        ui.add_space(8.0);
-        if ui
-            .checkbox(&mut shell.ai.off, "Turn off all AI features")
-            .on_hover_text("Hides the Assistant and Ctrl+K, and closes the link for other programs")
-            .changed()
-            && shell.ai.off
-        {
-            shell.ui.toggle_assistant = shell.ui.assistant_shown;
-        }
-    });
+/// The name of a part of the setup.
+fn heading(ui: &mut egui::Ui, p: &Palette, title: &str) {
+    ui.label(RichText::new(title).size(12.0).strong().color(p.text));
+    ui.add_space(2.0);
 }
 
-/// What can answer: each agent, installed or not, and a key.
-fn engine_rows(ui: &mut egui::Ui, shell: &mut Shell) {
+/// What answers, what may control Fanimate from outside, and the off switch.
+fn settings(ui: &mut egui::Ui, shell: &mut Shell) {
+    let p = shell.palette;
+    heading(ui, &p, "Answers come from");
+    connection(ui, shell);
+    ui.add_space(4.0);
+    ui.separator();
+    heading(ui, &p, "Asset folders");
+    folder_rows(ui, shell);
+    ui.add_space(4.0);
+    ui.separator();
+    heading(ui, &p, "Other programs");
+    programs_rows(ui, shell);
+    ui.add_space(4.0);
+    ui.separator();
+    if ui
+        .checkbox(&mut shell.ai.off, "Turn off all AI features")
+        .on_hover_text("Hides the Assistant and Ctrl+K, and closes the link for other programs")
+        .changed()
+        && shell.ai.off
+    {
+        shell.ui.toggle_assistant = shell.ui.assistant_shown;
+    }
+}
+
+/// The folders the Assistant may look in, and whether it may search online.
+fn folder_rows(ui: &mut egui::Ui, shell: &mut Shell) {
+    let p = shell.palette;
+    kit::note(ui, &p, "The Assistant may look in these, never change them.");
+    let mut remove = None;
+    for (i, folder) in shell.ai.asset_folders.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let out = icons::button(ui, Icon::Close, 18.0, false, true).on_hover_text("Remove");
+                if named(out, "Remove the folder").clicked() {
+                    remove = Some(i);
+                }
+                // the name is what tells folders apart; the path is on hover
+                let path = folder.display().to_string();
+                let name = folder
+                    .file_name()
+                    .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(name).truncate()).on_hover_text(path);
+                });
+            });
+        });
+    }
+    if let Some(i) = remove {
+        shell.ai.asset_folders.remove(i);
+    }
+    if ui.small_button("Add folder…").clicked()
+        && let Some(folder) = rfd::FileDialog::new()
+            .set_title("A folder the Assistant may look in")
+            .pick_folder()
+        && !shell.ai.asset_folders.contains(&folder)
+    {
+        shell.ai.asset_folders.push(folder);
+    }
+    if shell.ai.artwork_allowed {
+        ui.horizontal(|ui| {
+            kit::note(ui, &p, "Online artwork search is allowed.");
+            if ui.small_button("Stop allowing").clicked() {
+                shell.ai.artwork_allowed = false;
+            }
+        });
+    }
+}
+
+/// Choose an agent or a key, and allow it.
+fn connection(ui: &mut egui::Ui, shell: &mut Shell) {
     let p = shell.palette;
     let installed = shell.assistant.installed.kinds();
     let now = assistant::engine(shell);
     if installed.is_empty() {
         kit::note(ui, &p, "No agent found. Install one, or use a key.");
     }
-    for kind in AgentKind::ALL {
-        let here = installed.contains(&kind);
-        ui.horizontal(|ui| {
-            let chosen = now == Engine::Agent(kind);
-            if ui
-                .add_enabled(here, egui::RadioButton::new(chosen, kind.label()))
-                .clicked()
-            {
-                shell.ai.chosen = Some(Engine::Agent(kind));
+    let label = |engine| match engine {
+        Engine::Agent(kind) if !installed.contains(&kind) => format!("{} (not installed)", kind.label()),
+        Engine::Agent(kind) => kind.label().to_owned(),
+        Engine::Key => "A key or a local model".to_owned(),
+    };
+    egui::ComboBox::from_id_salt("assistant-engine")
+        .selected_text(label(now))
+        .width(ui.available_width())
+        .show_ui(ui, |ui| {
+            for engine in installed.iter().map(|k| Engine::Agent(*k)).chain([Engine::Key]) {
+                if ui.selectable_label(now == engine, label(engine)).clicked() {
+                    shell.ai.chosen = Some(engine);
+                }
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if here {
-                    kit::note(ui, &p, "Installed");
-                } else if ui
-                    .link("Get it")
+        });
+    ui.add_space(4.0);
+    match assistant::engine(shell) {
+        Engine::Agent(kind) => {
+            if installed.contains(&kind) {
+                agent_rows(ui, shell, kind);
+            }
+        }
+        Engine::Key => {
+            provider_rows(ui, shell);
+            ui.add_space(4.0);
+            permission_rows(ui, shell);
+        }
+    }
+    if installed.len() < AgentKind::ALL.len() {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            kit::note(ui, &p, "Get:");
+            for kind in AgentKind::ALL.into_iter().filter(|k| !installed.contains(k)) {
+                if ui
+                    .link(RichText::new(kind.label()).size(11.5))
                     .on_hover_text(format!("Open the {} page", kind.label()))
                     .clicked()
                 {
                     crate::links::open(kind.page());
                 }
-            });
+            }
+            if ui
+                .small_button("Look again")
+                .on_hover_text("Find an agent installed since Fanimate started")
+                .clicked()
+            {
+                shell.assistant.lists.retry();
+                shell.assistant.installed.look(ui.ctx(), true);
+            }
         });
-    }
-    if ui.radio(now == Engine::Key, "A key or a local model").clicked() {
-        shell.ai.chosen = Some(Engine::Key);
-    }
-    if installed.len() < AgentKind::ALL.len()
-        && ui
-            .small_button("Look for agents again")
-            .on_hover_text("Find one installed since Fanimate started")
-            .clicked()
-    {
-        shell.assistant.installed.look(ui.ctx(), true);
     }
 }
 
@@ -772,12 +1078,30 @@ fn agent_rows(ui: &mut egui::Ui, shell: &mut Shell, kind: AgentKind) {
     }
 }
 
-fn provider_rows(ui: &mut egui::Ui, shell: &mut Shell) {
-    let p = shell.palette;
+/// A named row of the setup: the box beside it takes the rest of the width.
+fn field(ui: &mut egui::Ui, name: &str, contents: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
-        ui.label("Provider");
+        let size = egui::vec2(56.0, ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+            ui.set_min_width(size.x);
+            ui.label(name);
+        });
+        // right to left: what stands at the end keeps its width, and the box gets exactly
+        // what is left. (A box sized as "the rest minus a guess" overflowed by one item
+        // spacing each frame, and the column grew to its widest size by itself.)
+        ui.with_layout(Layout::right_to_left(Align::Center), contents);
+    });
+}
+
+fn text_box(ui: &mut egui::Ui, text: &mut String) {
+    ui.add(egui::TextEdit::singleline(text).desired_width(ui.available_width()));
+}
+
+fn provider_rows(ui: &mut egui::Ui, shell: &mut Shell) {
+    field(ui, "Provider", |ui| {
         egui::ComboBox::from_id_salt("assistant-provider")
             .selected_text(shell.ai.provider.label())
+            .width(ui.available_width())
             .show_ui(ui, |ui| {
                 for kind in ProviderKind::ALL {
                     ui.selectable_value(&mut shell.ai.provider, kind, kind.label());
@@ -785,46 +1109,56 @@ fn provider_rows(ui: &mut egui::Ui, shell: &mut Shell) {
             });
     });
     if shell.ai.provider == ProviderKind::Custom {
-        ui.horizontal(|ui| {
-            ui.label("Name");
-            ui.add(egui::TextEdit::singleline(&mut shell.ai.custom_name).desired_width(f32::INFINITY));
-        });
-        ui.horizontal(|ui| {
-            ui.label("Address");
-            ui.add(egui::TextEdit::singleline(&mut shell.ai.custom_url).desired_width(f32::INFINITY));
-        });
-        kit::note(
-            ui,
-            &p,
-            "Works with OpenAI-compatible services, such as Ollama and LM Studio.",
+        field(ui, "Name", |ui| text_box(ui, &mut shell.ai.custom_name));
+        field(ui, "Address", |ui| text_box(ui, &mut shell.ai.custom_url));
+    }
+    field(ui, "Model", |ui| model_field(ui, shell));
+    key_rows(ui, shell);
+}
+
+/// The model for a key: chosen by name from the ones offered, with a box for
+/// the id of any other one.
+fn model_field(ui: &mut egui::Ui, shell: &mut Shell) {
+    let offered = shell.ai.provider.suggestions();
+    // the box stays while it is typed in, though what is in it may pass an offered id
+    let typing = egui::Id::new("assistant-model-id");
+    // one offered before is shown by its name like the others, not as an id in the box
+    let unnamed =
+        !offered.contains(&shell.ai.model()) && shell.ai.model_name(shell.ai.model()) == shell.ai.model();
+    let mut other = unnamed || ui.memory(|m| m.has_focus(typing));
+    if !offered.is_empty() {
+        // beside the box only the arrow shows
+        let (shown, width) = if other {
+            (String::new(), 20.0)
+        } else {
+            let name = shell.ai.model_name(shell.ai.model()).to_owned();
+            (name, ui.available_width())
+        };
+        egui::ComboBox::from_id_salt("assistant-model")
+            .selected_text(shown)
+            .width(width)
+            .show_ui(ui, |ui| {
+                for id in offered {
+                    let name = shell.ai.model_name(id).to_owned();
+                    if ui.selectable_label(shell.ai.model() == *id, name).clicked() {
+                        (*id).clone_into(shell.ai.model_mut());
+                        other = false;
+                    }
+                }
+                if ui.selectable_label(other, "Another model").clicked() {
+                    shell.ai.model_mut().clear();
+                    other = true;
+                }
+            });
+    }
+    if other {
+        ui.add(
+            egui::TextEdit::singleline(shell.ai.model_mut())
+                .id(typing)
+                .hint_text("Model id")
+                .desired_width(ui.available_width()),
         );
     }
-    ui.horizontal(|ui| {
-        ui.label("Model");
-        let kind = shell.ai.provider;
-        // right to left: the list button takes its own width, and the box gets exactly what is
-        // left. (A box sized as "the rest minus a guess" overflowed by one item spacing each
-        // frame, and the column grew to its widest size by itself.)
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if !kind.suggestions().is_empty() {
-                egui::ComboBox::from_id_salt("assistant-model")
-                    .selected_text("")
-                    .width(20.0)
-                    .show_ui(ui, |ui| {
-                        for suggestion in kind.suggestions() {
-                            if ui
-                                .selectable_label(shell.ai.model() == *suggestion, *suggestion)
-                                .clicked()
-                            {
-                                *shell.ai.model_mut() = (*suggestion).to_owned();
-                            }
-                        }
-                    });
-            }
-            ui.add(egui::TextEdit::singleline(shell.ai.model_mut()).desired_width(ui.available_width()));
-        });
-    });
-    key_rows(ui, shell);
 }
 
 fn key_rows(ui: &mut egui::Ui, shell: &mut Shell) {
@@ -915,7 +1249,7 @@ fn permission_rows(ui: &mut egui::Ui, shell: &mut Shell) {
 
 fn programs_rows(ui: &mut egui::Ui, shell: &mut Shell) {
     let p = shell.palette;
-    ui.checkbox(&mut shell.ai.programs, "Let other programs control Fanimate")
+    ui.checkbox(&mut shell.ai.programs, "Let them control Fanimate")
         .on_hover_text("Claude Code, Codex and Antigravity can work on the open project");
     if let Some(error) = &shell.assistant.host_error {
         ui.label(RichText::new(error).color(p.error));
@@ -923,21 +1257,23 @@ fn programs_rows(ui: &mut egui::Ui, shell: &mut Shell) {
     if !shell.ai.programs {
         return;
     }
-    kit::note(ui, &p, "Run one of these once in a terminal:");
+    kit::note(ui, &p, "Copy a command and run it once in a terminal:");
     let cli =
         assistant::cli_path().map_or_else(|| "fanimate-cli".to_owned(), |c| c.to_string_lossy().into_owned());
-    for (agent, label) in [
-        ("claude", "Claude Code"),
-        ("codex", "Codex"),
-        ("agy", "Antigravity"),
-    ] {
-        ui.horizontal(|ui| {
-            ui.label(label);
-            if ui.small_button("Copy command").clicked() {
+    ui.horizontal_wrapped(|ui| {
+        for (agent, label) in [
+            ("claude", "Claude Code"),
+            ("codex", "Codex"),
+            ("agy", "Antigravity"),
+        ] {
+            if ui.small_button(label).clicked() {
                 ui.ctx().copy_text(assistant::connect_command(agent, &cli));
+                shell
+                    .editor
+                    .set_status(StatusKind::Info, format!("Copied the command for {label}"));
             }
-        });
-    }
+        }
+    });
 }
 
 /// A small button that opens a menu, with the arrow that says so.
@@ -949,75 +1285,155 @@ fn picker(ui: &egui::Ui, p: &crate::theme::Palette, title: &str) -> egui::Button
 /// A model's id and the name people see.
 type Model = (String, String);
 
-/// The models an agent named, as the menu shows them: its own choice and the
-/// first few (agents list the newest first), and the rest in a menu of their
-/// own, so one agent's long list never hides the next agent. The one in use
-/// is always in view.
-fn models_shown(known: Vec<Model>, chosen: Option<&str>) -> (Vec<Model>, Vec<Model>) {
+/// A line of an agent's part of the model menu.
+#[derive(Debug, PartialEq)]
+struct Row {
+    /// What choosing it stores: a model's id, or none to follow the agent's own.
+    value: Option<String>,
+    label: String,
+    selected: bool,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct ModelRows {
+    first: Vec<Row>,
+    more: Vec<Row>,
+    /// Why there are no models to choose from.
+    note: Option<&'static str>,
+}
+
+/// An agent's models as the menu shows them: the first few (agents list the
+/// newest first), and the rest in a menu of their own, so one agent's long list
+/// never hides the next agent. The one in use and the agent's default are always
+/// in view. `in_use` is the override of the agent that answers, if this is it.
+fn model_rows(
+    agent: &str,
+    known: &[Model],
+    default: Option<&str>,
+    in_use: Option<Option<&str>>,
+    state: Option<ListState>,
+) -> ModelRows {
     const FIRST: usize = 4;
-    let mut first = vec![(String::new(), "Default model".to_owned())];
-    let mut more = Vec::new();
-    for (i, model) in known.into_iter().filter(|(id, _)| id != "default").enumerate() {
-        if i < FIRST || chosen == Some(model.0.as_str()) {
-            first.push(model);
+    let mut rows = ModelRows::default();
+    if known.is_empty() {
+        let row = |label: String| Row {
+            value: None,
+            label,
+            selected: in_use == Some(None),
+        };
+        match state {
+            Some(ListState::Loading) => {
+                rows.note = Some("Loading models…");
+                rows.first.push(row(format!("Use {agent}")));
+            }
+            Some(_) => {
+                rows.note = Some("Could not load the model list.");
+                rows.first.push(row("Default model".to_owned()));
+            }
+            // not allowed yet, or offline: nothing has been asked
+            None => rows.first.push(row(format!("Use {agent}"))),
+        }
+        return rows;
+    }
+    let using = in_use.and_then(|chosen| chosen.or(default));
+    for (i, (id, name)) in known.iter().enumerate() {
+        let is_default = default == Some(id.as_str());
+        let row = Row {
+            value: (!is_default).then(|| id.clone()),
+            label: name.clone(),
+            selected: using == Some(id.as_str()),
+        };
+        if i < FIRST || is_default || row.selected {
+            rows.first.push(row);
         } else {
-            more.push(model);
+            rows.more.push(row);
         }
     }
-    (first, more)
+    rows
+}
+
+/// What the button under the message box says: who answers, with which model.
+fn engine_title(shell: &Shell) -> String {
+    match assistant::engine(shell) {
+        Engine::Agent(kind) => match shell.ai.agent_model_name(kind) {
+            Some(model) => format!("{}, {model}", kind.label()),
+            None if shell.assistant.lists.state(kind) == Some(ListState::Failed) => {
+                format!("{}, default model", kind.label())
+            }
+            None => kind.label().to_owned(),
+        },
+        Engine::Key if shell.ai.model().is_empty() => shell.ai.name(),
+        Engine::Key => shell.ai.model_name(shell.ai.model()).to_owned(),
+    }
 }
 
 /// The agent and model that answer, in one menu.
 fn engine_menu(ui: &mut egui::Ui, shell: &mut Shell) {
     let p = shell.palette;
     let now = assistant::engine(shell);
-    let title = match now {
-        Engine::Agent(kind) => format!("{}, {}", kind.label(), shell.ai.agent_model_name(kind)),
-        Engine::Key if shell.ai.model().is_empty() => shell.ai.name(),
-        Engine::Key => shell.ai.model().to_owned(),
+    let title = engine_title(shell);
+    // a narrow column has room for the model, which is the part that matters; the agent is
+    // then in the hint and the menu
+    let width = |text: &str| {
+        let font = egui::FontId::proportional(11.5);
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font, p.text)
+            .size()
+            .x
     };
-    let button = picker(ui, &p, &title).truncate();
+    // the arrow and the padding take the rest
+    let shown = match title.split_once(", ") {
+        Some((_, model)) if width(&title) > ui.available_width() - 30.0 => model,
+        _ => &title,
+    };
+    let button = picker(ui, &p, shown).truncate();
     menus::menu_button(ui, button, |ui| {
         egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
             for kind in shell.assistant.installed.kinds() {
                 ui.label(RichText::new(kind.label()).size(11.0).color(p.text_muted));
-                let known = shell.ai.known_models.get(kind.id()).cloned().unwrap_or_default();
-                let now_model = shell.ai.agent_model(kind).unwrap_or_default().to_owned();
-                let chosen = (now == Engine::Agent(kind)).then_some(now_model.as_str());
-                let (first, more) = models_shown(known, chosen);
+                let empty = Vec::new();
+                let rows = model_rows(
+                    kind.label(),
+                    shell.ai.known_models.get(kind.id()).unwrap_or(&empty),
+                    shell.ai.default_model(kind),
+                    (now == Engine::Agent(kind)).then(|| shell.ai.agent_model(kind)),
+                    shell.assistant.lists.state(kind),
+                );
                 let mut pick = None;
-                let mut row = |ui: &mut egui::Ui, (id, name): Model| {
-                    if ui.selectable_label(chosen == Some(id.as_str()), name).clicked() {
-                        pick = Some(id);
+                let mut draw = |ui: &mut egui::Ui, row: &Row| {
+                    if ui.selectable_label(row.selected, &row.label).clicked() {
+                        pick = Some(row.value.clone());
                         ui.close();
                     }
                 };
-                for model in first {
-                    row(ui, model);
+                if let Some(note) = rows.note {
+                    kit::note(ui, &p, note);
                 }
-                if !more.is_empty() {
+                for row in &rows.first {
+                    draw(ui, row);
+                }
+                if !rows.more.is_empty() {
                     ui.menu_button("More models", |ui| {
                         egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                            for model in more {
-                                row(ui, model);
+                            for row in &rows.more {
+                                draw(ui, row);
                             }
                         });
                     });
                 }
-                if let Some(id) = pick {
+                if let Some(value) = pick {
                     shell.ai.chosen = Some(Engine::Agent(kind));
-                    if id.is_empty() {
-                        shell.ai.agent_models.remove(kind.id());
-                    } else {
-                        shell.ai.agent_models.insert(kind.id().to_owned(), id);
-                    }
+                    match value {
+                        None => shell.ai.agent_models.remove(kind.id()),
+                        Some(id) => shell.ai.agent_models.insert(kind.id().to_owned(), id),
+                    };
                 }
                 ui.separator();
             }
             ui.label(RichText::new("Key or local model").size(11.0).color(p.text_muted));
             let name = match shell.ai.model() {
                 "" => shell.ai.name(),
-                model => format!("{}: {model}", shell.ai.name()),
+                model => format!("{}: {}", shell.ai.name(), shell.ai.model_name(model)),
             };
             if ui.selectable_label(now == Engine::Key, name).clicked() {
                 shell.ai.chosen = Some(Engine::Key);
@@ -1031,8 +1447,12 @@ fn engine_menu(ui: &mut egui::Ui, shell: &mut Shell) {
 /// Whether an agent asks before it does something outside Fanimate.
 fn mode_menu(ui: &mut egui::Ui, shell: &mut Shell) {
     let p = shell.palette;
-    let button = picker(ui, &p, shell.ai.mode.label());
+    // the padlock keeps "Ask" here from reading as the Assistant's own name
+    let lock = icons::image(ui.ctx(), Icon::Lock, 11.0, p.text_muted);
+    let arrow = icons::image(ui.ctx(), Icon::Collapse, 11.0, p.text_muted);
+    let button = egui::Button::new((lock, RichText::new(shell.ai.mode.label()).size(11.5))).right_text(arrow);
     menus::menu_button(ui, button, |ui| {
+        kit::note(ui, &p, "Commands and files");
         for mode in Mode::ALL {
             if ui.selectable_label(shell.ai.mode == mode, mode.label()).clicked() {
                 shell.ai.mode = mode;
@@ -1047,7 +1467,7 @@ fn mode_menu(ui: &mut egui::Ui, shell: &mut Shell) {
             });
         }
     })
-    .on_hover_text(explain_mode(shell.ai.mode));
+    .on_hover_text(format!("Permission: {}", explain_mode(shell.ai.mode)));
 }
 
 fn explain_mode(mode: Mode) -> &'static str {
@@ -1095,24 +1515,55 @@ fn draft_pictures(ui: &mut egui::Ui, shell: &mut Shell) {
     let adding = shell.assistant.adding();
     if adding || !shell.assistant.draft.pictures.is_empty() {
         let mut remove = None;
+        let mut enlarge = None;
         ui.horizontal_wrapped(|ui| {
-            for (i, picture) in shell.assistant.draft.pictures.iter().enumerate() {
-                let size = picture.small.size_vec2();
-                let scale = (90.0 / size.x).min(48.0 / size.y).min(1.0);
-                ui.add(egui::Image::new((picture.small.id(), size * scale)).corner_radius(4));
-                let out = icons::button(ui, Icon::Close, 18.0, false, true).on_hover_text("Do not send this");
-                out.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Remove the picture")
-                });
-                if out.clicked() {
-                    remove = Some(i);
+            for (i, attached) in shell.assistant.draft.pictures.iter().enumerate() {
+                // a sheet of frames says nothing of which file it is
+                let named = !matches!(*attached.kind, assistant::Kind::Picture { .. });
+                // one box for each, so a wrap never parts a picture from its button
+                let [w, h] = attached.picture.small.size_vec2().into();
+                let mut width = (w * (48.0 / h.max(1.0)).min(1.0)).min(90.0) + 30.0;
+                if named {
+                    width += 90.0 + ui.spacing().item_spacing.x;
                 }
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 48.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        if thumbnail(ui, &attached.picture, egui::vec2(90.0, 48.0)) {
+                            enlarge = Some(i);
+                        }
+                        if named {
+                            ui.add_sized(
+                                egui::vec2(90.0, 16.0),
+                                egui::Label::new(
+                                    RichText::new(&attached.name).size(11.0).color(p.text_muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&attached.name);
+                        }
+                        let out = icons::button(ui, Icon::Close, 18.0, false, true)
+                            .on_hover_text("Do not send this");
+                        out.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Remove the attachment")
+                        });
+                        if out.clicked() {
+                            remove = Some(i);
+                        }
+                    },
+                );
             }
             if adding {
                 ui.add(egui::Spinner::new().size(13.0).color(p.accent));
-                ui.label(RichText::new("Adding the picture").color(p.text_muted));
+                ui.label(RichText::new("Reading the file").color(p.text_muted));
             }
         });
+        if let Some(at) = enlarge {
+            let pictures = shell.assistant.draft.pictures.iter().map(|a| &a.picture);
+            let preview = preview_of(message_pictures(pictures), at);
+            shell.assistant.preview = preview;
+        }
         if let Some(i) = remove {
             shell.assistant.draft.pictures.remove(i);
         }
@@ -1190,9 +1641,10 @@ fn layer_list(
                         for (i, layer) in layers.iter().enumerate() {
                             let mut button =
                                 egui::Button::selectable(i == *row, layer.name.as_str()).truncate();
-                            if !layer.group.is_empty() {
-                                button = button
-                                    .right_text(RichText::new(&layer.group).size(11.0).color(p.text_muted));
+                            let detail = layer.detail();
+                            if !detail.is_empty() {
+                                button =
+                                    button.right_text(RichText::new(detail).size(11.0).color(p.text_muted));
                             }
                             let response = ui.add(button);
                             if i == *row && (up || down) {
@@ -1225,7 +1677,7 @@ fn put_name(draft: &mut Message, at: usize, cursor: usize, layer: &assistant::Ch
     draft
         .text
         .replace_range(at..end, &format!("@{}{gap}", layer.name));
-    draft.picked.push((layer.id, layer.name.clone()));
+    draft.picked.push((layer.what, layer.id, layer.name.clone()));
     draft.text[..at].chars().count() + layer.name.chars().count() + 2
 }
 
@@ -1279,7 +1731,7 @@ fn composer(ui: &mut egui::Ui, shell: &mut Shell) {
 
     let (focused, was) = ui.memory(|m| (m.has_focus(id), m.had_focus_last_frame(id)));
     if pasted_nothing(ui, &mut shell.assistant.v_seen) && focused {
-        shell.assistant.add_pictures(&ctx, From::Clipboard);
+        shell.assistant.add_pictures(&ctx, From::Clipboard, None);
     }
     name_a_layer(ui, shell, id, focused || was);
     // Enter sends, Shift+Enter is a new line: take the key before the box sees it
@@ -1296,7 +1748,7 @@ fn composer(ui: &mut egui::Ui, shell: &mut Shell) {
             .hint_text(if running {
                 "Write the next message"
             } else {
-                "Ask for an edit. Type @ to name a layer"
+                "Describe an edit. Type @ to name something"
             }),
     );
     if response.changed() {
@@ -1311,7 +1763,7 @@ fn composer(ui: &mut egui::Ui, shell: &mut Shell) {
     ui.add_space(4.0);
     if ui.input(|i| !i.raw.hovered_files.is_empty()) {
         ui.label(
-            RichText::new("Drop a PNG or JPEG here to send it")
+            RichText::new("Drop a picture, video or project here")
                 .size(11.5)
                 .color(p.accent),
         );
@@ -1344,14 +1796,15 @@ fn composer(ui: &mut egui::Ui, shell: &mut Shell) {
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let attach = icons::button(ui, Icon::Attach, 22.0, false, false)
-                    .on_hover_text("Add a picture. You can also paste or drop one");
+                    .on_hover_text("Attach a picture, video or project. You can also drop one");
                 attach.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Add a picture")
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Attach a file")
                 });
                 if attach.clicked()
-                    && let Some(files) = choose_pictures()
+                    && let Some(files) = choose_files()
                 {
-                    shell.assistant.add_pictures(&ctx, From::Files(files));
+                    let ffmpeg = shell.video.chosen.clone();
+                    shell.assistant.add_pictures(&ctx, From::Files(files), ffmpeg);
                     shell.assistant.focus_input = true;
                 }
                 engine_menu(ui, shell);
@@ -1363,23 +1816,32 @@ fn composer(ui: &mut egui::Ui, shell: &mut Shell) {
     }
 }
 
-fn choose_pictures() -> Option<Vec<PathBuf>> {
+fn choose_files() -> Option<Vec<PathBuf>> {
+    let video = fanimate_export::video::VIDEO_EXTENSIONS;
+    let pictures = ["png", "jpg", "jpeg", "psd", "ora"];
+    let all: Vec<&str> = pictures.into_iter().chain(["fnm"]).chain(video).collect();
     rfd::FileDialog::new()
-        .set_title("Add a picture to the message")
-        .add_filter("Pictures", &["png", "jpg", "jpeg"])
+        .set_title("Attach to the message")
+        .add_filter("Pictures, videos and projects", &all)
+        .add_filter("Pictures", &pictures)
+        .add_filter("Videos", &video)
+        .add_filter("Fanimate projects", &["fnm"])
         .pick_files()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assistant::Reply;
 
     #[test]
     fn a_layer_that_is_chosen_takes_the_place_of_what_was_typed() {
         let layer = assistant::Choice {
+            what: assistant::What::Layer,
             id: 7,
             name: "Bras levé".into(),
             group: String::new(),
+            about: String::new(),
         };
         let mut draft = Message {
             text: "₦ bend @br".into(),
@@ -1388,7 +1850,10 @@ mod tests {
         let cursor = put_name(&mut draft, "₦ bend ".len(), 10, &layer);
         assert_eq!(draft.text, "₦ bend @Bras levé ");
         assert_eq!(cursor, draft.text.chars().count());
-        assert_eq!(draft.picked, [(7, "Bras levé".to_owned())]);
+        assert_eq!(
+            draft.picked,
+            [(assistant::What::Layer, 7, "Bras levé".to_owned())]
+        );
         // in the middle of a message no second space is put in
         draft.text = "Bend @br now".into();
         let cursor = put_name(&mut draft, 5, 8, &layer);
@@ -1425,17 +1890,128 @@ mod tests {
         assert!(run(vec![key(false)]), "the press was swallowed");
     }
 
+    fn known(ids: &[&str]) -> Vec<Model> {
+        ids.iter()
+            .map(|id| ((*id).to_owned(), id.to_uppercase()))
+            .collect()
+    }
+
+    fn labels(rows: &[Row]) -> Vec<&str> {
+        rows.iter().map(|r| r.label.as_str()).collect()
+    }
+
     #[test]
-    fn a_long_list_of_models_folds_and_the_one_in_use_stays_in_view() {
-        let known: Vec<Model> = ["default", "a", "b", "c", "d", "e", "f"]
-            .map(|id| (id.to_owned(), id.to_uppercase()))
-            .to_vec();
-        let ids = |list: &[Model]| list.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
-        let (first, more) = models_shown(known.clone(), Some("f"));
-        assert_eq!(ids(&first), ["", "a", "b", "c", "d", "f"]);
-        assert_eq!(ids(&more), ["e"]);
-        let (first, more) = models_shown(known[..3].to_vec(), None);
-        assert_eq!(ids(&first), ["", "a", "b"]);
-        assert!(more.is_empty());
+    fn a_long_list_of_models_folds_and_the_ones_that_matter_stay_in_view() {
+        let list = known(&["a", "b", "c", "d", "e", "f", "g"]);
+        let rows = model_rows(
+            "Codex",
+            &list,
+            Some("g"),
+            Some(Some("f")),
+            Some(ListState::Loaded),
+        );
+        assert_eq!(labels(&rows.first), ["A", "B", "C", "D", "F", "G"]);
+        assert_eq!(labels(&rows.more), ["E"]);
+        assert!(rows.first[4].selected && !rows.first[5].selected);
+        // nothing chosen: the default is the one marked, by its name, and picking it follows the agent
+        let rows = model_rows("Codex", &list, Some("b"), Some(None), Some(ListState::Loaded));
+        assert!(rows.first[1].selected);
+        assert_eq!(rows.first[1].value, None);
+        assert_eq!(rows.first[0].value.as_deref(), Some("a"));
+        assert!(!labels(&rows.first).contains(&"Default model"));
+    }
+
+    #[test]
+    fn default_model_is_offered_only_when_the_list_could_not_be_read() {
+        let failed = model_rows("Codex", &[], None, Some(None), Some(ListState::Failed));
+        assert_eq!(labels(&failed.first), ["Default model"]);
+        assert_eq!(failed.note, Some("Could not load the model list."));
+        let loading = model_rows("Codex", &[], None, None, Some(ListState::Loading));
+        assert_eq!(labels(&loading.first), ["Use Codex"]);
+        assert_eq!(loading.note, Some("Loading models…"));
+        let unasked = model_rows("Codex", &[], None, None, None);
+        assert_eq!(labels(&unasked.first), ["Use Codex"]);
+        assert_eq!(unasked.note, None);
+        // a list kept from an earlier run is used while a new one is read
+        let kept = model_rows("Codex", &known(&["a"]), Some("a"), None, Some(ListState::Loading));
+        assert_eq!(labels(&kept.first), ["A"]);
+        assert_eq!(kept.note, None);
+    }
+
+    #[test]
+    fn the_settings_and_the_earlier_chats_never_show_together() {
+        let mut a = assistant::Assistant::default();
+        assert_eq!(a.view, View::Chat);
+        a.toggle(View::History);
+        a.deleting = Some("x".into());
+        a.toggle(View::Settings);
+        assert_eq!(a.view, View::Settings, "one replaces the other");
+        assert_eq!(a.deleting, None);
+        a.toggle(View::Settings);
+        assert_eq!(a.view, View::Chat, "its own button closes it");
+        assert!(a.focus_input);
+    }
+
+    /// Draw the chat's messages and give back what was put on the clipboard.
+    fn chat_frame(ctx: &egui::Context, events: Vec<egui::Event>) -> (egui::Rect, Vec<String>) {
+        let p = Palette::of(crate::theme::Theme::StudioGrey);
+        let reply = Reply {
+            text: "Faded the title.".into(),
+            blocks: markdown::parse("Faded the title."),
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(320.0, 400.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut rect = egui::Rect::NOTHING;
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.style_mut().interaction.selectable_labels = false;
+            selectable(ui);
+            rect = ui.scope(|ui| reply_message(ui, &p, &reply)).response.rect;
+        });
+        out.textures_delta.clear();
+        let copied = out
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        (rect, copied)
+    }
+
+    #[test]
+    fn selected_chat_text_is_copied_and_ctrl_c_is_not_the_canvas_s_then() {
+        let ctx = egui::Context::default();
+        let (rect, _) = chat_frame(&ctx, Vec::new());
+        assert!(!crate::app::text_is_selected(&ctx));
+        let at = |x: f32| egui::pos2(x, rect.top() + 6.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        chat_frame(&ctx, vec![egui::Event::PointerMoved(at(rect.left() + 1.0))]);
+        chat_frame(&ctx, vec![button(at(rect.left() + 1.0), true)]);
+        chat_frame(&ctx, vec![egui::Event::PointerMoved(at(300.0))]);
+        chat_frame(&ctx, vec![button(at(300.0), false)]);
+        assert!(
+            crate::app::text_is_selected(&ctx),
+            "dragging over a reply selects it"
+        );
+        let (_, copied) = chat_frame(&ctx, vec![egui::Event::Copy]);
+        assert_eq!(copied, ["Faded the title."]);
+        // a click somewhere else gives the clipboard keys back to the app
+        let away = egui::pos2(10.0, 390.0);
+        chat_frame(&ctx, vec![egui::Event::PointerMoved(away), button(away, true)]);
+        chat_frame(&ctx, vec![button(away, false)]);
+        assert!(!crate::app::text_is_selected(&ctx));
     }
 }

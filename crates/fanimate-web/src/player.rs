@@ -98,7 +98,10 @@ impl Player {
         let palette = theme::apply(&cc.egui_ctx);
         let canvas = cc.wgpu_render_state.as_ref().map(|rs| Canvas {
             renderer: Renderer::new(&rs.device, &rs.queue, wgpu::TextureFormat::Rgba8UnormSrgb, 4),
-            evaluator: Evaluator::default(),
+            evaluator: Evaluator {
+                skip_unrendered: true,
+                ..Evaluator::default()
+            },
             tess: Tessellator::new(),
             mesh: Mesh::new(),
             target: None,
@@ -308,10 +311,15 @@ fn open_bytes(name: &str, bytes: &[u8]) -> Result<(Document, Vec<String>), Strin
         // a project file, or a project folder packed by hand
         "fnm" | "zip" => {
             let (doc, report) = fanimate_fnm::load_archive(stem, bytes).map_err(|e| e.to_string())?;
-            let notes = match report.repaired_count() {
+            let mut notes = match report.repaired_count() {
                 0 => Vec::new(),
                 n => vec![format!("{n} problems repaired")],
             };
+            let mut video = false;
+            doc.walk(|l| video |= matches!(l.kind, fanimate_core::LayerKind::Video(_)));
+            if video {
+                notes.push("video layers are not shown or heard in the browser".to_owned());
+            }
             Ok((doc, notes))
         }
         _ => Err("Fanimate in the browser opens .fnm projects, Moho and Animate .fla files".into()),
@@ -333,6 +341,7 @@ impl Canvas {
         }
         let mut items = Vec::new();
         self.evaluator.evaluate_into(doc, frame, &mut items);
+        items.retain(|i| i.image.as_ref().is_none_or(|m| m.video.is_none()));
         self.tess.clear(&mut self.mesh);
         self.tess.tolerance = 0.25 / view.zoom.max(0.01);
         self.tess.canvas(doc, &mut self.mesh);

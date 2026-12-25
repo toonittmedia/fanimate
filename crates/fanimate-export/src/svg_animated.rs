@@ -100,7 +100,7 @@ pub fn animated(doc: &Document, range: Option<(i32, i32)>) -> Result<(String, Re
         }
         for item in &items {
             if item.image.is_some() {
-                report.add("pictures left out");
+                report.add(crate::video::left_out(item));
                 continue;
             }
             let style = item.shape.style;

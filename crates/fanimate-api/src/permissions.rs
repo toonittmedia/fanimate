@@ -8,11 +8,17 @@
 //! the user starts by hand (`fanimate-cli script`) grants everything unless it
 //! is told otherwise, because the user is the author.
 //!
-//! Three permissions cover the API today, from least to most:
+//! Five permissions cover the API today:
 //!
 //! - `read`: queries (the layers, the text, the curves, the fonts).
 //! - `edit`: every call that changes the document, and `undo` and `redo`.
 //! - `save`: writing the project to disk (the host's `save`).
+//! - `files`: reading the asset folders the person chose (the app's calls).
+//! - `network`: searching for artwork online (the app's calls).
+//!
+//! `files` and `network` label calls only the window answers, for its own
+//! Assistant. A plugin is refused those calls, so a manifest that names them
+//! still loads and is granted nothing for them.
 //!
 //! `quit` (ending one's own session) needs nothing; `shutdown` (stopping the
 //! host for everyone connected) needs `edit`. A new permission is added here
@@ -28,11 +34,13 @@ pub enum Permission {
     Read,
     Edit,
     Save,
+    Files,
+    Network,
 }
 
 impl Permission {
     /// Every permission, least first.
-    pub const ALL: [Permission; 3] = [Self::Read, Self::Edit, Self::Save];
+    pub const ALL: [Permission; 5] = [Self::Read, Self::Edit, Self::Save, Self::Files, Self::Network];
 
     /// The name a manifest and the command line use.
     pub fn as_str(self) -> &'static str {
@@ -40,6 +48,8 @@ impl Permission {
             Self::Read => "read",
             Self::Edit => "edit",
             Self::Save => "save",
+            Self::Files => "files",
+            Self::Network => "network",
         }
     }
 
@@ -56,6 +66,8 @@ impl Permission {
             Self::Read => "read the project",
             Self::Edit => "change the project",
             Self::Save => "write the project to disk",
+            Self::Files => "read the asset folders you chose",
+            Self::Network => "search for artwork online",
         }
     }
 
@@ -101,15 +113,19 @@ impl Permissions {
     pub fn parse_list(list: &str) -> Result<Self, String> {
         let mut set = Self::NONE;
         for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-            let p = Permission::parse(name).ok_or_else(|| unknown(name))?;
+            let p = Permission::parse(name).ok_or_else(|| unknown(name, &Permission::ALL))?;
             set = set.with(p);
         }
         Ok(set)
     }
 }
 
-fn unknown(name: &str) -> String {
-    let known: Vec<&str> = Permission::ALL.iter().map(|p| p.as_str()).collect();
+/// The permissions a manifest can ask for: the ones that change what a plugin
+/// may do.
+const FOR_PLUGINS: [Permission; 3] = [Permission::Read, Permission::Edit, Permission::Save];
+
+fn unknown(name: &str, permissions: &[Permission]) -> String {
+    let known: Vec<&str> = permissions.iter().map(|p| p.as_str()).collect();
     format!(
         "there is no permission \"{}\" (the permissions are {})",
         name.chars().take(40).collect::<String>(),
@@ -202,7 +218,11 @@ impl Manifest {
         }
         let mut permissions = Permissions::NONE;
         for name in &listed {
-            permissions = permissions.with(Permission::parse(name).ok_or_else(|| unknown(name))?);
+            let p = Permission::parse(name).ok_or_else(|| unknown(name, &FOR_PLUGINS))?;
+            // the others do nothing for a plugin, so nobody is asked to grant them
+            if FOR_PLUGINS.contains(&p) {
+                permissions = permissions.with(p);
+            }
         }
         Ok(Self {
             name,
@@ -277,6 +297,19 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_is_never_granted_a_permission_that_does_nothing() {
+        // only the window's own calls need these, and a plugin is refused them
+        let m = Manifest::parse(
+            r#"{"name":"x","version":"1","api":"0.1","permissions":["read","files","network"]}"#,
+        )
+        .unwrap();
+        assert_eq!(m.permissions.names(), ["read"]);
+        let e =
+            Manifest::parse(r#"{"name":"x","version":"1","api":"0.1","permissions":["root"]}"#).unwrap_err();
+        assert!(e.contains("read, edit, save)"), "{e}");
+    }
+
+    #[test]
     fn a_wrong_manifest_says_which_field_and_why() {
         let with = |field: &str, to: &str| {
             let mut v: serde_json::Value = serde_json::from_str(GOOD).unwrap();
@@ -336,7 +369,7 @@ mod tests {
         );
         assert_eq!(Permissions::parse_list("").unwrap(), Permissions::NONE);
         assert_eq!(
-            Permissions::parse_list("read,edit,save").unwrap(),
+            Permissions::parse_list("read,edit,save,files,network").unwrap(),
             Permissions::all()
         );
         let e = Permissions::parse_list("read,delete").unwrap_err();

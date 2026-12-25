@@ -17,7 +17,17 @@ pub fn show(ui: &mut egui::Ui, shell: &mut Shell, columns: usize, simple: bool) 
             // the active layer decides which groups there are: drawing tools
             // for vector layers, bone tools for bone layers
             // Simple mode keeps the groups a first drawing needs
-            let groups = shell.editor.tool_groups();
+            let mut groups = shell.editor.tool_groups();
+            // with the rig itself selected its bone tools lead: on a 768 px
+            // screen the last groups are below the fold
+            let rig = shell
+                .editor
+                .primary()
+                .and_then(|id| shell.editor.doc.find(id))
+                .is_some_and(|l| matches!(l.kind, fanimate_core::LayerKind::Bone { .. }));
+            if rig {
+                groups.sort_by_key(|g| *g != ToolGroup::Bone);
+            }
             for group in groups
                 .into_iter()
                 .filter(|g| !simple || matches!(g, ToolGroup::Draw | ToolGroup::Fill | ToolGroup::Layer))

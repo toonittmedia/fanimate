@@ -36,6 +36,21 @@ impl Editor {
         Ok(id)
     }
 
+    /// [`import_picture`](Self::import_picture) for a picture found online:
+    /// the layer keeps where it came from. One undo step.
+    pub fn import_credited_picture(
+        &mut self,
+        name: &str,
+        bytes: Vec<u8>,
+        credit: fanimate_core::Credit,
+    ) -> Result<LayerId, String> {
+        let id = self.import_picture(name, bytes)?;
+        if let Some(layer) = self.doc.find_mut(id) {
+            layer.credit = Some(credit);
+        }
+        Ok(id)
+    }
+
     /// Import a Photoshop file as a group of image layers. One undo step.
     pub fn import_psd(&mut self, name: &str, bytes: &[u8]) -> Result<LayerId, String> {
         // the reader can panic on damaged files; that must not take the
@@ -220,7 +235,7 @@ impl Editor {
 
     /// Keep a picture's bytes in the document's media store; returns its
     /// name. The same picture is stored once.
-    fn store_media(&mut self, bytes: Vec<u8>, ext: &str) -> String {
+    pub(super) fn store_media(&mut self, bytes: Vec<u8>, ext: &str) -> String {
         let name = MediaFile::name_for(&bytes, ext);
         self.doc
             .media

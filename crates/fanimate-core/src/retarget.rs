@@ -75,10 +75,16 @@ pub fn retarget(from: &Skeleton, action: &RigAction, to: &Skeleton) -> Result<Re
         if out.bones.iter().any(|b| b.bone == dst) {
             continue;
         }
-        out.bones.push(BoneKeys {
-            bone: dst,
-            angle: channel,
-        });
+        let mut keys = BoneKeys::new(dst, channel);
+        // a move is in units of the bone, so it follows the other rig's size
+        let size = to.bones[dst].length / src.length;
+        let size = if size.is_finite() && size > 0.0 { size } else { 1.0 };
+        keys.shift = entry.shift.clone();
+        for k in &mut keys.shift.keys {
+            k.value *= size;
+        }
+        keys.stretch = entry.stretch.clone();
+        out.bones.push(keys);
     }
     if out.bones.is_empty() {
         return Err("None of the bones of that action have a match in the other rig.".to_owned());
@@ -108,13 +114,13 @@ mod tests {
 
     fn walk(bone: usize) -> RigAction {
         let mut a = RigAction::new("walk", None, 24);
-        a.bones.push(BoneKeys {
+        a.bones.push(BoneKeys::new(
             bone,
-            angle: Channel::new(0.5)
+            Channel::new(0.5)
                 .with_key(0, 0.5, Interpolation::Linear)
                 .with_key(12, 1.0, Interpolation::Smooth)
                 .with_key(24, 0.5, Interpolation::Linear),
-        });
+        ));
         a
     }
 

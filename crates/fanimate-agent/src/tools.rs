@@ -26,6 +26,13 @@ fn is_tool(m: &Method) -> bool {
     !m.name.contains('.') && !matches!(m.name, "save" | "quit" | "shutdown" | "auth")
 }
 
+/// Whether only the Fanimate window answers `name`, about its own
+/// conversation and the person's folders. Everyone else is refused, so only
+/// the Assistant's agents are offered it.
+pub fn is_window_call(name: &str) -> bool {
+    name != "render_frame" && rpc::HOST_METHODS.iter().any(|m| m.name == name)
+}
+
 /// Every tool, in the order of the call table.
 pub fn tools() -> Vec<Tool> {
     rpc::METHODS
@@ -56,47 +63,60 @@ pub fn is_tool_name(name: &str) -> bool {
 /// The JSON Schema of a parameter list written like
 /// `"id: number, name: string, frame: number (optional)"`.
 ///
-/// Only what can be told for sure is said: a name with a plain type gets it,
-/// a name marked `(optional)` or `?` is not required, and a part that is not
-/// a plain `name: type` (a choice of words, an object's shape) is left to the
-/// description. Extra properties are always allowed.
+/// Every name the list holds is a property. Names written one after another
+/// before a `name: type` share its type (`"x, y, length: number"`), and
+/// `(each optional)` after it covers them all. A type is only said when it is
+/// sure: a choice between kinds of value is left to the description. A name
+/// marked `(optional)` or `?` is not required. Extra properties are allowed.
 pub fn schema_of(params: &str) -> Value {
     let mut properties = Map::new();
     let mut required = Vec::new();
-    for part in split_top_level(params) {
-        let part = part.trim();
-        let (head, rest) = match part.split_once(':') {
-            Some((h, r)) => (h.trim(), Some(r.trim())),
-            None => (part, None),
-        };
-        let optional_mark = head.ends_with('?');
-        let name = head.trim_end_matches('?');
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            continue;
-        }
+    // names still waiting for the type that the next typed one gives them all
+    let mut waiting: Vec<(&str, bool)> = Vec::new();
+    let mut add = |name: &str, optional: bool, rest: &str| {
         let mut property = Map::new();
-        let mut optional = optional_mark || rest.is_none();
-        if let Some(rest) = rest {
-            if rest.contains("(optional)") {
-                optional = true;
+        // a list says what it holds or is left to the description: Google's
+        // models refuse every tool when one has a list without `items`
+        match (json_type(rest), array_items(rest)) {
+            (Some(kind), Some(items)) if kind == "array" => {
+                property.insert("type".into(), kind);
+                property.insert("items".into(), items);
             }
-            // a list says what it holds or is left to the description: Google's
-            // models refuse every tool when one has a list without `items`
-            match (json_type(rest), array_items(rest)) {
-                (Some(kind), Some(items)) if kind == "array" => {
-                    property.insert("type".into(), kind);
-                    property.insert("items".into(), items);
-                }
-                (Some(kind), _) if kind != "array" => {
-                    property.insert("type".into(), kind);
-                }
-                _ => {}
+            (Some(kind), _) if kind != "array" => {
+                property.insert("type".into(), kind);
             }
+            _ => {}
         }
-        properties.insert(name.to_owned(), Value::Object(property));
-        if !optional && properties[name].get("type").is_some() {
+        if properties
+            .insert(name.to_owned(), Value::Object(property))
+            .is_none()
+            && !optional
+        {
             required.push(Value::String(name.to_owned()));
         }
+    };
+    for part in split_top_level(params) {
+        let (head, rest) = match part.split_once(':') {
+            Some((head, rest)) => (head.trim(), Some(rest.trim())),
+            None => (part.trim(), None),
+        };
+        let Some((name, mark, note)) = head_of(head) else {
+            continue;
+        };
+        let optional = mark || is_optional(note) || rest.is_some_and(is_optional);
+        let Some(rest) = rest else {
+            waiting.push((name, optional));
+            continue;
+        };
+        let all = rest.contains("(each optional");
+        for (earlier, own) in waiting.drain(..) {
+            add(earlier, own || all, rest);
+        }
+        add(name, optional, rest);
+    }
+    // nothing said their type
+    for (name, optional) in waiting {
+        add(name, optional, "");
     }
     json!({
         "type": "object",
@@ -106,23 +126,46 @@ pub fn schema_of(params: &str) -> Value {
     })
 }
 
+/// A parameter's name, whether it ends in `?`, and what follows it in
+/// parentheses. `None` for a part that is not a parameter, such as the second
+/// half of `"vector" or "group"`.
+fn head_of(head: &str) -> Option<(&str, bool, &str)> {
+    let end = head
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(head.len());
+    let (name, after) = head.split_at(end);
+    let mark = after.starts_with('?');
+    let note = after.trim_start_matches('?').trim();
+    (!name.is_empty() && (note.is_empty() || note.starts_with('('))).then_some((name, mark, note))
+}
+
+fn is_optional(text: &str) -> bool {
+    text.contains("(optional") || text.contains("(each optional")
+}
+
 /// The JSON type a parameter's text starts with, when it is a plain one.
 fn json_type(text: &str) -> Option<Value> {
-    let first = text
+    // what is in parentheses explains the type and does not change it
+    let plain = text.split(" (").next().unwrap_or("").trim();
+    // words to choose from, all in quotes, are a string
+    if plain.starts_with('"') {
+        return (!plain.contains(['{', '['])).then(|| Value::String("string".into()));
+    }
+    // "object or null", "number | [x, y]": a choice between kinds, so no single type
+    if plain.contains(" or ") || plain.contains(" | ") {
+        return None;
+    }
+    let first = plain
         .split(|c: char| !c.is_ascii_alphabetic() && c != '[')
         .next()?;
     let kind = match first {
         "number" => "number",
         "string" => "string",
         "bool" | "boolean" => "boolean",
-        "object" if !text.starts_with("object or") => "object",
-        _ if text.starts_with('[') => "array",
+        "object" => "object",
+        _ if plain.starts_with('[') => "array",
         _ => return None,
     };
-    // "number or null", "string or ...": a choice, so no single type
-    if text.contains(" or ") && !text.contains("(optional)") {
-        return None;
-    }
     Some(Value::String(kind.into()))
 }
 
@@ -194,13 +237,74 @@ mod tests {
     }
 
     #[test]
-    fn choices_and_objects_are_left_to_the_description() {
+    fn words_to_choose_from_are_strings_and_mixed_choices_have_no_type() {
         let s =
             schema_of("layer: number, kind: \"slider\" or \"pad\", interp: \"smooth\" | {\"ease\": name}");
-        // `kind` has no plain type, so it is listed without one and not required
-        assert!(props(&s)["kind"].get("type").is_none());
+        assert_eq!(props(&s)["kind"]["type"], "string");
         assert!(props(&s)["interp"].get("type").is_none());
-        assert_eq!(s["required"], json!(["layer"]));
+        assert_eq!(s["required"], json!(["layer", "kind", "interp"]));
+    }
+
+    #[test]
+    fn names_before_a_typed_one_share_its_type() {
+        let s = schema_of("layer: number, x, y, length: number");
+        assert_eq!(s["required"], json!(["layer", "x", "y", "length"]));
+        assert_eq!(props(&s)["x"]["type"], "number");
+        let s = schema_of("layer: number, x, y: number (each optional), rotation (degrees): number");
+        assert_eq!(s["required"], json!(["layer", "rotation"]));
+        assert_eq!(props(&s)["x"]["type"], "number");
+        assert!(props(&s).contains_key("rotation"));
+        let s = schema_of("tolerance: number (optional, 0 to 1, default 0.1), end (optional)");
+        assert_eq!(s["required"], json!([]));
+    }
+
+    #[test]
+    fn no_method_loses_a_parameter_or_its_type() {
+        // a value that may be of more than one kind
+        let choices = [
+            ("set_layer_provenance", "provenance"),
+            ("set_key_interpolation", "interp"),
+            ("set_text_animator_interpolation", "interp"),
+            ("set_text_animator_value", "value"),
+        ];
+        for method in rpc::METHODS.iter().chain(rpc::HOST_METHODS) {
+            let schema = schema_of(method.params);
+            for part in split_top_level(method.params) {
+                let part = part.trim();
+                // the rest of a list of choices, not a parameter of its own
+                if part.starts_with(['"', '[', '{']) {
+                    continue;
+                }
+                let name: String = part
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                let property = &schema["properties"][&name];
+                assert!(property.is_object(), "{}: {name} is lost", method.name);
+                assert_eq!(
+                    property["type"].is_string(),
+                    !choices.contains(&(method.name, name.as_str())),
+                    "{}: {name} {property}",
+                    method.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_call_needs_is_required_and_no_more() {
+        let required = |name: &str| {
+            let tool = tools().into_iter().find(|t| t.name == name).unwrap();
+            tool.schema["required"].clone()
+        };
+        assert_eq!(required("add_bone"), json!(["layer", "name", "x", "y", "length"]));
+        assert_eq!(required("fill"), json!(["layer", "x", "y", "color"]));
+        assert_eq!(required("set_document"), json!([]));
+        assert_eq!(required("bake_spring"), json!(["layer", "bones"]));
+        assert_eq!(required("set_layer_transform"), json!(["id"]));
+        let tool = tools().into_iter().find(|t| t.name == "set_document").unwrap();
+        assert_eq!(tool.schema["properties"]["end"]["type"], "number");
+        assert_eq!(tool.schema["properties"]["name"]["type"], "string");
     }
 
     #[test]

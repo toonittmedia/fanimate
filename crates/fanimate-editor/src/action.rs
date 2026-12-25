@@ -50,8 +50,14 @@ pub enum Action {
     /// Save the project as a folder of plain files (one per layer), which
     /// Git can diff, instead of one file.
     SaveAsFolder,
+    /// A copy of the project and its videos, to send to someone.
+    PackageProject,
     /// Import pictures, Photoshop or SVG files, or sound.
     Import,
+    /// Numbered pictures as one layer showing one a frame.
+    ImportSequence,
+    /// Point the selected video layer at its file again.
+    RelinkVideo,
     /// Read an SRT or WebVTT file into a layer of captions.
     ImportCaptions,
     /// Write the selected caption layer as an SRT or WebVTT file.
@@ -162,6 +168,8 @@ pub enum Action {
     MoveLayerUp,
     MoveLayerDown,
     ToggleVisibility,
+    /// Keep a layer on the canvas and out of renders, or put it back.
+    ToggleRender,
     LayerProperties,
     /// Give the selected layers this label colour.
     SetLabel(fanimate_core::Label),
@@ -179,6 +187,8 @@ pub enum Action {
     NewSmartBoneAction,
     /// Run the spring on the selected bone and the bones below it, and write the swing as keys.
     BakeSpring,
+    /// Take the selected bone's baked swing off and bring its old keys back.
+    RemoveSpring,
     /// Save the whole rig as it is on this frame as a pose (a one-frame action).
     SavePose,
     /// Edit action n of the bone layer.
@@ -274,6 +284,24 @@ pub enum Action {
     DuplicateShapes,
     /// Rename a shape in place, in the Properties panel's shape list.
     RenameShape(fanimate_core::LayerId, usize),
+    /// Key a walk on the rig from the playhead to the end of the project.
+    Walk,
+    /// Key a run on the rig from the playhead to the end of the project.
+    Run,
+    /// Key a jump on the spot from the playhead.
+    Jump,
+    /// Key breathing and weight shifts from the playhead to the end of the project.
+    Idle,
+    /// Key a hand gesture for a speaking character from the playhead.
+    TalkGesture,
+    /// Key a wave with one arm from the playhead.
+    Wave,
+    /// Key blinks from the playhead to the end of the project.
+    Blink,
+    /// Key three hops of the selected layer from the playhead.
+    Bounce,
+    /// Key a camera move from the playhead.
+    CameraMove(crate::editor::CameraMove),
     /// Put the camera back over the whole canvas and remove its keys.
     ResetCamera,
     /// Show the canvas as the camera sees it (editing tools are off while it
@@ -288,6 +316,8 @@ pub enum Action {
     Tool(Tool),
     /// Moho's `A`: Add Point on a vector layer, Add Bone on a bone layer.
     AddPointOrBone,
+    /// Transform Bone on a bone layer, Transform Points otherwise.
+    TransformPointsOrBone,
     /// Arm the pivot picker: the next click on the canvas places the pivot
     /// of the selected layer, or of the chosen points.
     PickPivot,
@@ -312,6 +342,7 @@ impl Action {
                 | Delete
                 | DeleteLayers
                 | Rename
+                | RelinkVideo
                 | FinishPath
                 | Union
                 | Subtract
@@ -342,6 +373,7 @@ impl Action {
                 | MoveLayerUp
                 | MoveLayerDown
                 | ToggleVisibility
+                | ToggleRender
                 | SetLabel(_)
                 | BindToBone
                 | DeleteBone
@@ -350,6 +382,7 @@ impl Action {
                 | NewAction
                 | NewSmartBoneAction
                 | BakeSpring
+                | RemoveSpring
                 | SavePose
                 | EditAction(_)
                 | FinishAction
@@ -382,6 +415,15 @@ impl Action {
                 | DeleteShapes
                 | DuplicateShapes
                 | RenameShape(..)
+                | Walk
+                | Run
+                | Jump
+                | Idle
+                | TalkGesture
+                | Wave
+                | Blink
+                | Bounce
+                | CameraMove(_)
                 | ResetCamera
                 | ConvertLayerType(_)
                 | ConfirmConvertLayerType(_)
@@ -420,8 +462,11 @@ impl Action {
             Save => "Save",
             SaveAs => "Save As…",
             SaveAsFolder => "Save As Folder…",
+            PackageProject => "Package Project…",
             Import => "Import…",
+            ImportSequence => "Import Picture Sequence…",
             ImportCaptions => "Import Captions…",
+            RelinkVideo => "Relink Video…",
             ExportCaptions => "Export Captions…",
             ExportSvgFrame => "Export Frame as SVG…",
             ExportLottie => "Export as Lottie…",
@@ -464,7 +509,7 @@ impl Action {
             AutoRig => "Auto-Rig Character",
             Preferences => "Preferences…",
             CommandPalette => "Command Palette…",
-            AskAssistant => "Ask Assistant…",
+            AskAssistant => "Assistant",
             NewVectorLayer => "New Vector Layer",
             NewRasterLayer => "New Raster Layer",
             NewGroupLayer => "New Group",
@@ -501,6 +546,7 @@ impl Action {
             MoveLayerUp => "Move Layer Up",
             MoveLayerDown => "Move Layer Down",
             ToggleVisibility => "Show/Hide Layer",
+            ToggleRender => "Do Not Render",
             LayerProperties => "Layer Properties",
             SetLabel(l) => l.name(),
             BindToBone => "Bind to Selected Bone",
@@ -510,6 +556,7 @@ impl Action {
             NewAction => "New Action",
             NewSmartBoneAction => "New Smart Bone Action",
             BakeSpring => "Bake Spring Motion",
+            RemoveSpring => "Remove Spring Motion",
             SavePose => "Save Pose",
             EditAction(_) => "Edit Action",
             FinishAction => "Finish Editing Action",
@@ -549,6 +596,15 @@ impl Action {
             ToggleUnmasked => "Unmasked",
             ToggleClip => "Clip to Layer Below",
             ToggleFlatten => "Flatten Group",
+            Walk => "Walk Cycle",
+            Run => "Run Cycle",
+            Jump => "Jump",
+            Idle => "Idle",
+            TalkGesture => "Talk Gesture",
+            Wave => "Wave",
+            Blink => "Blink",
+            Bounce => "Bounce",
+            CameraMove(m) => m.label(),
             ResetCamera => "Reset Camera",
             LookThroughCamera => "Look Through Camera",
             Align(to) => to.label(),
@@ -581,6 +637,7 @@ impl Action {
             ResetViewRotation => "Reset Canvas Rotation",
             Tool(t) => t.label(),
             AddPointOrBone => "Add Point / Add Bone",
+            TransformPointsOrBone => "Transform Points / Bone",
             PickPivot => "Set pivot by clicking",
         }
     }
@@ -592,11 +649,10 @@ impl Action {
         match self {
             New | NewPreset(_) | Open | OpenOther | OpenSample(_) | OpenFolder | CloseDocument
             | CloseOtherDocuments | NextDocument | PreviousDocument | ShowHome | Save | SaveAs
-            | SaveAsFolder | Import | ImportCaptions | ExportCaptions | ExportSvgFrame | ExportLottie
-            | ExportSpriteSheet | ExportAnimatedSvg | ExportRuntime | ExportOtio | ExportOpenRaster
-            | ExportVideo | RenderQueue | RenderPreviewFrame | CheckForUpdates | InstallUpdate | Quit => {
-                "File"
-            }
+            | SaveAsFolder | PackageProject | Import | ImportSequence | ImportCaptions | RelinkVideo
+            | ExportCaptions | ExportSvgFrame | ExportLottie | ExportSpriteSheet | ExportAnimatedSvg
+            | ExportRuntime | ExportOtio | ExportOpenRaster | ExportVideo | RenderQueue
+            | RenderPreviewFrame | CheckForUpdates | InstallUpdate | Quit => "File",
             Undo | Redo | UndoLayer | GoToHistory(_) | Cut | Copy | Paste | CutLayers | CopyLayers
             | PasteLayers | Duplicate | Delete | DeleteLayers | SelectAll | SelectNone | Rename
             | FinishPath | Union | Subtract | Intersect | ExpandShape | OffsetPath | CleanUpLines
@@ -622,6 +678,7 @@ impl Action {
             | MoveLayerUp
             | MoveLayerDown
             | ToggleVisibility
+            | ToggleRender
             | ToggleLock
             | SetBlend(_)
             | SetMaskRole(_)
@@ -645,6 +702,7 @@ impl Action {
             | NewAction
             | NewSmartBoneAction
             | BakeSpring
+            | RemoveSpring
             | SavePose
             | EditAction(_)
             | FinishAction
@@ -676,10 +734,19 @@ impl Action {
             | DeleteChannelKey(_)
             | SetChannelInterpolation(..)
             | ResetCamera
+            | Walk
+            | Run
+            | Jump
+            | Idle
+            | TalkGesture
+            | Wave
+            | Blink
+            | Bounce
+            | CameraMove(_)
             | SetKeyInterpolation(_) => "Animation",
             ToggleOnionSkin | ToggleLightTable | LookThroughCamera | ZoomIn | ZoomOut | FitView
             | ActualSize | RotateViewLeft | RotateViewRight | ResetViewRotation | Workspace(_) => "View",
-            Tool(_) | AddPointOrBone => "Tools",
+            Tool(_) | AddPointOrBone | TransformPointsOrBone => "Tools",
         }
     }
 
@@ -699,8 +766,11 @@ impl Action {
             Save,
             SaveAs,
             SaveAsFolder,
+            PackageProject,
             Import,
+            ImportSequence,
             ImportCaptions,
+            RelinkVideo,
             ExportCaptions,
             ExportSvgFrame,
             ExportLottie,
@@ -758,6 +828,7 @@ impl Action {
             MoveLayerUp,
             MoveLayerDown,
             ToggleVisibility,
+            ToggleRender,
             LayerProperties,
             PickPivot,
             BindToBone,
@@ -767,6 +838,7 @@ impl Action {
             NewAction,
             NewSmartBoneAction,
             BakeSpring,
+            RemoveSpring,
             SavePose,
             NewController(fanimate_core::actions::ControllerKind::Slider),
             NewController(fanimate_core::actions::ControllerKind::Pad),
@@ -783,6 +855,19 @@ impl Action {
             DeleteKey,
             NewDrawing,
             LipSync,
+            Walk,
+            Run,
+            Jump,
+            Idle,
+            TalkGesture,
+            Wave,
+            Blink,
+            Bounce,
+            CameraMove(crate::editor::CameraMove::PushIn),
+            CameraMove(crate::editor::CameraMove::PullOut),
+            CameraMove(crate::editor::CameraMove::PanLeft),
+            CameraMove(crate::editor::CameraMove::PanRight),
+            CameraMove(crate::editor::CameraMove::FrameLayer),
             ToggleOnionSkin,
             ToggleLightTable,
             LookThroughCamera,
@@ -1194,6 +1279,8 @@ pub enum Tool {
     /// Rolls the document's camera about its centre.
     RollCamera,
     SelectBone,
+    /// Move, turn or stretch one bone, with no inverse kinematics.
+    TransformBone,
     AddBone,
     /// Drag from a bone to the bone that becomes its parent.
     ReparentBone,
@@ -1204,7 +1291,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 34] = [
+    pub const ALL: [Tool; 35] = [
         Self::SelectPoints,
         Self::TranslatePoints,
         Self::AddPoint,
@@ -1233,6 +1320,7 @@ impl Tool {
         Self::ZoomCamera,
         Self::RollCamera,
         Self::SelectBone,
+        Self::TransformBone,
         Self::AddBone,
         Self::ReparentBone,
         Self::ManipulateBones,
@@ -1271,6 +1359,7 @@ impl Tool {
             Self::ZoomCamera => "Zoom camera",
             Self::RollCamera => "Roll camera",
             Self::SelectBone => "Select Bone",
+            Self::TransformBone => "Transform Bone",
             Self::AddBone => "Add Bone",
             Self::ReparentBone => "Reparent Bone",
             Self::ManipulateBones => "Manipulate Bones",
@@ -1308,6 +1397,7 @@ impl Tool {
             Self::TransformLayer => ToolGroup::Layer,
             Self::TrackCamera | Self::ZoomCamera | Self::RollCamera => ToolGroup::Camera,
             Self::SelectBone
+            | Self::TransformBone
             | Self::AddBone
             | Self::ReparentBone
             | Self::ManipulateBones
@@ -1349,6 +1439,7 @@ impl Tool {
                 | Self::ZoomCamera
                 | Self::RollCamera
                 | Self::SelectBone
+                | Self::TransformBone
                 | Self::AddBone
                 | Self::ReparentBone
                 | Self::ManipulateBones
@@ -1376,92 +1467,71 @@ impl Tool {
     pub fn hint(self) -> &'static str {
         match self {
             Self::TransformLayer => {
-                "Drag to move the selected layer; drag the handles to scale and the round button to rotate (Shift: proportions or 15 degrees). The dot is the pivot. An animated layer gets a keyframe on this frame."
+                "Drag to move the layer, a handle to scale, the round button to rotate. Shift keeps steps."
             }
             Self::Freehand => {
-                "Draw brush strokes on the selected vector layer, or paint pixels on a raster layer. With pen pressure on, a pen's pressure sets the width; set the size, smoothing, taper and hardness in the Style panel."
+                "Draw on a vector or raster layer. Set size, smoothing and taper in the Style panel."
             }
             Self::Rectangle => "Drag to draw a rectangle. Shift makes a square; Alt draws from the centre.",
             Self::Ellipse => "Drag to draw an ellipse. Shift makes a circle; Alt draws from the centre.",
             Self::Line => "Drag to draw a straight line. Shift snaps to 15-degree steps.",
-            Self::Polygon => {
-                "Drag to draw a regular polygon. Scroll the mouse wheel to change the number of sides."
-            }
-            Self::Star => {
-                "Drag to draw a star. Scroll the mouse wheel to change the number of points. Alt adjusts the inner radius."
-            }
+            Self::Polygon => "Drag to draw a polygon. Scroll to change the number of sides.",
+            Self::Star => "Drag to draw a star. Scroll for more points; Alt changes the inner radius.",
             Self::Triangle => "Drag to draw an equilateral triangle. Shift snaps the angle.",
             Self::PaintBucket => {
-                "Click a shape to fill it with the fill colour, or a brush stroke to recolour it with the line colour. On a raster layer it floods the area you click up to the lines around it."
+                "Click a shape to fill it, or a brush stroke to recolour it. On a raster layer it floods an area."
             }
             Self::Eyedropper => {
-                "Click a shape to use its colours for new artwork, or a picture or painted pixel to use the colour you see there."
+                "Click a shape to take its colours, or a picture to take the colour under the pointer."
             }
-            Self::Text => {
-                "Click to type new words, or click text to edit it. Escape or a click elsewhere finishes."
-            }
-            Self::Eraser => {
-                "Drag to erase lines and brush strokes on the selected layer. Shapes it covers completely are removed."
-            }
+            Self::Text => "Click to type new words, or click text to edit it. Esc finishes.",
+            Self::Eraser => "Drag to erase lines and brush strokes. A shape covered completely is removed.",
             Self::Pan => "Drag to pan the canvas. Middle-drag pans with any tool.",
             Self::Zoom => "Click to zoom in, Alt-click to zoom out. Ctrl+scroll zooms with any tool.",
             Self::SelectPoints => {
-                "Click a shape to select it whole, or a point to select just that. Shift or Ctrl adds. Drag a shape or selected points to move them; drag a box to pick the shapes it touches (Alt: only the points inside)."
+                "Click a shape or a point, or drag a box. Shift or Ctrl adds. Drag to move."
             }
             Self::TranslatePoints => {
                 "Drag to move the selected points, or the nearest point if none are selected."
             }
             Self::AddPoint => {
-                "Click a line to add a point on it. Drag from the end of an open path to extend it, or from empty space to start a new line. Drop on the other end to close the shape."
+                "Click a line to add a point. Drag from an open end, or empty space, to draw on."
             }
             Self::Pen => {
-                "Click to add corner points, drag to add smooth ones. Click the first point to close the shape; Enter or Esc finishes an open path."
+                "Click for corners, drag for curves. Click the first point to close; Enter or Esc ends."
             }
             Self::Curvature => {
-                "Click to add smooth points along a curve; Alt+click adds a corner. Click the first point to close. Esc finishes an open path."
+                "Click for smooth points, Alt+click for a corner. Click the first point to close."
             }
             Self::DeleteEdge => "Click a segment to delete it, splitting the shape into two open paths.",
-            Self::HideEdge => {
-                "Click a segment to leave its stroke undrawn; the points and fill stay. Click it again, or Alt+click, to show it."
-            }
-            Self::Magnet => {
-                "Drag near points to attract or repel them. Hold Alt to repel. The draw width sets the magnet radius."
-            }
-            Self::TrackCamera => {
-                "Drag to move the camera: the picture follows the pointer. Sets a keyframe on a later frame."
-            }
-            Self::ZoomCamera => {
-                "Drag up to zoom the camera in, down to zoom out. Sets a keyframe on a later frame."
-            }
-            Self::RollCamera => {
-                "Drag around the camera's centre to roll it (Shift: 15-degree steps). Sets a keyframe on a later frame."
-            }
+            Self::HideEdge => "Click a segment to hide its line. Click it again, or Alt+click, to show it.",
+            Self::Magnet => "Drag near points to pull them; Alt pushes. The draw width sets the reach.",
+            Self::TrackCamera => "Drag to move the camera. Sets a key on frames after 0.",
+            Self::ZoomCamera => "Drag up to zoom the camera in, down to zoom out.",
+            Self::RollCamera => "Drag around the camera's centre to roll it. Shift snaps to 15 degrees.",
             Self::DrawShape => {
-                "Drag around an area to sketch a shape; let go to close it and fill it with the current Fill and Line colours."
+                "Drag around an area to sketch a shape. It fills with the Fill and Line colours."
             }
-            Self::LineWidth => {
-                "Press next to a point on a stroke and drag up to widen it, down to narrow it. Selected points change together."
-            }
+            Self::LineWidth => "Drag up from a point on a stroke to widen it, down to narrow it.",
             Self::StrokeExposure => {
-                "Press on a stroke and drag along it to show less or more of it. Alt+drag moves its start. Animate it by doing the same on another frame."
+                "Drag along a stroke to show less or more of it. Alt+drag moves its start."
             }
             Self::ShapeBuilder => {
                 "Drag across overlapping regions to unite them; Alt+drag subtracts them. Release to see the result."
             }
             Self::SelectBone => {
-                "Click a bone to select it. Drag its tip to change its length and rest angle, or its joint to move it."
+                "Click a bone to select it. Drag its tip to change length and angle, its joint to move it."
             }
-            Self::AddBone => {
-                "Drag to draw a bone on the selected bone layer. It joins the selected bone, so drag from its tip to build a chain."
+            Self::TransformBone => {
+                "Drag a bone to turn it, its joint to move it, its tip to stretch it. Shift snaps."
             }
-            Self::ReparentBone => {
-                "Drag from a bone onto its new parent; drag to empty space for no parent. The bone stays where it is."
-            }
+            Self::AddBone => "Drag to draw a bone. Start at the selected bone's tip to build a chain.",
+            Self::ReparentBone => "Drag a bone onto its new parent, or onto empty space for no parent.",
             Self::ManipulateBones => {
-                "Drag a bone to pose its chain (inverse kinematics; a pinned bone stops it). Alt-drag turns one bone only. Sets keyframes on the current frame."
+                "Drag a bone to pose its limb. Alt+drag turns one bone. Keys this frame."
             }
             Self::PaintWeights => {
-                "Select a bone, then brush over points of a bound vector layer to make them follow that bone more. Alt brushes them away from it."
+                "Select a bone, then brush points of bound art to follow it more. Alt for less."
             }
         }
     }
@@ -1613,6 +1683,7 @@ mod tests {
                 | Tool::ZoomCamera
                 | Tool::RollCamera
                 | Tool::SelectBone
+                | Tool::TransformBone
                 | Tool::AddBone
                 | Tool::ReparentBone
                 | Tool::ManipulateBones
@@ -1621,7 +1692,7 @@ mod tests {
                 | Tool::Zoom => 1,
             };
         }
-        assert_eq!(Tool::ALL.len(), 34);
+        assert_eq!(Tool::ALL.len(), 35);
     }
 
     #[test]
@@ -1631,6 +1702,9 @@ mod tests {
             assert!(tool.is_available());
             assert!(!tool.edits_points());
             assert!(!tool.hint().is_empty());
+            // the status bar has room for this much at 1366 px
+            let line = format!("{}: {}", tool.label(), tool.hint());
+            assert!(line.chars().count() <= 110, "too long for the status bar: {line}");
         }
         assert_eq!(ToolGroup::Camera.label(), "Camera");
     }

@@ -1230,9 +1230,11 @@ fn row(
         let shade = if i % 2 == 0 { 0.55 } else { 0.4 };
         keys_painter.rect_filled(block, 2.0, label.gamma_multiply(shade));
     }
+    let mut sound_frames = None;
     if let Some((media, from, volume)) = sound
         && let Some(peaks) = shell.audio.peaks(&shell.editor.doc, &media)
     {
+        sound_frames = Some(peaks.len());
         // only the frames in view, one line each
         let clip = keys.intersect(keys_clip);
         let first = (frame_at(clip.left()) - from - 1).max(0) as usize;
@@ -1317,14 +1319,18 @@ fn row(
         key_shape(&key_painter, c, interp, fill, key_outline(&p, picked));
     }
 
-    for (f, name) in &switch_names {
-        key_painter.text(
-            pos2(x_of(*f as f32) + 7.0, keys.center().y),
-            egui::Align2::LEFT_CENTER,
-            name,
-            egui::FontId::proportional(10.0),
-            p.text,
-        );
+    for (i, (f, name)) in switch_names.iter().enumerate() {
+        let x = x_of(*f as f32) + 7.0;
+        let galley = key_painter.layout_no_wrap(name.clone(), egui::FontId::proportional(10.0), p.text);
+        // a name that would run into the next key is left out: a picture
+        // sequence has a key on every frame
+        if switch_names
+            .get(i + 1)
+            .is_some_and(|(next, _)| x + galley.size().x > x_of(*next as f32) - 5.0)
+        {
+            continue;
+        }
+        key_painter.galley(pos2(x, keys.center().y - galley.size().y / 2.0), galley, p.text);
     }
 
     // key area: click a key to pick it (Shift adds, Ctrl toggles), click
@@ -1360,6 +1366,11 @@ fn row(
     }
     if key_resp.double_clicked() {
         toggle_expanded(shell, id);
+    }
+    // after the key area, so the clip takes the drags that start on it
+    super::video_track::show(ui, shell, id, keys.intersect(keys_clip), x_of, frame_at);
+    if let Some(frames) = sound_frames {
+        super::video_track::sound(ui, shell, id, keys.intersect(keys_clip), x_of, frames);
     }
     menus::context_menu(&key_resp, |ui| {
         frame_heading(ui, &p, "Frame", shell.editor.current_frame());
@@ -1462,7 +1473,13 @@ fn loop_channel_ids(layer: &Layer) -> impl Iterator<Item = ChannelId> + '_ {
         ChannelId::Order,
     ]
     .into_iter()
-    .chain((0..bones).map(ChannelId::Bone))
+    .chain((0..bones).flat_map(|i| {
+        [
+            ChannelId::Bone(i),
+            ChannelId::BoneMove(i),
+            ChannelId::BoneStretch(i),
+        ]
+    }))
 }
 
 /// Whether a property can repeat after its last key.

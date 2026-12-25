@@ -7,10 +7,12 @@
 //! inside a JSON answer and a model gains nothing from more pixels than it
 //! can look at.
 
-use fanimate_core::Document;
+use fanimate_core::{Document, Vec2};
 use fanimate_render::Gpu;
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+use crate::motion_view::{self, ONION_FRAMES};
 
 /// The longest side of a picture when the caller names none, in pixels.
 pub const DEFAULT_SIZE: u32 = 1024;
@@ -33,7 +35,7 @@ pub struct Region {
 /// What to look at. Everything is optional: with nothing given it is the
 /// whole canvas on the frame the host says is current.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Request {
     pub frame: Option<f64>,
     /// Several frames, on one sheet in reading order.
@@ -41,6 +43,14 @@ pub struct Request {
     pub region: Option<Region>,
     /// The picture's longest side, in pixels.
     pub size: Option<f64>,
+    /// Lay several frames over each other in one picture.
+    pub onion: bool,
+    /// The layers an onion picture ghosts.
+    pub layers: Option<Vec<u32>>,
+    /// The layers whose movement is drawn as trails.
+    pub trails: Option<Vec<u32>>,
+    /// The bones of a trailed bone layer to follow.
+    pub bones: Option<Vec<u32>>,
 }
 
 /// A picture, and what is on it.
@@ -53,6 +63,8 @@ pub struct Snapshot {
     pub frames: Vec<i32>,
     /// Frames in a row of the sheet.
     pub columns: usize,
+    /// The name and colour of each trail drawn.
+    pub trails: Value,
 }
 
 impl Request {
@@ -89,6 +101,47 @@ impl Request {
             .collect()
     }
 
+    /// The frames of an onion picture, in order, and which of them is the
+    /// current one.
+    fn onion_frames(&self, current: i32, start: i32) -> Result<(Vec<i32>, i32), String> {
+        let named = Self {
+            frames: None,
+            ..self.clone()
+        }
+        .frame_list(current)?[0];
+        let mut frames = match &self.frames {
+            Some(list) if !list.is_empty() => Self {
+                frame: None,
+                ..self.clone()
+            }
+            .frame_list(current)?,
+            // two before and two after, three frames apart
+            _ => [-6, -3, 0, 3, 6]
+                .iter()
+                .map(|d| named + d)
+                .filter(|f| *f >= start || *f == named)
+                .collect(),
+        };
+        if self.frame.is_some() {
+            frames.push(named);
+        }
+        frames.sort_unstable();
+        frames.dedup();
+        if !ONION_FRAMES.contains(&frames.len()) {
+            return Err(format!(
+                "an onion picture holds {} to {} frames",
+                ONION_FRAMES.start(),
+                ONION_FRAMES.end()
+            ));
+        }
+        let now = if self.frame.is_some() {
+            named
+        } else {
+            frames[frames.len() / 2]
+        };
+        Ok((frames, now))
+    }
+
     fn size(&self) -> Result<u32, String> {
         match self.size {
             None => Ok(DEFAULT_SIZE),
@@ -99,7 +152,7 @@ impl Request {
 }
 
 /// How the frames are laid out: columns, and the size of one frame's cell.
-fn layout(frames: usize, aspect: f32, size: u32) -> (usize, u32, u32) {
+pub(crate) fn layout(frames: usize, aspect: f32, size: u32) -> (usize, u32, u32) {
     // the column count that leaves the frames largest
     let best = (1..=frames)
         .map(|columns| {
@@ -119,7 +172,17 @@ fn layout(frames: usize, aspect: f32, size: u32) -> (usize, u32, u32) {
 /// Render what `request` asks for. `current` is the frame to show when it
 /// names none. An error is a sentence the caller can act on.
 pub fn take(gpu: &Gpu, doc: &Document, request: &Request, current: i32) -> Result<Snapshot, String> {
-    let frames = request.frame_list(current)?;
+    let (frames, now) = if request.onion {
+        request.onion_frames(current, doc.start)?
+    } else {
+        if request.layers.is_some() {
+            return Err("\"layers\" picks what an onion picture ghosts: give \"onion\": true too".into());
+        }
+        (request.frame_list(current)?, current)
+    };
+    if request.bones.is_some() && request.trails.is_none() {
+        return Err("\"bones\" picks what is trailed: give \"trails\" too".into());
+    }
     let size = request.size()?;
     let page = (doc.width.max(1.0), doc.height.max(1.0));
     let region = match request.region {
@@ -131,7 +194,22 @@ pub fn take(gpu: &Gpu, doc: &Document, request: &Request, current: i32) -> Resul
         },
         Some(r) => on_page(r, page)?,
     };
-    let (columns, cell_w, cell_h) = layout(frames.len(), region.width / region.height, size);
+    let first = frames.iter().copied().min().unwrap_or_default();
+    let last = frames.iter().copied().max().unwrap_or_default();
+    // trails run over the frames given, or the whole animation when one is
+    let trails = match &request.trails {
+        Some(layers) if !layers.is_empty() => {
+            let (from, to) = if frames.len() > 1 {
+                (first, last)
+            } else {
+                (doc.start, doc.end.max(doc.start))
+            };
+            motion_view::trails(doc, layers, request.bones.as_deref(), from, to)?
+        }
+        _ => Vec::new(),
+    };
+    let cells = if request.onion { 1 } else { frames.len() };
+    let (columns, cell_w, cell_h) = layout(cells, region.width / region.height, size);
     // the whole canvas is rendered large enough for the region to fill its cell
     let limit = MAX_RENDER.min(gpu.device.limits().max_texture_dimension_2d as f32);
     let scale = (cell_w as f32 / region.width).min(limit / page.0.max(page.1));
@@ -139,12 +217,17 @@ pub fn take(gpu: &Gpu, doc: &Document, request: &Request, current: i32) -> Resul
         ((page.0 * scale).round() as u32).max(1),
         ((page.1 * scale).round() as u32).max(1),
     );
-    let rows = frames.len().div_ceil(columns);
+    let rows = cells.div_ceil(columns);
     let (width, height) = (cell_w * columns as u32, cell_h * rows as u32);
     let mut rgba = vec![255u8; width as usize * height as usize * 4];
     let mut target = fanimate_render::Offscreen::new(gpu, full.0, full.1);
-    for (i, frame) in frames.iter().enumerate() {
-        target.draw(gpu, doc, *frame as f32);
+    let mut video = crate::video::originals::Originals::open(doc, first, last, None, None)?;
+    // one frame of a document, cut to the region and sized to a cell
+    let mut draw = |doc: &Document, frame: i32| -> Result<image::RgbaImage, String> {
+        if let Some(video) = &mut video {
+            video.feed(gpu, &mut target, doc, frame)?;
+        }
+        target.draw(gpu, doc, frame as f32);
         let pixels = target
             .read_rgba(gpu)
             .map_err(|e| format!("the frame could not be rendered: {e}"))?;
@@ -159,15 +242,51 @@ pub fn take(gpu: &Gpu, doc: &Document, request: &Request, current: i32) -> Resul
             })
             .ok_or("the frame came back in the wrong size")?;
         // a region smaller than the largest render can show is enlarged to its cell
-        let part = if part.dimensions() == (cell_w, cell_h) {
+        Ok(if part.dimensions() == (cell_w, cell_h) {
             part
         } else {
             image::imageops::resize(&part, cell_w, cell_h, image::imageops::FilterType::Triangle)
-        };
-        let at = ((i % columns) as u32 * cell_w, (i / columns) as u32 * cell_h);
-        lay(&mut rgba, width, &part, at);
-        if frames.len() > 1 {
-            number(&mut rgba, (width, height), at, *frame);
+        })
+    };
+    let place = |p: Vec2| {
+        (p - Vec2::new(region.x, region.y))
+            * Vec2::new(cell_w as f32 / region.width, cell_h as f32 / region.height)
+    };
+    if request.onion {
+        let split = motion_view::split(doc, request.layers.as_deref())?;
+        // over white where the project has no background
+        let mut backdrop = image::RgbaImage::from_pixel(cell_w, cell_h, image::Rgba([255; 4]));
+        lay(&mut backdrop, cell_w, &draw(&split.backdrop, now)?, (0, 0));
+        let mut ghosts = Vec::new();
+        for &frame in frames.iter().filter(|f| **f != now) {
+            ghosts.push((frame, draw(&split.ghosted, frame)?));
+        }
+        let mut picture = motion_view::onion(backdrop, ghosts, (now, draw(&split.ghosted, now)?));
+        motion_view::draw(&mut picture, &trails, place);
+        // which colour is which frame, along the top
+        let mut x = 0;
+        for &frame in &frames {
+            motion_view::label(
+                &mut picture,
+                (x, 0),
+                frame,
+                3,
+                motion_view::onion_colour(frame, now),
+            );
+            x += (frame.to_string().len() as i32 * 4 + 3) * 3;
+        }
+        lay(&mut rgba, width, &picture, (0, 0));
+    } else {
+        for (i, &frame) in frames.iter().enumerate() {
+            let mut part = draw(doc, frame)?;
+            motion_view::draw(&mut part, &trails, place);
+            let at = ((i % columns) as u32 * cell_w, (i / columns) as u32 * cell_h);
+            lay(&mut rgba, width, &part, at);
+            if frames.len() > 1 {
+                let mut corner = image::RgbaImage::new(cell_w, 7 * 3);
+                motion_view::label(&mut corner, (0, 0), frame, 3, [32; 3]);
+                over(&mut rgba, width, &corner, at);
+            }
         }
     }
     Ok(Snapshot {
@@ -176,6 +295,7 @@ pub fn take(gpu: &Gpu, doc: &Document, request: &Request, current: i32) -> Resul
         rgba,
         frames,
         columns,
+        trails: motion_view::legend(&trails),
     })
 }
 
@@ -211,49 +331,12 @@ fn lay(sheet: &mut [u8], sheet_width: u32, part: &image::RgbaImage, at: (u32, u3
     }
 }
 
-/// The digits 0 to 9, three dots wide and five high, one row per 3 bits.
-const DIGITS: [u16; 10] = [
-    0b111_101_101_101_111,
-    0b010_110_010_010_111,
-    0b111_001_111_100_111,
-    0b111_001_111_001_111,
-    0b101_101_111_001_001,
-    0b111_100_111_001_111,
-    0b111_100_111_101_111,
-    0b111_001_010_010_010,
-    0b111_101_111_101_111,
-    0b111_101_111_001_111,
-];
-
-/// Write a frame's number in the corner of its cell, white on a dark plate.
-fn number(sheet: &mut [u8], size: (u32, u32), at: (u32, u32), frame: i32) {
-    const DOT: u32 = 3;
-    let text = frame.to_string();
-    let plate = ((text.len() as u32 * 4 + 1) * DOT, 7 * DOT);
-    let mut dot = |x: u32, y: u32, shade: u8| {
-        let (x, y) = (at.0 + x, at.1 + y);
-        if x < size.0 && y < size.1 {
-            let to = (y as usize * size.0 as usize + x as usize) * 4;
-            sheet[to..to + 3].fill(shade);
-        }
-    };
-    for y in 0..plate.1 {
-        for x in 0..plate.0 {
-            dot(x, y, 32);
-        }
-    }
-    for (i, c) in text.bytes().enumerate() {
-        let bits = DIGITS[usize::from(c.wrapping_sub(b'0')).min(9)];
-        for row in 0..5 {
-            for column in 0..3 {
-                if bits >> (14 - (row * 3 + column)) & 1 == 1 {
-                    for y in 0..DOT {
-                        for x in 0..DOT {
-                            dot((i as u32 * 4 + 1 + column) * DOT + x, (row + 1) * DOT + y, 255);
-                        }
-                    }
-                }
-            }
+/// Put the drawn pixels of `part` on the sheet, leaving the rest as it is.
+fn over(sheet: &mut [u8], sheet_width: u32, part: &image::RgbaImage, at: (u32, u32)) {
+    for (x, y, pixel) in part.enumerate_pixels() {
+        let to = ((at.1 + y) as usize * sheet_width as usize + (at.0 + x) as usize) * 4;
+        if pixel[3] > 0 && to + 3 < sheet.len() && at.0 + x < sheet_width {
+            sheet[to..to + 3].copy_from_slice(&pixel.0[..3]);
         }
     }
 }
@@ -284,13 +367,17 @@ impl Snapshot {
     /// The call's answer: what is on the picture, and the picture itself as
     /// base64 under `image`.
     pub fn to_json(&self) -> Result<Value, String> {
-        Ok(json!({
+        let mut answer = json!({
             "frames": self.frames,
             "columns": self.columns,
             "width": self.width,
             "height": self.height,
             "image": {"mime": "image/png", "data": base64(&self.png()?)},
-        }))
+        });
+        if self.trails.as_array().is_some_and(|t| !t.is_empty()) {
+            answer["trails"] = self.trails.clone();
+        }
+        Ok(answer)
     }
 }
 
@@ -366,6 +453,55 @@ mod tests {
     }
 
     #[test]
+    fn an_onion_picture_takes_its_frames_round_the_current_one() {
+        let frames = |v: Value| request(v).onion_frames(20, 1);
+        assert_eq!(frames(json!({"onion": true})), Ok((vec![14, 17, 20, 23, 26], 20)));
+        assert_eq!(
+            frames(json!({"onion": true, "frame": 4})),
+            Ok((vec![1, 4, 7, 10], 4))
+        );
+        assert_eq!(
+            frames(json!({"onion": true, "frames": [9, 1, 5]})),
+            Ok((vec![1, 5, 9], 5))
+        );
+        assert_eq!(
+            frames(json!({"onion": true, "frames": [1, 5], "frame": 9})),
+            Ok((vec![1, 5, 9], 9))
+        );
+        assert!(frames(json!({"onion": true, "frames": [1, 2]})).is_err());
+        assert!(frames(json!({"onion": true, "frames": [1, 2, 3, 4, 5, 6, 7, 8]})).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_onion_picture_and_trails_are_one_picture() {
+        let Some(_turn) = crate::gpu_turn() else {
+            return;
+        };
+        let gpu = Gpu::headless().expect("an adapter, seen just now");
+        let doc = fanimate_core::samples::walk_cycle();
+        let rig = doc
+            .layers
+            .iter()
+            .find(|l| matches!(l.kind, fanimate_core::LayerKind::Bone { .. }))
+            .expect("a rig")
+            .id
+            .0;
+        let asked = json!({"onion": true, "frames": [1, 7, 13], "trails": [rig], "size": 320});
+        let onion = take(&gpu, &doc, &request(asked), 1).unwrap();
+        assert_eq!((onion.columns, onion.frames.clone()), (1, vec![1, 7, 13]));
+        assert!(
+            onion.to_json().unwrap()["trails"]
+                .as_array()
+                .is_some_and(|t| !t.is_empty())
+        );
+        let plain = take(&gpu, &doc, &request(json!({"frame": 7, "size": 320})), 1).unwrap();
+        assert_ne!(plain.rgba, onion.rgba);
+        assert!(take(&gpu, &doc, &request(json!({"trails": [9999]})), 1).is_err());
+        assert!(take(&gpu, &doc, &request(json!({"layers": [rig]})), 1).is_err());
+    }
+
+    #[test]
     fn base64_is_the_standard_one() {
         for (plain, coded) in [
             ("", ""),
@@ -384,10 +520,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_picture_shows_the_frame_a_part_of_it_and_a_numbered_sheet() {
-        let Ok(gpu) = Gpu::headless() else {
-            eprintln!("no GPU adapter; skipping");
+        let Some(_turn) = crate::gpu_turn() else {
             return;
         };
+        let gpu = Gpu::headless().expect("an adapter, seen just now");
         let doc = fanimate_core::samples::hello();
         let whole = take(&gpu, &doc, &request(json!({"size": 640})), 0).unwrap();
         assert_eq!((whole.width, whole.height), (640, 360));

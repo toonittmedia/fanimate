@@ -107,7 +107,11 @@ fn fit(width: f32, height: f32) -> (u32, u32) {
 /// Draw the first frame of `doc`, its longest side `side` pixels.
 fn draw_at(gpu: &fanimate_render::Gpu, doc: &Document, side: f32) -> Option<Picture> {
     let (w, h) = fit_to(side, doc.width, doc.height);
-    let rgba = fanimate_render::render_to_rgba(gpu, doc, doc.start as f32, w, h).ok()?;
+    // with its video where the files are there, else without
+    let frame = doc.start as f32;
+    let rgba = fanimate_export::video::originals::render_to_rgba(gpu, doc, frame, w, h, None)
+        .ok()
+        .or_else(|| fanimate_render::render_to_rgba(gpu, doc, frame, w, h).ok())?;
     Some(Picture {
         size: [w as usize, h as usize],
         rgba,

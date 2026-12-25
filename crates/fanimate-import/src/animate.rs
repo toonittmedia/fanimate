@@ -27,9 +27,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use fanimate_core::anim::KeyList;
+use fanimate_core::video::{MAX_CLIP_FPS, MAX_CLIP_SECONDS, MAX_VIDEO_SIZE, unread_fingerprint};
 use fanimate_core::{
     Affine2, Cel, Color, Document, Image, Interpolation, Layer, LayerKind, MediaFile, Path, PathCmd, Shape,
-    Stroke, Style, Vec2,
+    Stroke, Style, Vec2, Video,
 };
 use roxmltree::Node;
 
@@ -80,6 +81,19 @@ const SKEW: Kind = (
 );
 const SOUND: Kind = ("sound left out", "sounds left out");
 const TEXT: Kind = ("text item left out", "text items left out");
+const VIDEO_IN_DRAWING: Kind = (
+    "video inside a drawing left out",
+    "videos inside drawings left out",
+);
+const VIDEO_MISSING: Kind = (
+    "video without a library item left out",
+    "videos without a library item left out",
+);
+const VIDEO_SKEW: Kind = (
+    "skewed video placed without its skew",
+    "skewed videos placed without their skew",
+);
+const VIDEO_TWEEN: Kind = ("video tween held still", "video tweens held still");
 
 /// How deep symbols may nest before the rest is left out.
 const MAX_DEPTH: usize = 24;
@@ -140,6 +154,7 @@ fn read(name: &str, files: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Imported,
         doc,
         notes: Notes::default(),
         bitmaps: HashMap::new(),
+        videos: HashMap::new(),
         pictures: HashMap::new(),
         symbol_files: None,
         stack: Vec::new(),
@@ -152,6 +167,27 @@ fn read(name: &str, files: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Imported,
                     item.attribute("href").unwrap_or(n).to_owned(),
                     item.attribute("bitmapDataHRef").map(str::to_owned),
                 ),
+            );
+        }
+    }
+    for item in descendants(root, "DOMVideoItem") {
+        if let Some(n) = item.attribute("name") {
+            let source = item
+                .attribute("sourceExternalFilepath")
+                .filter(|s| !s.is_empty())
+                .unwrap_or(n);
+            let size = Vec2::new(attr_f(item, "width", 320.0), attr_f(item, "height", 180.0));
+            // no sound: no rate, or no channels
+            let sound = item.attribute("rate").is_some() && item.attribute("channels") != Some("0");
+            reader.videos.insert(
+                n.to_owned(),
+                VideoItem {
+                    source: source.to_owned(),
+                    size: size.clamp(Vec2::splat(2.0), Vec2::splat(32_768.0)),
+                    fps: attr_f(item, "fps", reader.doc.fps).clamp(1.0, MAX_CLIP_FPS),
+                    length: attr_f(item, "length", 0.0).clamp(0.0, MAX_CLIP_SECONDS),
+                    sound,
+                },
             );
         }
     }
@@ -216,6 +252,32 @@ fn matrix(n: Node) -> Affine2 {
         })
 }
 
+/// A video in the library, as the document lists it.
+struct VideoItem {
+    /// The file it was made from, as the project states it.
+    source: String,
+    size: Vec2,
+    fps: f32,
+    /// Seconds, or zero when not stated.
+    length: f32,
+    sound: bool,
+}
+
+/// A video instance held over consecutive keyframes.
+struct Run {
+    item: String,
+    matrix: Affine2,
+    size: Vec2,
+    /// The keyframe the video began on, and the span placed here.
+    began: u32,
+    from: u32,
+    to: u32,
+}
+
+fn is_video(el: Node) -> bool {
+    el.tag_name().name() == "DOMVideoInstance"
+}
+
 /// Frames in a timeline: the end of its longest layer.
 fn timeline_length(tl: Node) -> u32 {
     descendants(tl, "DOMFrame")
@@ -246,6 +308,8 @@ struct Reader<'f> {
     notes: Notes,
     /// Library pictures by name: their file in `LIBRARY`, and in `bin`.
     bitmaps: HashMap<String, (String, Option<String>)>,
+    /// Library videos by name.
+    videos: HashMap<String, VideoItem>,
     /// Pictures already stored, by library name: media name and size.
     pictures: HashMap<String, Option<(String, Vec2)>>,
     /// Symbol files by symbol name, read when a symbol's file is not
@@ -399,6 +463,10 @@ impl Reader<'_> {
             }
             item.map(str::to_owned)
         };
+        // a video is a layer of its own, on the frames it is shown
+        if shown.iter().any(|k| k.elements().iter().any(|e| is_video(*e))) {
+            return self.video_layer(&keys, name, offset);
+        }
         if let Some(symbol) = single("DOMSymbolInstance") {
             return self.moving(&keys, &name, offset, length, Moving::Symbol(symbol));
         }
@@ -428,6 +496,127 @@ impl Reader<'_> {
         }
         cels.dedup_by_key(|c| c.frame);
         (!cels.is_empty()).then(|| self.doc.new_layer(name, LayerKind::Frames { cels }))
+    }
+
+    /// A layer holding video: one video layer for each place a video is
+    /// held, grouped with the layer's drawings if it has any.
+    fn video_layer(&mut self, keys: &[Keyframe], name: String, offset: i32) -> Option<Layer> {
+        let mut runs: Vec<Run> = Vec::new();
+        let mut cels = Vec::new();
+        let mut drawn = false;
+        for k in keys {
+            let end = k.index.saturating_add(k.duration);
+            let (videos, others): (Vec<Node>, Vec<Node>) =
+                k.elements().into_iter().partition(|e| is_video(*e));
+            let mut cel = Cel::new((k.index as i32).saturating_add(offset));
+            self.flatten(&others, Affine2::IDENTITY, 1.0, &mut cel.line);
+            drawn |= !cel.line.is_empty();
+            cels.push(cel);
+            for el in videos {
+                let item = el.attribute("libraryItemName").unwrap_or_default().to_owned();
+                let twips = |k: &str| attr_f(el, k, 0.0) / 20.0;
+                let corner = Vec2::new(twips("frameLeft"), twips("frameTop"));
+                let size = Vec2::new(twips("frameRight"), twips("frameBottom")) - corner;
+                let placed = matrix(el) * Affine2::from_translation(corner);
+                // still playing: the same video on the next keyframe
+                let playing = runs.iter().position(|r| r.item == item && r.to == k.index);
+                if let Some(run) = playing.map(|i| &mut runs[i]) {
+                    if run.matrix.abs_diff_eq(placed, 1e-3) && run.size == size {
+                        run.to = end;
+                        continue;
+                    }
+                    if k.node.attribute("tweenType").is_some_and(|t| t != "none") {
+                        self.notes.add(VIDEO_TWEEN);
+                    }
+                }
+                let began = playing.map_or(k.index, |i| runs[i].began);
+                runs.push(Run {
+                    item,
+                    matrix: placed,
+                    size,
+                    began,
+                    from: k.index,
+                    to: end,
+                });
+            }
+        }
+        let mut layers = Vec::new();
+        if drawn {
+            cels.retain(|c| c.frame >= FIRST_FRAME);
+            cels.dedup_by_key(|c| c.frame);
+            layers.push(self.doc.new_layer(name.clone(), LayerKind::Frames { cels }));
+        }
+        for run in runs {
+            if let Some(layer) = self.video(&run, offset) {
+                layers.push(layer);
+            }
+        }
+        match layers.len() {
+            0 => None,
+            1 => {
+                let mut layer = layers.pop()?;
+                layer.name = name;
+                Some(layer)
+            }
+            _ => Some(self.doc.new_layer(name, LayerKind::Group { children: layers })),
+        }
+    }
+
+    /// One video on its span of frames. Its file is not opened here.
+    fn video(&mut self, run: &Run, offset: i32) -> Option<Layer> {
+        let Some(item) = self.videos.get(&run.item) else {
+            self.notes.add(VIDEO_MISSING);
+            return None;
+        };
+        let size = if run.size.cmpgt(Vec2::ZERO).all() {
+            run.size
+        } else {
+            item.size
+        }
+        .clamp(Vec2::ONE, Vec2::splat(MAX_VIDEO_SIZE));
+        let (source, pixels, fps, length, sound) = (
+            item.source.clone(),
+            [item.size.x, item.size.y].map(|v| (v.round() as u32).clamp(2, 32_768)),
+            item.fps,
+            item.length,
+            item.sound,
+        );
+        let rate = self.doc.fps.max(1.0);
+        // a symbol can begin before the first frame: skip into the clip
+        let start = i64::from(run.from) + i64::from(offset);
+        let early = (i64::from(FIRST_FRAME) - start).max(0);
+        let trim_in = ((run.from - run.began) as f32 + early as f32) / rate;
+        let trim_out = ((run.to - run.began) as f32 / rate)
+            .min(if length > 0.0 { length } else { f32::MAX })
+            .min(MAX_CLIP_SECONDS - 0.01);
+        if trim_out - trim_in < 0.5 / rate {
+            return None;
+        }
+        let video = Video {
+            fingerprint: unread_fingerprint(&source),
+            source,
+            width: size.x,
+            height: size.y,
+            pixels,
+            source_fps: fps,
+            // a little past the span, so reading the file keeps the span
+            duration: length.max(trim_out).min(MAX_CLIP_SECONDS - 0.001) + 0.001,
+            start: (start + early).min(i64::from(i32::MAX)) as i32,
+            trim_in,
+            trim_out,
+            sound,
+            volume: 1.0,
+        };
+        let name = run.item.clone();
+        let mut layer = self.doc.new_layer(name, LayerKind::Video(video));
+        let (position, rotation, scale, skewed) = decompose(run.matrix);
+        if skewed {
+            self.notes.add(VIDEO_SKEW);
+        }
+        layer.transform.position.base = position;
+        layer.transform.rotation.base = rotation;
+        layer.transform.scale.base = scale;
+        Some(layer)
     }
 
     /// A layer whose one symbol or picture moves from keyframe to keyframe.
@@ -661,6 +850,7 @@ impl Reader<'_> {
                 }
                 "DOMRectangleObject" | "DOMOvalObject" => self.primitive(el, m * matrix(el), alpha, out),
                 "DOMBitmapInstance" => self.notes.add(PICTURE_IN_DRAWING),
+                "DOMVideoInstance" => self.notes.add(VIDEO_IN_DRAWING),
                 "DOMStaticText" | "DOMDynamicText" | "DOMInputText" | "DOMTLFText" => self.notes.add(TEXT),
                 _ => self.notes.add(OTHER),
             }
@@ -1095,6 +1285,70 @@ mod tests {
             <timelines><DOMTimeline name="Scene 1"><layers>{layers}</layers></DOMTimeline>
             <DOMTimeline name="Scene 2"/></timelines></DOMDocument>"##
         )
+    }
+
+    fn videos(frames: &str, length: &str) -> Imported {
+        let main = format!(
+            r#"<DOMDocument xmlns="http://ns.adobe.com/xfl/2008/" width="550" height="400" frameRate="24">
+<media><DOMVideoItem name="a.flv" sourceExternalFilepath="clips\a.flv" fps="24" channels="0" width="32" height="64" length="{length}"/></media>
+<timelines><DOMTimeline name="S"><layers><DOMLayer name="Footage"><frames>{frames}</frames></DOMLayer></layers></DOMTimeline></timelines>
+</DOMDocument>"#
+        );
+        import_xfl("v", &files(main, vec![])).unwrap()
+    }
+
+    fn placed(index: u32, duration: u32, matrix: &str) -> String {
+        format!(
+            r#"<DOMFrame index="{index}" duration="{duration}"><elements>
+<DOMVideoInstance libraryItemName="a.flv" frameRight="640" frameBottom="1280"><matrix><Matrix {matrix}/></matrix></DOMVideoInstance>
+</elements></DOMFrame>"#
+        )
+    }
+
+    fn video_of(layer: &Layer) -> &Video {
+        match &layer.kind {
+            LayerKind::Video(v) => v,
+            _ => panic!("not a video"),
+        }
+    }
+
+    #[test]
+    fn a_video_instance_is_a_video_layer_on_its_frames() {
+        // held over two keyframes in one place, then moved
+        let frames = [
+            placed(2, 24, r#"tx="100" ty="50""#),
+            placed(26, 24, r#"tx="100" ty="50""#),
+            placed(50, 24, r#"a="2" d="2" tx="10" ty="20""#),
+        ]
+        .concat();
+        let im = videos(&frames, "10");
+        assert!(im.notes.is_empty(), "{:?}", im.notes);
+        let LayerKind::Group { children } = &im.doc.layers[0].kind else {
+            panic!("two places make a group");
+        };
+        let (first, second) = (video_of(&children[0]), video_of(&children[1]));
+        assert_eq!((first.width, first.height), (32.0, 64.0));
+        assert_eq!((first.start, first.trim_in, first.trim_out), (3, 0.0, 2.0));
+        assert_eq!((first.frames(24.0), first.sound), (48, false));
+        assert_eq!(first.source, "clips\\a.flv");
+        assert_eq!(children[0].transform.position.base, Vec2::new(100.0, 50.0));
+        // the moved one carries on where the first left off
+        assert_eq!((second.start, second.trim_in, second.trim_out), (51, 2.0, 3.0));
+        assert_eq!(children[1].transform.scale.base, Vec2::splat(2.0));
+    }
+
+    #[test]
+    fn a_damaged_video_instance_is_left_out_or_kept_within_range() {
+        let frames = placed(0, 4_000_000_000, r#"tx="nan""#);
+        let mut im = videos(&frames, "1e40");
+        let report = fanimate_fnm::repair(&mut im.doc);
+        assert_eq!(report.repaired_count(), 0, "{report}");
+        let lost = videos(
+            &placed(0, 3, "").replace("a.flv\" frameRight", "gone\" frameRight"),
+            "1",
+        );
+        assert!(lost.doc.layers.is_empty());
+        assert_eq!(lost.notes, ["1 video without a library item left out"]);
     }
 
     fn files(main: String, extra: Vec<(&'static str, Vec<u8>)>) -> impl Fn(&str) -> Option<Vec<u8>> {

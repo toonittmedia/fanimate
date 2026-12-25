@@ -27,6 +27,11 @@ impl Method {
     /// What a client needs to call it: `edit` for a call that changes the
     /// document, `read` for the rest.
     pub fn permission(&self) -> Permission {
+        match self.name {
+            "list_assets" | "look_assets" | "place_asset" => return Permission::Files,
+            "search_artwork" => return Permission::Network,
+            _ => {}
+        }
         if self.edits {
             Permission::Edit
         } else {
@@ -71,24 +76,95 @@ const fn edit(name: &'static str, params: &'static str, about: &'static str) -> 
 }
 
 /// Calls that belong to the table but that the host answers, because they
-/// need something this crate must not have (a graphics device). A host that
-/// can draw runs them before [`call`]; one that cannot answers them with an
-/// error that says so.
-pub const HOST_METHODS: &[Method] = &[query(
-    "render_frame",
-    "frame: number (optional), frames: [number] (optional), region: object (optional) {x, y, width, height}, size: number (optional)",
-    "A picture of the project as an export would draw it, to check work by eye: one frame (the playhead when none is named), or up to 12 frames on one numbered sheet, or a region of the canvas enlarged. size is the longest side in pixels (1024, at most 2048)",
-)];
+/// need something this crate must not have (a graphics device, the files of a
+/// conversation, the disk or the network). A host that can run them does so
+/// before [`call`]; one that cannot answers them with an error that says so.
+pub const HOST_METHODS: &[Method] = &[
+    edit(
+        "place_picture",
+        "attachment: number, name: string (optional)",
+        "Put a picture the person attached to this conversation on the canvas as an image layer, at its full size and quality. A PSD or ORA comes in as a group with one image layer for each of its layers. Only do this when they ask for it",
+    ),
+    query(
+        "inspect_attachment",
+        "attachment: number, from: number (optional), to: number (optional), frames: [number] (optional), layer: number (optional)",
+        "Look closer at an attached video or project, never changing it. For a video: a sheet of 12 numbered frames between from and to (seconds). For a project: frames draws those frames, layer gives that layer and its bones",
+    ),
+    query(
+        "list_assets",
+        "path: string (optional), query: string (optional)",
+        "The files in the asset folders the person chose: the folders when path is left out, else what is in that folder. query finds names in it and below",
+    ),
+    query(
+        "look_assets",
+        "assets: [string]",
+        "Pictures of up to 12 files from list_assets on one numbered sheet (a project is shown by one of its frames)",
+    ),
+    edit(
+        "place_asset",
+        "asset: string, name: string (optional)",
+        "Put a PNG, JPEG or SVG file from list_assets on the canvas. Only do this when the person asks for it",
+    ),
+    query(
+        "search_artwork",
+        "query: string",
+        "Search for public domain and CC0 pictures online. The person sees every result with its licence and source and adds the ones they want with a button: you cannot add them yourself",
+    ),
+    query(
+        "render_frame",
+        "frame: number (optional), frames: [number] (optional), region: object (optional) {x, y, width, height}, size: number (optional), onion: boolean (optional), layers: [number] (optional), trails: [number] (optional), bones: [number] (optional)",
+        "A picture of the project as an export would draw it, to check work by eye: one frame (the playhead when none is named), or up to 12 frames on one numbered sheet, or a region of the canvas enlarged. size is the longest side in pixels (1024, at most 2048). onion: true lays 3 to 7 frames in one picture, earlier ones blue and later ones orange round the current one (frame, or the middle of frames); layers names what to ghost (by default what is animated). trails: [layer ids] draws the path of each layer's pivot, or of a bone layer's hips, head, hands and feet (bones: [bone ids] picks others), with a dot per frame and numbers along it, over the frames given (the whole range when none are)",
+    ),
+];
 
 /// Every method [`call`] knows, queries first.
 pub const METHODS: &[Method] = &[
     query("api.version", "", "The API version"),
     query("api.methods", "", "This list"),
+    query(
+        "guide",
+        "topic: string (optional: rigging, walk, run or check)",
+        "How to do a job in Fanimate, step by step. Read the one for the task before starting it",
+    ),
     query("document", "", "The project size, rate, range and format version"),
     query("layers", "", "Every layer, depth first"),
     query("layer", "id: number", "One layer"),
-    query("bones", "layer: number", "The bones of a bone layer"),
+    query(
+        "springs",
+        "layer: number",
+        "The swings baked on a bone layer, and whether each is out of date",
+    ),
+    query(
+        "bones",
+        "layer: number, frame: number (optional)",
+        "The bones of a bone layer: where each joint and tip is, its rest angle and its angle from its parent on the frame (the playhead when left out)",
+    ),
+    query(
+        "measure_motion",
+        "layer: number, start: number (optional), end: number (optional), step: number (optional), bones: [number] (optional), ground: number (optional)",
+        "Check a rig's movement: faults in sentences with frame numbers (a planted foot slipping, a foot below the ground, a knee bending the wrong way, a loop not closing) and each bone's joint and tip as [x, y] in canvas pixels. start and end default to the project's range; step thins the positions, never the checks; ground is the canvas y the feet stand on (where they stand in the rest pose)",
+    ),
     query("text", "layer: number", "A text layer with its words and look"),
+    query(
+        "audio",
+        "id: number",
+        "A sound layer's start frame, volume and length in seconds",
+    ),
+    edit(
+        "set_audio",
+        "id: number, start: number (optional), volume: number (optional)",
+        "Move a sound layer to a start frame or set its volume (0 to 2). What is left out stays",
+    ),
+    query(
+        "video",
+        "id: number",
+        "A video layer's file, size, timing, trim and volume",
+    ),
+    edit(
+        "set_video",
+        "id: number, start: number (optional), trim_in: number (optional), trim_out: number (optional), volume: number (optional)",
+        "Move a video layer to a start frame, trim it (seconds of the clip) or set its volume (0 to 2). What is left out stays",
+    ),
     query(
         "fonts",
         "",
@@ -104,6 +180,11 @@ pub const METHODS: &[Method] = &[
         "set_layer_visible",
         "id: number, visible: boolean",
         "Show or hide a layer",
+    ),
+    edit(
+        "set_layer_render",
+        "id: number, render: boolean",
+        "Leave a reference layer out of renders and exports, or put it back",
     ),
     edit(
         "set_layer_provenance",
@@ -123,7 +204,7 @@ pub const METHODS: &[Method] = &[
     edit(
         "set_text_style",
         "layer: number, style: object",
-        "Change a text layer's look",
+        "Change a text layer's look: style may hold family, size, weight, tracking, line_height, width, wrap and color (#RRGGBB)",
     ),
     edit(
         "add_text_animator",
@@ -203,7 +284,7 @@ pub const METHODS: &[Method] = &[
     query(
         "curves",
         "layer: number",
-        "The layer's keyed curves: channel (position, rotation, scale, opacity, order, bone:<id>), component, and keys with frame, value (degrees for angles, percent for opacity) and interp",
+        "The layer's keyed curves: channel (position, rotation, scale, opacity, order, bone:<id>, bonemove:<id>, bonestretch:<id>), component, and keys with frame, value (degrees for angles, percent for opacity) and interp",
     ),
     edit(
         "move_key",
@@ -266,13 +347,33 @@ pub const METHODS: &[Method] = &[
         "Turn a bone relative to its parent, keyed after frame 0",
     ),
     edit(
+        "set_bone_shape",
+        "layer: number, bone: number, x, y, length, frame: number (each optional)",
+        "Move a bone's joint or change its length: how it is built without a frame or on frame 0, keys on a later frame",
+    ),
+    edit(
         "bake_spring",
-        "layer: number, bones: [number], stiffness, damping, inertia, gravity, wind (each optional), start, end (optional)",
-        "Make bones follow their keys on a spring and bake the swing to keys",
+        "layer: number, bones: [number], preset: string (optional: hair, tail, cloth or ear), stiffness, damping, inertia, movement, gravity, wind: number (each optional), cycle: boolean (optional), floor: number (optional), colliders: [object] (optional, each: bone, radius), start, end: number (each optional)",
+        "Make bones follow their keys on a spring, thrown by the body's motion, and bake the swing to keys. Call again to redo it after the motion changes",
+    ),
+    edit(
+        "remove_spring",
+        "layer: number, bones: [number]",
+        "Take a baked swing off bones and bring their old keys back",
+    ),
+    edit(
+        "set_bone_limits",
+        "layer: number, bone: number, min, max: number (both optional, degrees)",
+        "Limit how far a bone turns from its parent; leave both out to free it",
+    ),
+    edit(
+        "set_bone_pinned",
+        "layer: number, bone: number, pinned: boolean",
+        "Pin a bone so that dragging the bones below it leaves it still",
     ),
     edit(
         "set_text_animator_value",
-        "layer: number, index: number, property: string, value: number, [x, y] or \"#RRGGBB\", frame: number (optional)",
+        "layer: number, index: number, property: string, value: number | [x, y] | \"#RRGGBB\", frame: number (optional)",
         "Set one value of a text animator (tracking, outline, position, ...), keyed after frame 0",
     ),
     edit(
@@ -313,18 +414,58 @@ pub const METHODS: &[Method] = &[
     ),
     edit(
         "set_document",
-        "name, width, height, fps, start, end (each optional)",
+        "name: string (optional), width, height, fps, start, end: number (each optional)",
         "Change the project settings",
     ),
     edit(
         "set_layer_transform",
-        "id: number, frame, x, y, rotation (degrees), scale_x, scale_y, opacity (each optional)",
+        "id: number, frame, x, y, rotation, scale_x, scale_y, opacity: number (each optional, rotation in degrees)",
         "Move, turn, scale or fade a layer, keyed after frame 0",
+    ),
+    query(
+        "shapes",
+        "layer: number",
+        "The shapes of a vector layer back to front: index, name, box in the layer's space and colours",
     ),
     edit(
         "add_shape",
-        "layer: number, shape: object (kind, x, y, width, height, radius, fill, stroke, stroke_width)",
-        "Draw a rectangle or an ellipse, returns its index",
+        "layer: number, shape: object (optional: kind, x, y, width, height, radius, fill, stroke, stroke_width), shapes: [object] (optional, several of them)",
+        "Draw a rectangle or an ellipse (shape) and return its index, or several in one call (shapes) and return their indices",
+    ),
+    edit(
+        "set_shape",
+        "layer: number, index: number, change: object (any of name, fill, stroke (a colour or \"none\"), stroke_width, x, y, width, height, path as SVG path data), frame: number (optional)",
+        "Change a drawn shape: its colours (keyed after frame 0), name, outline, or the box it fills",
+    ),
+    edit(
+        "remove_shapes",
+        "layer: number, shapes: [number]",
+        "Delete shapes by index; later shapes move down. Returns how many went",
+    ),
+    edit(
+        "remove_bone",
+        "layer: number, bone: number",
+        "Delete a bone; its children join its parent and artwork bound to it is let go",
+    ),
+    edit(
+        "set_bone_parent",
+        "layer: number, bone: number, parent: number (optional)",
+        "Hang a bone from another, or make it a root without parent; it stays where it is. Returns whether it changed",
+    ),
+    edit(
+        "set_layer_pivot",
+        "id: number, x: number, y: number",
+        "Set the point a layer turns and scales about, in the layer's own space, without moving the artwork. Returns whether it stays put on every frame",
+    ),
+    edit(
+        "set_loop",
+        "channel: string, mode: \"off\", \"absolute\" or \"relative\", layer: number (optional)",
+        "What a property does after its last key: absolute repeats the keys, relative repeats them adding the change each round. channel is as in curves; the camera without layer (position, zoom, roll). Returns whether it changed",
+    ),
+    edit(
+        "reach",
+        "layer: number, bone: number, x: number, y: number, frame: number (optional)",
+        "Put a bone's tip at a canvas point by turning it and the bones above, up to a pinned or branching bone (a shin's tip is the ankle, a forearm's the wrist). Keys every bone it turns; returns where the tip got to and how far off",
     ),
     edit(
         "set_gradient",
@@ -378,8 +519,8 @@ pub const METHODS: &[Method] = &[
     ),
     edit(
         "auto_rig",
-        "layers: [number]",
-        "Build a skeleton from the names and places of layers and bind them to it in a new bone layer; returns the layer, bones, layers bound and names left out",
+        "layers: [number], view: \"front\" | \"side\" (optional)",
+        "Build a skeleton from the names and places of layers and bind them to it in a new bone layer. A side view (limbs named near and far, or stacked) gets hips, spine, feet and knees that bend forward; view says which instead of guessing. Returns the layer, bones, layers bound, names left out, view, facing and notes",
     ),
     edit(
         "add_path",
@@ -406,6 +547,82 @@ pub const METHODS: &[Method] = &[
         "id: number, bone: number (optional)",
         "Attach artwork inside a bone layer to one bone, or without a bone to the bones around each point, so it bends smoothly",
     ),
+    query(
+        "camera",
+        "frame: number (optional)",
+        "The camera on a frame: x, y (offset from the middle of the canvas), zoom, roll in degrees, and the frames with keys",
+    ),
+    edit(
+        "set_camera_keys",
+        "keys: [object] (each: frame, any of x, y, zoom, roll in degrees, and interp as in set_key_interpolation)",
+        "Key the camera. zoom 1 sees the whole canvas, 2 half of it; returns how many keys",
+    ),
+    edit(
+        "set_switch_keys",
+        "layer: number, keys: [object] (each: frame, show: the name of a child layer)",
+        "Choose which child a switch layer shows from each frame on: mouths, hands, legs",
+    ),
+    edit(
+        "lip_sync",
+        "layer: number, cues: [object] (optional, each: time in seconds, shape A to H or X), audio: number (optional), start: number (optional)",
+        "Key a switch of mouth shapes from cues, or from how loud a sound layer is (rough); returns how many cues had no mouth",
+    ),
+    query("styles", "", "The styles saved with the project"),
+    edit(
+        "apply_style",
+        "layer: number, style: string, index: number (optional)",
+        "Give a vector layer's shapes, or one of them, a saved style; returns how many changed",
+    ),
+    edit(
+        "delete_keys",
+        "frames: [number], layer: number (optional), channel: string (optional)",
+        "Delete the keys on those frames of a layer (the camera without layer), in one property (as in curves; position, zoom or roll for the camera) or all; returns how many went",
+    ),
+    edit(
+        "walk",
+        "layer: number (optional), start: number (optional), end: number (optional), cycle: number (optional), stride: number (optional), in_place: boolean (optional)",
+        "Key a whole walk on a rig, finding bones by name: planted feet, arms, body, cloth, and the rig moving forward. cycle is frames for two steps, stride the ground covered in them as a part of the leg length (1.12). Use this instead of keying a walk by hand",
+    ),
+    edit(
+        "run",
+        "layer: number (optional), start: number (optional), end: number (optional), cycle: number (optional), stride: number (optional), in_place: boolean (optional)",
+        "Key a whole run on a rig: wind-up, planted strides with both feet off the ground between them, and a stop (or a loop with in_place). cycle is frames for two steps, stride the ground covered in them as a part of the leg length (2.1)",
+    ),
+    edit(
+        "jump",
+        "layer: number (optional), start: number (optional), height: number (optional)",
+        "Key a jump on the spot: crouch, stretched take off, tucked legs, squashed landing. height is a part of the leg length (0.3)",
+    ),
+    edit(
+        "idle",
+        "layer: number (optional), start: number (optional), end: number (optional), breath: number (optional, seconds)",
+        "Key standing still but alive, as a loop: breathing and weight shifting over planted feet",
+    ),
+    edit(
+        "talk_gesture",
+        "layer: number (optional), start: number (optional), beats: number (optional), side: \"left\" or \"right\" (optional)",
+        "Key a hand gesture for a speaking character that marks beats points (side is left or right of the screen)",
+    ),
+    edit(
+        "wave",
+        "layer: number (optional), start: number (optional), swings: number (optional), side: \"left\" or \"right\" (optional)",
+        "Key a wave with one arm (side is left or right of the screen)",
+    ),
+    edit(
+        "blink",
+        "layer: number (optional), start: number (optional), end: number (optional), every: number (optional, seconds)",
+        "Key blinks: a switch child named closed, or layers named eye",
+    ),
+    edit(
+        "bounce",
+        "layer: number, start: number (optional), height: number (optional), bounces: number (optional)",
+        "Key a layer hopping where it is, with squash and stretch",
+    ),
+    edit(
+        "camera_move",
+        "kind: \"push_in\", \"pull_out\", \"pan_left\", \"pan_right\" or \"frame_layer\", layer: number (optional), start: number (optional), end: number (optional)",
+        "Key a camera move from where the camera is",
+    ),
     edit("undo", "", "Undo the last step; returns whether anything changed"),
     edit(
         "redo",
@@ -416,6 +633,87 @@ pub const METHODS: &[Method] = &[
 
 fn bad(message: impl Into<String>) -> ApiError {
     ApiError::new(ErrorCode::InvalidArgument, message)
+}
+
+/// The parameter names a method's list holds. A name is what starts a part of
+/// the list: `"x, y: number (each optional)"` holds `x` and `y`.
+fn param_names(params: &str) -> Vec<&str> {
+    let (mut depth, mut quoted, mut escaped, mut start) = (0i32, false, false, 0);
+    let mut parts = Vec::new();
+    for (i, c) in params.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '"' => quoted = !quoted,
+            '[' | '{' | '(' if !quoted => depth += 1,
+            ']' | '}' | ')' if !quoted => depth -= 1,
+            ',' if !quoted && depth == 0 => {
+                parts.push(&params[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&params[start..]);
+    let mut names = Vec::new();
+    for part in parts {
+        let part = part.trim();
+        let end = part
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(part.len());
+        let (name, after) = part.split_at(end);
+        let after = after.trim_start_matches('?').trim_start();
+        // `"pan_left" or "frame_layer"` carries no name of its own
+        if !name.is_empty() && (after.is_empty() || after.starts_with([':', '('])) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Refuse a parameter the method does not take, so a misspelt one is never
+/// silently left out. Hosts that answer their own methods (`render_frame`)
+/// call this too.
+pub fn check_params(method: &str, params: &Value) -> Result<(), ApiError> {
+    let Some(table) = METHODS.iter().chain(HOST_METHODS).find(|m| m.name == method) else {
+        return Ok(());
+    };
+    let takes = param_names(table.params);
+    let Some(given) = params.as_object() else {
+        return Ok(());
+    };
+    for key in given.keys() {
+        if !takes.contains(&key.as_str()) {
+            let takes = if takes.is_empty() {
+                "nothing".to_owned()
+            } else {
+                takes.join(", ")
+            };
+            return Err(bad(format!(
+                "\"{method}\" has no parameter \"{key}\": it takes {takes}"
+            )));
+        }
+    }
+    // a transform key is read loosely, so its names are checked here
+    if method == "set_layer_keys"
+        && let Some(keys) = given.get("keys").and_then(Value::as_array)
+    {
+        const KEY: [&str; 8] = [
+            "frame", "x", "y", "rotation", "scale_x", "scale_y", "opacity", "interp",
+        ];
+        for key in keys.iter().filter_map(Value::as_object) {
+            if let Some(name) = key.keys().find(|k| !KEY.contains(&k.as_str())) {
+                return Err(bad(format!(
+                    "a key has no \"{name}\": it takes {}",
+                    KEY.join(", ")
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Pull parameter `key` out of the params object as a `T`.
@@ -443,6 +741,7 @@ pub fn call(api: &mut Api<'_>, method: &str, params: &Value) -> Result<Value, Ap
     if !(params.is_object() || params.is_null()) {
         return Err(bad("params must be an object"));
     }
+    check_params(method, params)?;
     match method {
         "api.version" => Ok(json!(crate::API_VERSION)),
         "api.methods" => Ok(Value::Array(
@@ -455,7 +754,108 @@ pub fn call(api: &mut Api<'_>, method: &str, params: &Value) -> Result<Value, Ap
         "document" => json_of(api.document()),
         "layers" => json_of(api.layers()),
         "layer" => json_of(api.layer(param(params, "id")?)?),
-        "bones" => json_of(api.bones(param(params, "layer")?)?),
+        "audio" => json_of(api.audio(param(params, "id")?)?),
+        "set_audio" => json_of(api.set_audio(
+            param(params, "id")?,
+            optional(params, "start")?,
+            optional(params, "volume")?,
+        )?),
+        "video" => json_of(api.video(param(params, "id")?)?),
+        "set_video" => json_of(api.set_video(
+            param(params, "id")?,
+            optional(params, "start")?,
+            optional(params, "trim_in")?,
+            optional(params, "trim_out")?,
+            optional(params, "volume")?,
+        )?),
+        "bones" => json_of(api.bones_at(param(params, "layer")?, optional(params, "frame")?)?),
+        "measure_motion" => json_of(api.measure_motion(
+            param(params, "layer")?,
+            optional(params, "start")?,
+            optional(params, "end")?,
+            optional(params, "step")?,
+            optional(params, "bones")?,
+            optional(params, "ground")?,
+        )?),
+        "camera" => json_of(api.camera(optional(params, "frame")?)?),
+        "set_camera_keys" => json_of(api.set_camera_keys(param(params, "keys")?)?),
+        "set_switch_keys" => {
+            json_of(api.set_switch_keys(param(params, "layer")?, param(params, "keys")?)?)
+        }
+        "lip_sync" => json_of(api.lip_sync(
+            param(params, "layer")?,
+            optional(params, "audio")?,
+            optional(params, "cues")?,
+            optional(params, "start")?,
+        )?),
+        "styles" => json_of(api.styles()),
+        "apply_style" => json_of(api.apply_style(
+            param(params, "layer")?,
+            &param::<String>(params, "style")?,
+            optional(params, "index")?,
+        )?),
+        "delete_keys" => json_of(api.delete_keys(
+            optional(params, "layer")?,
+            optional::<String>(params, "channel")?.as_deref(),
+            param(params, "frames")?,
+        )?),
+        "walk" => json_of(api.walk(
+            optional(params, "layer")?,
+            optional(params, "start")?,
+            optional(params, "end")?,
+            optional(params, "cycle")?,
+            optional(params, "stride")?,
+            optional::<bool>(params, "in_place")?.unwrap_or(false),
+        )?),
+        "run" => json_of(api.run_cycle(
+            optional(params, "layer")?,
+            optional(params, "start")?,
+            optional(params, "end")?,
+            optional(params, "cycle")?,
+            optional(params, "stride")?,
+            optional::<bool>(params, "in_place")?.unwrap_or(false),
+        )?),
+        "jump" => json_of(api.jump(
+            optional(params, "layer")?,
+            optional(params, "start")?,
+            optional(params, "height")?,
+        )?),
+        "idle" => json_of(api.idle(
+            optional(params, "layer")?,
+            optional(params, "start")?,
+            optional(params, "end")?,
+            optional(params, "breath")?,
+        )?),
+        "talk_gesture" => json_of(api.talk_gesture(
+            optional(params, "layer")?,
+            optional(params, "start")?,
+            optional(params, "beats")?,
+            optional::<String>(params, "side")?.as_deref(),
+        )?),
+        "wave" => json_of(api.wave(
+            optional(params, "layer")?,
+            optional(params, "start")?,
+            optional(params, "swings")?,
+            optional::<String>(params, "side")?.as_deref(),
+        )?),
+        "blink" => json_of(api.blink(
+            optional(params, "layer")?,
+            optional(params, "start")?,
+            optional(params, "end")?,
+            optional(params, "every")?,
+        )?),
+        "bounce" => json_of(api.bounce(
+            param(params, "layer")?,
+            optional(params, "start")?,
+            optional(params, "height")?,
+            optional(params, "bounces")?,
+        )?),
+        "camera_move" => json_of(api.camera_move(
+            &param::<String>(params, "kind")?,
+            optional(params, "layer")?,
+            optional(params, "start")?,
+            optional(params, "end")?,
+        )?),
         "text" => json_of(api.text(param(params, "layer")?)?),
         "fonts" => json_of(api.fonts()),
         "rename_layer" => {
@@ -472,6 +872,10 @@ pub fn call(api: &mut Api<'_>, method: &str, params: &Value) -> Result<Value, Ap
         }
         "set_layer_visible" => {
             api.set_layer_visible(param(params, "id")?, param(params, "visible")?)?;
+            Ok(Value::Null)
+        }
+        "set_layer_render" => {
+            api.set_layer_render(param(params, "id")?, param(params, "render")?)?;
             Ok(Value::Null)
         }
         "set_layer_provenance" => {
@@ -675,6 +1079,46 @@ pub fn call(api: &mut Api<'_>, method: &str, params: &Value) -> Result<Value, Ap
             )?;
             Ok(Value::Null)
         }
+        "set_bone_shape" => {
+            let value = |key: &str| -> Result<Option<f32>, ApiError> {
+                params
+                    .get(key)
+                    .filter(|v| !v.is_null())
+                    .map(|_| param(params, key))
+                    .transpose()
+            };
+            api.set_bone_shape(
+                param(params, "layer")?,
+                param(params, "bone")?,
+                value("x")?,
+                value("y")?,
+                value("length")?,
+                optional(params, "frame")?,
+            )?;
+            Ok(Value::Null)
+        }
+        "remove_spring" => {
+            let bones: Vec<u32> = param(params, "bones")?;
+            json_of(api.remove_spring(param(params, "layer")?, &bones)?)
+        }
+        "springs" => json_of(api.springs(param(params, "layer")?)?),
+        "set_bone_limits" => {
+            api.set_bone_limits(
+                param(params, "layer")?,
+                param(params, "bone")?,
+                optional(params, "min")?,
+                optional(params, "max")?,
+            )?;
+            Ok(Value::Null)
+        }
+        "set_bone_pinned" => {
+            api.set_bone_pinned(
+                param(params, "layer")?,
+                param(params, "bone")?,
+                param(params, "pinned")?,
+            )?;
+            Ok(Value::Null)
+        }
         "bake_spring" => {
             let optional = |key: &str| -> Result<Option<i32>, ApiError> {
                 params
@@ -756,7 +1200,52 @@ pub fn call(api: &mut Api<'_>, method: &str, params: &Value) -> Result<Value, Ap
             api.set_layer_transform(id, change)?;
             Ok(Value::Null)
         }
-        "add_shape" => json_of(api.add_shape(param(params, "layer")?, param(params, "shape")?)?),
+        "add_shape" => {
+            let layer = param(params, "layer")?;
+            match (optional(params, "shape")?, optional(params, "shapes")?) {
+                (Some(shape), None) => json_of(api.add_shape(layer, shape)?),
+                (None, Some(shapes)) => json_of(api.add_shapes(layer, shapes)?),
+                _ => Err(bad("give shape or shapes, one of them")),
+            }
+        }
+        "shapes" => json_of(api.shapes(param(params, "layer")?)?),
+        "guide" => json_of(api.guide(optional::<String>(params, "topic")?.as_deref())?),
+        "set_shape" => {
+            api.set_shape(
+                param(params, "layer")?,
+                param(params, "index")?,
+                param(params, "change")?,
+                optional(params, "frame")?,
+            )?;
+            Ok(Value::Null)
+        }
+        "remove_shapes" => json_of(api.remove_shapes(param(params, "layer")?, param(params, "shapes")?)?),
+        "remove_bone" => {
+            api.remove_bone(param(params, "layer")?, param(params, "bone")?)?;
+            Ok(Value::Null)
+        }
+        "set_bone_parent" => json_of(api.set_bone_parent(
+            param(params, "layer")?,
+            param(params, "bone")?,
+            optional(params, "parent")?,
+        )?),
+        "set_layer_pivot" => json_of(api.set_layer_pivot(
+            param(params, "id")?,
+            param(params, "x")?,
+            param(params, "y")?,
+        )?),
+        "set_loop" => json_of(api.set_loop(
+            optional(params, "layer")?,
+            &param::<String>(params, "channel")?,
+            &param::<String>(params, "mode")?,
+        )?),
+        "reach" => json_of(api.reach(
+            param(params, "layer")?,
+            param(params, "bone")?,
+            param(params, "x")?,
+            param(params, "y")?,
+            optional(params, "frame")?,
+        )?),
         "set_gradient" => {
             api.set_gradient(
                 param(params, "layer")?,
@@ -802,7 +1291,10 @@ pub fn call(api: &mut Api<'_>, method: &str, params: &Value) -> Result<Value, Ap
             optional(params, "tolerance")?,
         )?),
         "suggest_inbetween" => json_of(api.suggest_inbetween(param(params, "layer")?)?),
-        "auto_rig" => json_of(api.auto_rig(param(params, "layers")?)?),
+        "auto_rig" => {
+            let view: Option<String> = optional(params, "view")?;
+            json_of(api.auto_rig(param(params, "layers")?, view.as_deref())?)
+        }
         "add_path" => json_of(api.add_path(param(params, "layer")?, param(params, "path")?)?),
         "move_layer" => {
             let place: String = param(params, "place")?;
@@ -816,7 +1308,7 @@ pub fn call(api: &mut Api<'_>, method: &str, params: &Value) -> Result<Value, Ap
         "redo" => json_of(api.redo()?),
         host if HOST_METHODS.iter().any(|m| m.name == host) => Err(ApiError::new(
             ErrorCode::InvalidArgument,
-            format!("this host cannot run \"{host}\": it has nothing to draw with"),
+            format!("this host cannot run \"{host}\": only the Fanimate window can"),
         )),
         other => Err(ApiError::new(
             ErrorCode::NotFound,

@@ -21,6 +21,22 @@ pub fn context_menu(response: &egui::Response, contents: impl FnOnce(&mut egui::
         });
 }
 
+/// A right-click menu for a whole area whose contents take the clicks
+/// themselves, such as selectable text.
+pub fn area_context_menu(response: &egui::Response, contents: impl FnOnce(&mut egui::Ui)) {
+    let ctx = &response.ctx;
+    let right = ctx.input(|i| i.pointer.secondary_clicked())
+        && ctx.rect_contains_pointer(response.layer_id, response.interact_rect);
+    egui::Popup::menu(response)
+        .open_memory(right.then_some(egui::SetOpenCommand::Bool(true)))
+        .at_pointer_fixed()
+        .style(theme::menu_style)
+        .show(|ui| {
+            ui.set_min_width(MENU_MIN_WIDTH);
+            contents(ui);
+        });
+}
+
 /// A button that opens a menu, styled like the menu bar's menus.
 pub fn menu_button(
     ui: &mut egui::Ui,
@@ -131,9 +147,11 @@ pub fn file(ui: &mut egui::Ui, shell: &mut Shell) {
     });
     ui.separator();
     items(ui, shell, &[Action::Save, Action::SaveAs, Action::SaveAsFolder]);
+    item(ui, shell, Action::PackageProject);
     items(ui, shell, &[Action::CloseDocument, Action::ShowHome]);
     ui.separator();
     item(ui, shell, Action::Import);
+    item(ui, shell, Action::ImportSequence);
     item(ui, shell, Action::ImportCaptions);
     item(ui, shell, Action::ExportCaptions);
     ui.menu_button("Export for Web and Games", |ui| {
@@ -243,6 +261,17 @@ pub fn keymap_menu(ui: &mut egui::Ui, shell: &mut Shell) {
     });
 }
 
+/// "Do Not Render", ticked when the first selected layer is a reference.
+fn render_item(ui: &mut egui::Ui, shell: &mut Shell) {
+    let marked = shell
+        .editor
+        .selected_roots()
+        .first()
+        .and_then(|id| shell.editor.doc.find(*id))
+        .is_some_and(|l| l.no_render);
+    item_checked(ui, shell, Action::ToggleRender, marked);
+}
+
 pub fn layer(ui: &mut egui::Ui, shell: &mut Shell) {
     items(
         ui,
@@ -262,10 +291,13 @@ pub fn layer(ui: &mut egui::Ui, shell: &mut Shell) {
     items(
         ui,
         shell,
+        &[Action::Rename, Action::ToggleVisibility, Action::ToggleLock],
+    );
+    render_item(ui, shell);
+    items(
+        ui,
+        shell,
         &[
-            Action::Rename,
-            Action::ToggleVisibility,
-            Action::ToggleLock,
             Action::GroupLayers,
             Action::Ungroup,
             Action::MoveLayerUp,
@@ -316,9 +348,49 @@ pub fn animation(ui: &mut egui::Ui, shell: &mut Shell) {
             Action::NewAction,
             Action::NewSmartBoneAction,
             Action::BakeSpring,
+            Action::RemoveSpring,
             Action::FinishAction,
         ],
     );
+    ui.separator();
+    movement_menus(ui, shell);
+}
+
+/// Ready-made movements and camera moves, one undo step each.
+fn movement_menus(ui: &mut egui::Ui, shell: &mut Shell) {
+    ui.menu_button("Add Movement", |ui| {
+        ui.set_min_width(MENU_MIN_WIDTH);
+        items(
+            ui,
+            shell,
+            &[
+                Action::Walk,
+                Action::Run,
+                Action::Jump,
+                Action::Idle,
+                Action::TalkGesture,
+                Action::Wave,
+            ],
+        );
+        ui.separator();
+        items(ui, shell, &[Action::Blink, Action::Bounce]);
+    });
+    ui.menu_button("Camera Move", |ui| {
+        ui.set_min_width(MENU_MIN_WIDTH);
+        use fanimate_editor::CameraMove;
+        items(
+            ui,
+            shell,
+            &[
+                CameraMove::PushIn,
+                CameraMove::PullOut,
+                CameraMove::PanLeft,
+                CameraMove::PanRight,
+                CameraMove::FrameLayer,
+            ]
+            .map(Action::CameraMove),
+        );
+    });
 }
 
 /// The interpolation of the keys on the current frame, one item each.
@@ -647,10 +719,13 @@ pub fn layer_context(ui: &mut egui::Ui, shell: &mut Shell) {
     items(
         ui,
         shell,
+        &[Action::Rename, Action::ToggleVisibility, Action::ToggleLock],
+    );
+    render_item(ui, shell);
+    items(
+        ui,
+        shell,
         &[
-            Action::Rename,
-            Action::ToggleVisibility,
-            Action::ToggleLock,
             Action::GroupLayers,
             Action::Ungroup,
             Action::MoveLayerUp,
@@ -671,6 +746,7 @@ pub fn layer_context(ui: &mut egui::Ui, shell: &mut Shell) {
     });
     ui.separator();
     items(ui, shell, &[Action::AddKey, Action::DeleteKey]);
+    movement_menus(ui, shell);
     ui.separator();
     item(ui, shell, Action::LayerProperties);
 }

@@ -27,6 +27,46 @@ pub struct Provenance {
     pub date: String,
 }
 
+/// Where a picture that someone else made came from: a public domain or CC0
+/// picture found online. It is a note for the artist, not a claim about who
+/// made the layer's content (that is [`Provenance`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Credit {
+    pub title: String,
+    pub creator: String,
+    /// The licence in words, such as `CC0 1.0` or `Public domain`.
+    pub license: String,
+    /// The page the picture was found on.
+    pub source: String,
+}
+
+/// The longest web address a credit holds, in characters.
+const MAX_SOURCE: usize = 2000;
+
+impl Credit {
+    pub fn is_sound(&self) -> bool {
+        [&self.title, &self.creator, &self.license]
+            .iter()
+            .all(|s| s.chars().count() <= MAX_PROVENANCE_TEXT)
+            && self.source.chars().count() <= MAX_SOURCE
+    }
+
+    /// Cut over-long text.
+    pub fn repair(&mut self) {
+        for (s, most) in [
+            (&mut self.title, MAX_PROVENANCE_TEXT),
+            (&mut self.creator, MAX_PROVENANCE_TEXT),
+            (&mut self.license, MAX_PROVENANCE_TEXT),
+            (&mut self.source, MAX_SOURCE),
+        ] {
+            if s.chars().count() > most {
+                *s = s.chars().take(most).collect();
+            }
+        }
+    }
+}
+
 /// Today's date (UTC) as `YYYY-MM-DD`, for a record made now.
 pub fn today() -> String {
     let secs = std::time::SystemTime::now()

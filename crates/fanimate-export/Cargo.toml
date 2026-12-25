@@ -11,6 +11,7 @@ authors.workspace = true
 [dependencies]
 fanimate-core.workspace = true
 fanimate-fnm.workspace = true
+fanimate-text.workspace = true
 fanimate-render.workspace = true
 fanimate-oscodec.workspace = true
 hound.workspace = true

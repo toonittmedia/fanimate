@@ -18,6 +18,7 @@ pub mod find;
 pub mod session;
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -160,6 +161,38 @@ pub struct Model {
     pub name: String,
 }
 
+/// The models an agent has, and the one it uses when none is chosen.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listing {
+    pub models: Vec<Model>,
+    /// The id of the model used when the person chose none. `None` while it is
+    /// not known, which does not mean there is none.
+    pub current: Option<String>,
+}
+
+/// Ask an installed agent which models it has, without sending it a message:
+/// it is started, gets ready and is ended. This can take many seconds, so it
+/// is for a thread of its own.
+pub fn list_models(kind: AgentKind, launch: &Launch, wait: Duration) -> Option<Listing> {
+    let session = Session::start(kind, launch, || {}).ok()?;
+    let until = Instant::now() + wait;
+    let mut heard: Option<Listing> = None;
+    while let Some(left) = until.checked_duration_since(Instant::now()) {
+        match session.events.recv_timeout(left) {
+            Ok(Event::Models(list)) => {
+                let complete = list.current.is_some();
+                heard = Some(list);
+                if complete {
+                    break;
+                }
+            }
+            Ok(Event::Exited(_) | Event::TurnEnd(Err(_))) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    heard
+}
+
 /// Something the agent wants to do and may not do by itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ask {
@@ -193,7 +226,7 @@ pub enum Event {
     /// The conversation's id, to carry it on later.
     Session(String),
     /// The models that can be chosen.
-    Models(Vec<Model>),
+    Models(Listing),
     /// More of what it is saying.
     Text(String),
     /// More of what it is thinking, in its own summary.

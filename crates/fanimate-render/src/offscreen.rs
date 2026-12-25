@@ -171,6 +171,21 @@ impl Offscreen {
         self.size
     }
 
+    /// Give video layer `layer` its picture for the frames drawn from now
+    /// on (see [`Renderer::set_video`]). Without one it is a grey box.
+    pub fn set_video(
+        &mut self,
+        gpu: &Gpu,
+        layer: fanimate_core::LayerId,
+        serial: usize,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) {
+        self.renderer
+            .set_video(&gpu.device, &gpu.queue, layer, serial, width, height, rgba);
+    }
+
     /// Triangles in the last frame drawn.
     pub fn triangles(&self) -> usize {
         self.mesh.indices.len() / 3
@@ -545,6 +560,52 @@ mod tests {
             "the unmasked layer is outside the mask and shows"
         );
         assert!(near(pixel(gpu, &doc, 95, 95), WHITE_PX));
+    }
+
+    #[test]
+    fn a_mask_that_only_takes_away_shows_everything_but_the_hole() {
+        let Some(gpu) = gpu_or_skip() else { return };
+        let mut doc = canvas();
+        let mut take = square(&mut doc, "take", 40.0, 60.0, Color::BLACK);
+        take.composite.mask = MaskRole::Subtract;
+        let art = square(&mut doc, "art", 0.0, 100.0, BLUE);
+        doc.layers.extend([take, art]);
+        assert!(near(pixel(gpu, &doc, 10, 10), [0, 0, 255]), "outside the hole");
+        assert!(near(pixel(gpu, &doc, 50, 50), WHITE_PX), "the hole");
+        // a hidden adding layer counts as none
+        let mut add = square(&mut doc, "add", 0.0, 8.0, Color::BLACK);
+        add.composite.mask = MaskRole::Add;
+        add.visible = false;
+        doc.layers.insert(0, add);
+        assert!(near(pixel(gpu, &doc, 90, 90), [0, 0, 255]));
+        assert!(near(pixel(gpu, &doc, 50, 50), WHITE_PX));
+        // one that draws nothing takes nothing away
+        doc.layers[1].opacity.base = 0.0;
+        assert!(near(pixel(gpu, &doc, 50, 50), [0, 0, 255]));
+    }
+
+    #[test]
+    fn a_group_with_only_a_taking_mask_has_a_hole_that_shows_what_is_under_the_group() {
+        let Some(gpu) = gpu_or_skip() else { return };
+        let mut doc = canvas();
+        let under = square(&mut doc, "under", 0.0, 100.0, RED);
+        let mut take = square(&mut doc, "take", 40.0, 60.0, Color::BLACK);
+        take.composite.mask = MaskRole::Subtract;
+        let art = square(&mut doc, "art", 20.0, 80.0, BLUE);
+        let group = doc.new_layer(
+            "g",
+            LayerKind::Group {
+                children: vec![take, art],
+            },
+        );
+        // and the whole list has a taking mask of its own around it
+        let mut outer = square(&mut doc, "outer", 0.0, 30.0, Color::BLACK);
+        outer.composite.mask = MaskRole::Subtract;
+        doc.layers.extend([under, group, outer]);
+        assert!(near(pixel(gpu, &doc, 35, 35), [0, 0, 255]), "inside the group");
+        assert!(near(pixel(gpu, &doc, 50, 50), [255, 0, 0]), "the group's hole");
+        assert!(near(pixel(gpu, &doc, 90, 90), [255, 0, 0]));
+        assert!(near(pixel(gpu, &doc, 25, 25), WHITE_PX), "the outer hole");
     }
 
     #[test]

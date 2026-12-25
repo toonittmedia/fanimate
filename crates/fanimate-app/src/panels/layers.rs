@@ -123,6 +123,7 @@ fn type_icon(kind: &LayerKind) -> Icon {
         LayerKind::Frames { .. } => Icon::FramesLayer,
         LayerKind::Switch { .. } => Icon::SwitchLayer,
         LayerKind::Audio(_) => Icon::AudioLayer,
+        LayerKind::Video(_) => Icon::VideoLayer,
         LayerKind::Text(_) => Icon::TextLayer,
     }
 }
@@ -199,6 +200,25 @@ fn row(ui: &mut egui::Ui, shell: &mut Shell, id: LayerId, depth: usize) {
             .clicked()
         {
             shell.editor.set_locked(id, !locked);
+        }
+    }
+
+    // a reference layer says so, left of the padlock; a click puts it back into renders
+    let reference = shell.editor.doc.find(id).is_some_and(|l| l.no_render);
+    let mark_rect = lock_rect.translate(egui::vec2(-20.0, 0.0));
+    if reference {
+        let mark = ui.interact(mark_rect, Id::new(("norender", id)), Sense::click());
+        icons::paint(
+            &painter,
+            Rect::from_center_size(mark_rect.center(), egui::vec2(14.0, 14.0)),
+            Icon::NoRender,
+            p.text_muted,
+        );
+        if mark
+            .on_hover_text("Do not render: left out of exports. Click to render it.")
+            .clicked()
+        {
+            shell.editor.set_render(id, true);
         }
     }
 
@@ -287,16 +307,18 @@ fn row(ui: &mut egui::Ui, shell: &mut Shell, id: LayerId, depth: usize) {
         let color = if visible { p.text } else { p.text_muted };
         let font = egui::FontId::proportional(13.0);
         // stop short of the padlock; a cut name shows whole in the tooltip
+        let end = if reference {
+            mark_rect.left()
+        } else {
+            lock_rect.left()
+        };
         // what the layer does to the others, in small words before the padlock
         let badge = badge_of(shell.editor.doc.find(id).map(|l| l.composite).unwrap_or_default());
         let badge_width = if let Some(text) = &badge {
             let galley = painter.layout_no_wrap(text.clone(), egui::FontId::proportional(10.5), p.text_muted);
             let width = galley.size().x;
             painter.galley(
-                egui::pos2(
-                    lock_rect.left() - 4.0 - width,
-                    rect.center().y - galley.size().y / 2.0,
-                ),
+                egui::pos2(end - 4.0 - width, rect.center().y - galley.size().y / 2.0),
                 galley,
                 p.text_muted,
             );
@@ -304,7 +326,7 @@ fn row(ui: &mut egui::Ui, shell: &mut Shell, id: LayerId, depth: usize) {
         } else {
             0.0
         };
-        let room = (lock_rect.left() - 4.0 - badge_width - name_rect.left()).max(0.0);
+        let room = (end - 4.0 - badge_width - name_rect.left()).max(0.0);
         let (shown, cut) = fit_name(&painter, &name, &font, color, room);
         painter.text(
             egui::pos2(name_rect.left(), rect.center().y),

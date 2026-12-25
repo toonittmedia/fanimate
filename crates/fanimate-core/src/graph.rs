@@ -27,8 +27,12 @@ pub type Component = usize;
 /// is not a number the graph can show.
 pub fn component_count(ch: ChannelId) -> usize {
     match ch {
-        ChannelId::Position | ChannelId::Scale => 2,
-        ChannelId::Rotation | ChannelId::Opacity | ChannelId::Order | ChannelId::Bone(_) => 1,
+        ChannelId::Position | ChannelId::Scale | ChannelId::BoneMove(_) => 2,
+        ChannelId::Rotation
+        | ChannelId::Opacity
+        | ChannelId::Order
+        | ChannelId::Bone(_)
+        | ChannelId::BoneStretch(_) => 1,
         _ => 0,
     }
 }
@@ -38,7 +42,7 @@ pub fn component_count(ch: ChannelId) -> usize {
 pub fn display_scale(ch: ChannelId) -> f32 {
     match ch {
         ChannelId::Rotation | ChannelId::Bone(_) => 180.0 / std::f32::consts::PI,
-        ChannelId::Opacity => 100.0,
+        ChannelId::Opacity | ChannelId::BoneStretch(_) => 100.0,
         _ => 1.0,
     }
 }
@@ -84,6 +88,12 @@ impl Layer {
                 if b.angle.is_animated() {
                     v.push((ChannelId::Bone(i), 1));
                 }
+                if b.shift.is_animated() {
+                    v.push((ChannelId::BoneMove(i), 2));
+                }
+                if b.stretch.is_animated() {
+                    v.push((ChannelId::BoneStretch(i), 1));
+                }
             }
         }
         v
@@ -99,6 +109,12 @@ impl Layer {
             (ChannelId::Bone(i), LayerKind::Bone { skeleton, .. }) => {
                 Chan::Number(&skeleton.bones.get(i)?.angle)
             }
+            (ChannelId::BoneMove(i), LayerKind::Bone { skeleton, .. }) => {
+                Chan::Pair(&skeleton.bones.get(i)?.shift)
+            }
+            (ChannelId::BoneStretch(i), LayerKind::Bone { skeleton, .. }) => {
+                Chan::Number(&skeleton.bones.get(i)?.stretch)
+            }
             _ => return None,
         })
     }
@@ -112,6 +128,12 @@ impl Layer {
             (ChannelId::Order, _) => ChanMut::Number(&mut self.order),
             (ChannelId::Bone(i), LayerKind::Bone { skeleton, .. }) => {
                 ChanMut::Number(&mut skeleton.bones.get_mut(i)?.angle)
+            }
+            (ChannelId::BoneMove(i), LayerKind::Bone { skeleton, .. }) => {
+                ChanMut::Pair(&mut skeleton.bones.get_mut(i)?.shift)
+            }
+            (ChannelId::BoneStretch(i), LayerKind::Bone { skeleton, .. }) => {
+                ChanMut::Number(&mut skeleton.bones.get_mut(i)?.stretch)
             }
             _ => return None,
         })

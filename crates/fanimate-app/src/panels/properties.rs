@@ -164,11 +164,15 @@ fn layer(ui: &mut egui::Ui, shell: &mut Shell, id: fanimate_core::LayerId) {
         LayerKind::Switch { .. } => "Switch layer",
         LayerKind::Audio(_) => "Audio layer",
         LayerKind::Text(_) => "Text layer",
+        LayerKind::Video(_) => "Video layer",
     };
     let mut name = l.name.clone();
     let mut visible = l.visible;
+    let l_no_render = l.no_render;
     // sound has no picture to place or fade
     let drawn = !matches!(l.kind, LayerKind::Audio(_));
+    // footage is not artwork: it has no outlines to offset or clean up
+    let footage = matches!(l.kind, LayerKind::Video(_));
     let muted = shell.palette.text_muted;
 
     heading(ui, shell, kind);
@@ -181,6 +185,16 @@ fn layer(ui: &mut egui::Ui, shell: &mut Shell, id: fanimate_core::LayerId) {
     prop_row_full(ui, if drawn { "Visible" } else { "Audible" }, |ui| {
         if ui.checkbox(&mut visible, "").changed() {
             shell.editor.set_visible(id, visible);
+        }
+    });
+    let mut renders = !l_no_render;
+    prop_row_full(ui, "In renders", |ui| {
+        if ui
+            .checkbox(&mut renders, "")
+            .on_hover_text("Untick for a reference: shown here, left out of exports")
+            .changed()
+        {
+            shell.editor.set_render(id, renders);
         }
     });
     let transform = if drawn {
@@ -303,12 +317,14 @@ fn layer(ui: &mut egui::Ui, shell: &mut Shell, id: fanimate_core::LayerId) {
                 .set_layer_pivot(id, fanimate_core::Vec2::new(p.x, p.y));
         }
     }
+    // a clip's start and trim are what one comes here for, so they go first
+    super::video_props::show(ui, shell, id);
     if drawn {
         compositing(ui, shell, id);
     }
     rectangle(ui, shell);
     stroke_exposure(ui, shell);
-    if drawn {
+    if drawn && !footage {
         outline_tools(ui, shell);
     }
 

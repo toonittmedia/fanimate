@@ -7,8 +7,8 @@
 use serde_json::{Value, json};
 
 use super::{
-    AgentKind, Answer, Ask, Attachment, Event, Heard, Launch, Mode, Model, SERVER, StepState, Talk, at,
-    explain, guide, short,
+    AgentKind, Answer, Ask, Attachment, Event, Heard, Launch, Listing, Mode, Model, SERVER, StepState, Talk,
+    at, explain, guide, short,
 };
 
 /// Tools that only make sense in Claude Code's own window.
@@ -40,10 +40,78 @@ pub struct Claude {
     streamed: bool,
     stopping: bool,
     requests: u32,
+    /// Whether a model was chosen, so the one in use says nothing about the default.
+    chose: bool,
+    /// The list, kept while Claude Code is asked which model it applies.
+    listed: Option<Listed>,
+}
+
+struct Listed {
+    request: String,
+    models: Vec<Model>,
+    /// The model id behind each entry of the list.
+    resolved: Vec<String>,
+    /// The id behind the entry called the default.
+    default: String,
+}
+
+impl Listed {
+    /// Read the list an `initialize` answer carries. Its "default" entry is
+    /// another name for one of the others, so it is not one of the choices.
+    fn read(models: &Value) -> Option<Self> {
+        let mut listed = Self {
+            request: String::new(),
+            models: Vec::new(),
+            resolved: Vec::new(),
+            default: String::new(),
+        };
+        for m in models.as_array().into_iter().flatten() {
+            let (Some(id), Some(name)) = (m["value"].as_str(), m["displayName"].as_str()) else {
+                continue;
+            };
+            let resolved = m["resolvedModel"].as_str().unwrap_or(id);
+            if id == "default" {
+                resolved.clone_into(&mut listed.default);
+                continue;
+            }
+            listed.models.push(Model {
+                id: id.to_owned(),
+                name: name.to_owned(),
+            });
+            listed.resolved.push(resolved.to_owned());
+        }
+        (!listed.models.is_empty()).then_some(listed)
+    }
+
+    /// The list, with the entry for the model in use.
+    fn using(mut self, model: &str) -> Listing {
+        // "opus" may be written "opus[1m]" once applied
+        let base = |id: &str| id.split('[').next().unwrap_or("").to_owned();
+        let found = self
+            .resolved
+            .iter()
+            .position(|r| r == model)
+            .or_else(|| self.resolved.iter().position(|r| base(r) == base(model)));
+        let current = match found {
+            Some(i) => Some(self.models[i].id.clone()),
+            None if model.is_empty() => None,
+            None => {
+                self.models.push(Model {
+                    id: model.to_owned(),
+                    name: model.to_owned(),
+                });
+                Some(model.to_owned())
+            }
+        };
+        Listing {
+            models: self.models,
+            current,
+        }
+    }
 }
 
 impl Claude {
-    pub fn new(_: &Launch) -> Self {
+    pub fn new(launch: &Launch) -> Self {
         Self {
             asked: Vec::new(),
             always: Vec::new(),
@@ -51,6 +119,8 @@ impl Claude {
             streamed: false,
             stopping: false,
             requests: 0,
+            chose: launch.model.is_some(),
+            listed: None,
         }
     }
 
@@ -61,6 +131,44 @@ impl Claude {
             "request_id": format!("fanimate-{}", self.requests),
             "request": request,
         })
+    }
+
+    /// What an answer to one of Fanimate's requests says about models.
+    fn models(&mut self, response: &Value) -> Heard {
+        if let Some(mut listed) = Listed::read(&response["response"]["models"]) {
+            let list = |models| {
+                Event::Models(Listing {
+                    models,
+                    current: None,
+                })
+            };
+            if self.chose {
+                return Heard::event(list(listed.models));
+            }
+            // the person's own settings may name another model than the list's default
+            let shown = list(listed.models.clone());
+            let ask = self.request(json!({"subtype": "get_settings"}));
+            at(&ask, "/request_id").clone_into(&mut listed.request);
+            self.listed = Some(listed);
+            return Heard {
+                send: vec![ask],
+                events: vec![shown],
+            };
+        }
+        match self.listed.take() {
+            Some(listed) if at(response, "/request_id") == listed.request => {
+                // one too old to say is taken at its list's word
+                let model = match at(response, "/response/applied/model") {
+                    "" => listed.default.clone(),
+                    applied => applied.to_owned(),
+                };
+                Heard::event(Event::Models(listed.using(&model)))
+            }
+            other => {
+                self.listed = other;
+                Heard::default()
+            }
+        }
     }
 
     /// A whole message: what it calls, and text that was not streamed.
@@ -159,7 +267,7 @@ impl Talk for Claude {
         let config = launch.files.join("claude-tools.json");
         let servers = json!({"mcpServers": {SERVER: {
             "command": launch.tools,
-            "args": ["mcp", "--app"],
+            "args": ["mcp", "--app", "--assistant"],
             "env": {"FANIMATE_HOST_FILE": launch.link},
         }}});
         std::fs::write(&config, servers.to_string())?;
@@ -275,24 +383,7 @@ impl Talk for Claude {
         // what a helper it started says is not said to the person
         let helper = line["parent_tool_use_id"].is_string();
         match at(line, "/type") {
-            "control_response" => {
-                let models: Vec<Model> = line["response"]["response"]["models"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|m| {
-                        Some(Model {
-                            id: m["value"].as_str()?.to_owned(),
-                            name: m["displayName"].as_str()?.to_owned(),
-                        })
-                    })
-                    .collect();
-                if models.is_empty() {
-                    Heard::default()
-                } else {
-                    Heard::event(Event::Models(models))
-                }
-            }
+            "control_response" => self.models(&line["response"]),
             "system" if at(line, "/subtype") == "init" => {
                 let mut heard = Heard::event(Event::Session(at(line, "/session_id").to_owned()));
                 let failed = line["mcp_servers"]
@@ -387,6 +478,65 @@ mod tests {
 
     fn claude() -> Claude {
         Claude::new(&test_launch(Mode::Ask))
+    }
+
+    fn listed() -> Value {
+        json!({"type": "control_response", "response": {"request_id": "fanimate-1", "response": {"models": [
+            {"value": "default", "resolvedModel": "m-opus", "displayName": "Default (recommended)"},
+            {"value": "opus", "resolvedModel": "m-opus", "displayName": "Opus"},
+            {"value": "sonnet", "resolvedModel": "m-sonnet", "displayName": "Sonnet"},
+        ]}}})
+    }
+
+    fn listing(heard: &Heard) -> &Listing {
+        match &heard.events[..] {
+            [Event::Models(list)] => list,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_model_in_use_is_the_one_claude_code_applies() {
+        let mut a = claude();
+        a.open();
+        let heard = a.hear(&listed());
+        assert_eq!(listing(&heard).models.len(), 2, "no entry that only says default");
+        assert_eq!(listing(&heard).current, None, "not known yet");
+        let request = &heard.send[0];
+        assert_eq!(request["request"]["subtype"], "get_settings");
+        let answer = |model: &str| {
+            json!({"type": "control_response", "response": {
+                "request_id": request["request_id"], "response": {"applied": {"model": model}}}})
+        };
+        let heard = a.hear(&answer("m-sonnet"));
+        assert_eq!(listing(&heard).current.as_deref(), Some("sonnet"));
+
+        // one the list does not have is still named, as Claude Code names it
+        let mut a = claude();
+        a.open();
+        let request = a.hear(&listed()).send[0]["request_id"].clone();
+        let heard = a.hear(&json!({"type": "control_response", "response": {
+            "request_id": request, "response": {"applied": {"model": "m-own"}}}}));
+        assert_eq!(listing(&heard).current.as_deref(), Some("m-own"));
+
+        // one too old to answer: the list's own default
+        let mut a = claude();
+        a.open();
+        let request = a.hear(&listed()).send[0]["request_id"].clone();
+        let heard = a.hear(&json!({"type": "control_response", "response": {
+            "subtype": "error", "request_id": request, "error": "unknown"}}));
+        assert_eq!(listing(&heard).current.as_deref(), Some("opus"));
+    }
+
+    #[test]
+    fn a_chosen_model_says_nothing_about_the_default() {
+        let mut launch = test_launch(Mode::Ask);
+        launch.model = Some("sonnet".into());
+        let mut a = Claude::new(&launch);
+        a.open();
+        let heard = a.hear(&listed());
+        assert!(heard.send.is_empty());
+        assert_eq!(listing(&heard).current, None);
     }
 
     #[test]

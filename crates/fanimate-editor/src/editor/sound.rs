@@ -46,7 +46,7 @@ const MAX_SAMPLES: usize = 48_000 * 2 * 600;
 /// the others are turned into WAV on import, so playback, scrubbing and
 /// the export mixer only ever deal with one format, and a project does not
 /// depend on a decoder being there to be played.
-pub const SOUND_EXTENSIONS: [&str; 7] = ["wav", "mp3", "ogg", "flac", "m4a", "aac", "mp4"];
+pub const SOUND_EXTENSIONS: [&str; 6] = ["wav", "mp3", "ogg", "flac", "m4a", "aac"];
 
 /// Decode an MP3, Ogg Vorbis, FLAC or AAC (M4A) file into a 16-bit WAV file
 /// with the same sample rate and (up to two) channels. More than two channels

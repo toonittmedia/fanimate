@@ -179,8 +179,11 @@ pub enum ScopeKind {
         blend: Blend,
         mask: Option<ScopeId>,
     },
-    /// What a group's mask layers cover; never laid over anything.
-    Mask,
+    /// What a group's mask layers cover; never laid over anything. With
+    /// `full` (no layer adds to the mask) it starts covering everything, and
+    /// its layers only take away. A full mask nothing was drawn into holds
+    /// nothing back.
+    Mask { full: bool },
 }
 
 /// A scope and the one it is drawn into. A scope's id is greater than its

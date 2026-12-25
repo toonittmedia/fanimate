@@ -73,7 +73,9 @@ fn check_rig(layer: &Layer, skeleton: &crate::Skeleton, children: &[Layer], out:
         let keys = act
             .driver
             .and_then(|d| act.bones.iter().find(|b| b.bone == d))
-            .map_or(0, |b| b.angle.keys.len());
+            .map_or(0, |b| {
+                b.angle.keys.len() + b.shift.keys.len() + b.stretch.keys.len()
+            });
         if keys < 2 {
             push(format!(
                 "Smart Bone action \"{}\" does nothing yet: turn its bone on a later frame of the action",
@@ -162,7 +164,7 @@ fn mark_bound(layers: &[Layer], used: &mut [bool]) {
                 }
             }
             LayerKind::Group { children } | LayerKind::Switch { children, .. } => mark_bound(children, used),
-            LayerKind::Bone { .. } | LayerKind::Audio(_) | LayerKind::Text(_) => {}
+            LayerKind::Bone { .. } | LayerKind::Audio(_) | LayerKind::Text(_) | LayerKind::Video(_) => {}
         }
     }
 }
@@ -201,10 +203,7 @@ mod tests {
         };
         skeleton.add("spare", None, Vec2::ZERO, 10.0, 0.0);
         let mut a = RigAction::new("a", Some(0), 10);
-        a.bones.push(BoneKeys {
-            bone: 1,
-            angle: Channel::new(0.0),
-        });
+        a.bones.push(BoneKeys::new(1, Channel::new(0.0)));
         let b = a.clone();
         skeleton.actions.extend([a, b]);
         let messages: Vec<String> = check(&doc).into_iter().map(|f| f.message).collect();

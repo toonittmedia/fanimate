@@ -59,7 +59,7 @@ pub fn frame(doc: &Document, frame: f32) -> (String, Report) {
     let mut defs = Defs::default();
     for item in &items {
         if item.image.is_some() {
-            report.add("pictures left out");
+            report.add(crate::video::left_out(item));
             continue;
         }
         if written >= MAX_SHAPES {

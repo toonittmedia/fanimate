@@ -10,8 +10,10 @@
 //! partner is left out and counted, never guessed at.
 
 use crate::actions::{BoneKeys, RigAction};
+use crate::anim::Key;
 use crate::anim::{Channel, Interpolation};
 use crate::bones::Skeleton;
+use glam::Vec2;
 
 impl RigAction {
     /// Whether the action is a pose: not driven by a bone, and every key on
@@ -33,10 +35,19 @@ pub fn snapshot(skeleton: &Skeleton, name: impl Into<String>, frame: f32) -> Rig
     for (i, bone) in skeleton.bones.iter().enumerate() {
         let angle = bone.angle.sample(frame);
         if angle.is_finite() {
-            pose.bones.push(BoneKeys {
-                bone: i,
-                angle: Channel::new(bone.angle.base).with_key(0, angle, Interpolation::Linear),
-            });
+            let mut keys = BoneKeys::new(
+                i,
+                Channel::new(bone.angle.base).with_key(0, angle, Interpolation::Linear),
+            );
+            // a pose holds the place and length too, once the bone has them
+            if bone.shift.is_animated() {
+                keys.shift.set_key(0, bone.shift_at(frame), Interpolation::Linear);
+            }
+            if bone.stretch.is_animated() {
+                keys.stretch
+                    .set_key(0, bone.stretch_at(frame), Interpolation::Linear);
+            }
+            pose.bones.push(keys);
         }
     }
     pose
@@ -92,10 +103,28 @@ pub fn mirror_pose(skeleton: &Skeleton, pose: &RigAction) -> Mirrored {
         let rest = skeleton.bones[target].angle.base;
         let turned = rest - (value - bone.angle.base);
         if turned.is_finite() {
-            out.bones.push(BoneKeys {
-                bone: target,
-                angle: Channel::new(rest).with_key(0, turned, Interpolation::Linear),
-            });
+            let mut keys = BoneKeys::new(
+                target,
+                Channel::new(rest).with_key(0, turned, Interpolation::Linear),
+            );
+            // a move is mirrored as the turn is: across the parent bone, or across the layer for a root
+            let root = bone.parent.is_none();
+            keys.shift.keys = entry
+                .shift
+                .keys
+                .iter()
+                .map(|k| {
+                    let v = k.value;
+                    let value = if root {
+                        Vec2::new(-v.x, v.y)
+                    } else {
+                        Vec2::new(v.x, -v.y)
+                    };
+                    Key { value, ..k.clone() }
+                })
+                .collect();
+            keys.stretch.keys = entry.stretch.keys.clone();
+            out.bones.push(keys);
         }
     }
     out.bones.sort_by_key(|b| b.bone);
@@ -206,6 +235,7 @@ impl LibraryPose {
             next_bone_id: skeleton.next_bone_id,
             actions: Vec::new(),
             controllers: Vec::new(),
+            springs: Vec::new(),
         };
         // the rest pose is what the angles are measured from: freeze each bone's own keys away
         for bone in &mut rig.bones {
@@ -361,10 +391,10 @@ mod tests {
         s.bones[2].angle.base = -0.2;
         let mut pose = RigAction::new("Reach L", None, 1);
         let mut key = |bone: usize, value: f32| {
-            pose.bones.push(BoneKeys {
+            pose.bones.push(BoneKeys::new(
                 bone,
-                angle: Channel::new(s.bones[bone].angle.base).with_key(0, value, Interpolation::Linear),
-            });
+                Channel::new(s.bones[bone].angle.base).with_key(0, value, Interpolation::Linear),
+            ));
         };
         key(0, 0.3); // the spine leans
         key(1, 1.2); // the left arm, a turn of 1.0 from its rest
@@ -411,10 +441,10 @@ mod tests {
         assert_eq!(m.pose.name, "Flap (mirrored)");
         // a pose that names bones that are gone is read as far as it can be
         let mut stale = snapshot(&s, "Old", 1.0);
-        stale.bones.push(BoneKeys {
-            bone: 99,
-            angle: Channel::new(0.0).with_key(0, 1.0, Interpolation::Linear),
-        });
+        stale.bones.push(BoneKeys::new(
+            99,
+            Channel::new(0.0).with_key(0, 1.0, Interpolation::Linear),
+        ));
         assert_eq!(mirror_pose(&s, &stale).pose.bones.len(), 1);
     }
 }

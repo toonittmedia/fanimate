@@ -28,28 +28,13 @@ const TOOL_MARGIN: f32 = 6.0;
 /// without being cut off, and the canvas still gets most of a 1366 px screen.
 pub const RIGHT_MIN_WIDTH: f32 = 300.0;
 
-/// The Assistant column on a roomy window: wide enough for a sentence a line. On a small window
-/// it starts at the side panels' own minimum instead (see [`assistant_width`]).
-pub const ASSISTANT_WIDTH: f32 = 340.0;
+/// Widest the right column and the Assistant go. They share one range, as one
+/// takes the other's place and width.
+pub const SIDE_MAX_WIDTH: f32 = 480.0;
 
 /// Below this width (the space the panels share, in points) the Assistant replaces the right column
 /// instead of sitting beside it.
 const NARROW_WINDOW: f32 = 1500.0;
-/// The Assistant is never narrower than the side panels' minimum, and on a small window it
-/// starts at it, so a 1366 px screen keeps its canvas.
-pub const ASSISTANT_MIN_WIDTH: f32 = RIGHT_MIN_WIDTH;
-
-// the Assistant is never narrower than a side panel, and never starts below its own minimum
-const _: () = assert!(ASSISTANT_MIN_WIDTH == RIGHT_MIN_WIDTH && ASSISTANT_WIDTH >= ASSISTANT_MIN_WIDTH);
-
-/// The width the Assistant column starts with in a window of `window_width` points.
-pub fn assistant_width(window_width: f32) -> f32 {
-    if window_width >= NARROW_WINDOW {
-        ASSISTANT_WIDTH
-    } else {
-        ASSISTANT_MIN_WIDTH
-    }
-}
 
 /// Where a docked panel lives (the tools column is not docked).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,37 +273,82 @@ pub fn show(ui: &mut egui::Ui, shell: &mut Shell, layout: &mut Layout, style: &e
     let generation = layout.generation;
     let frame = || egui::Frame::NONE.fill(p.panel);
 
-    let window_width = ui.available_width();
-    // outermost on the right, so it runs the full height of the window
-    if layout.show_assistant {
-        egui::Panel::right(Id::new(("layout-assistant", generation)))
-            .resizable(true)
-            .default_size(assistant_width(window_width))
-            .size_range(ASSISTANT_MIN_WIDTH..=480.0)
-            .frame(frame())
-            .show(ui, |ui| crate::panels::assistant::show(ui, shell));
-    }
-    // On a small window the Assistant takes the place of the right column while it is open (the
-    // canvas and timeline matter more than Properties while chatting); closing it brings the column back.
-    let room_for_both = window_width >= NARROW_WINDOW;
-    if layout.show_right && (room_for_both || !layout.show_assistant) {
-        egui::Panel::right(Id::new(("layout-right", generation)))
-            .resizable(true)
-            .default_size(layout.right_width.max(RIGHT_MIN_WIDTH))
-            .size_range(RIGHT_MIN_WIDTH..=720.0)
-            .frame(frame())
-            .show(ui, |ui| show_dock(ui, shell, &mut layout.right, style, "right"));
-    }
+    let sides = Sides {
+        right: layout.show_right,
+        assistant: layout.show_assistant,
+        width: layout.right_width,
+        generation,
+    };
+    side_panels(ui, sides, frame(), |ui, side| match side {
+        Side::Assistant => crate::panels::assistant::show(ui, shell),
+        Side::Right => show_dock(ui, shell, &mut layout.right, style, "right"),
+    });
+    // a height saved on a big screen must not squeeze the canvas out of a
+    // small one
+    let tallest = (ui.available_height() - 260.0).clamp(110.0, 640.0);
     if layout.show_bottom {
         egui::Panel::bottom(Id::new(("layout-bottom", generation)))
             .resizable(true)
             .default_size(layout.bottom_height)
-            .size_range(110.0..=640.0)
+            .size_range(110.0..=tallest)
             .frame(frame())
             .show(ui, |ui| show_dock(ui, shell, &mut layout.bottom, style, "bottom"));
     }
     if layout.show_tools {
         tools_panel(ui, shell, layout);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Right,
+    Assistant,
+}
+
+/// What the right side of the window holds.
+#[derive(Clone, Copy)]
+struct Sides {
+    right: bool,
+    assistant: bool,
+    /// The width the column starts with.
+    width: f32,
+    generation: u32,
+}
+
+/// The Assistant and the right column. On a small window the Assistant takes
+/// the column's place while it is open (the canvas and timeline matter more than
+/// Properties while chatting): the two are then one panel to egui, so each
+/// keeps the width the other had. On a wide window they stand side by side,
+/// and the Assistant opens as wide as the column.
+fn side_panels(
+    ui: &mut egui::Ui,
+    sides: Sides,
+    frame: egui::Frame,
+    mut show: impl FnMut(&mut egui::Ui, Side),
+) {
+    let column = Id::new(("layout-right", sides.generation));
+    let beside = Id::new(("layout-assistant", sides.generation));
+    let both = ui.available_width() >= NARROW_WINDOW;
+    let width = egui::containers::panel::PanelState::load(ui.ctx(), column)
+        .map_or(sides.width, |state| state.size().x)
+        .clamp(RIGHT_MIN_WIDTH, SIDE_MAX_WIDTH);
+    let panel = |id: Id| {
+        egui::Panel::right(id)
+            .resizable(true)
+            .default_size(width)
+            .size_range(RIGHT_MIN_WIDTH..=SIDE_MAX_WIDTH)
+            .frame(frame)
+    };
+    // outermost on the right, so it runs the full height of the window
+    if sides.assistant {
+        panel(if both { beside } else { column }).show(ui, |ui| show(ui, Side::Assistant));
+    } else {
+        // forgotten, so it opens at the column's width the next time
+        ui.ctx()
+            .data_mut(|d| d.remove::<egui::containers::panel::PanelState>(beside));
+    }
+    if sides.right && (both || !sides.assistant) {
+        panel(column).show(ui, |ui| show(ui, Side::Right));
     }
 }
 
@@ -561,12 +591,101 @@ mod tests {
         assert!(!back.is_open(Tab::History));
     }
 
-    #[test]
-    fn the_assistant_is_as_narrow_as_a_side_panel_on_a_small_window() {
-        for small in [900.0, 1366.0, 1499.0] {
-            assert_eq!(assistant_width(small), RIGHT_MIN_WIDTH, "{small}");
+    /// A window of the two side panels, and the width each was drawn with.
+    struct Window {
+        ctx: egui::Context,
+        width: f32,
+        assistant: bool,
+    }
+
+    impl Window {
+        fn frame(&self, events: Vec<egui::Event>) -> [Option<f32>; 2] {
+            let mut drawn = [None; 2];
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(self.width, 700.0));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let sides = Sides {
+                right: true,
+                assistant: self.assistant,
+                width: 320.0,
+                generation: 0,
+            };
+            let mut out = self.ctx.run_ui(input, |ui| {
+                side_panels(ui, sides, egui::Frame::NONE, |ui, side| {
+                    drawn[side as usize] = Some(ui.max_rect().width());
+                    ui.take_available_space();
+                });
+            });
+            out.textures_delta.clear();
+            drawn
         }
-        assert_eq!(assistant_width(1500.0), ASSISTANT_WIDTH);
-        assert_eq!(assistant_width(1920.0), ASSISTANT_WIDTH);
+
+        /// Drag the left edge of the column that is `from` wide until it is `to` wide.
+        fn drag(&self, from: f32, to: f32) {
+            let at = |width: f32| egui::pos2(self.width - width, 300.0);
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![egui::Event::PointerMoved(at(from))]);
+            self.frame(vec![button(at(from), true)]);
+            self.frame(vec![egui::Event::PointerMoved(at(to))]);
+            self.frame(vec![button(at(to), false)]);
+        }
+    }
+
+    fn near(width: Option<f32>, wanted: f32) -> bool {
+        width.is_some_and(|w| (w - wanted).abs() < 8.0)
+    }
+
+    #[test]
+    fn the_assistant_and_the_column_hand_their_width_to_each_other() {
+        let mut w = Window {
+            ctx: egui::Context::default(),
+            width: 1366.0,
+            assistant: false,
+        };
+        w.frame(Vec::new());
+        w.drag(320.0, 400.0);
+        let [right, _] = w.frame(Vec::new());
+        assert!(near(right, 400.0), "{right:?}");
+        w.assistant = true;
+        let [right, assistant] = w.frame(Vec::new());
+        assert_eq!(right, None, "it takes the column's place");
+        assert!(near(assistant, 400.0), "{assistant:?}");
+        w.drag(400.0, 360.0);
+        w.assistant = false;
+        let [right, _] = w.frame(Vec::new());
+        assert!(near(right, 360.0), "{right:?}");
+        // neither goes past the shared maximum
+        w.drag(360.0, 900.0);
+        let [right, _] = w.frame(Vec::new());
+        assert!(near(right, SIDE_MAX_WIDTH), "{right:?}");
+    }
+
+    #[test]
+    fn beside_the_column_the_assistant_opens_as_wide_as_it() {
+        let mut w = Window {
+            ctx: egui::Context::default(),
+            width: 1920.0,
+            assistant: false,
+        };
+        w.frame(Vec::new());
+        w.drag(320.0, 420.0);
+        for _ in 0..2 {
+            w.assistant = true;
+            let [right, assistant] = w.frame(Vec::new());
+            assert!(
+                near(right, 420.0) && near(assistant, 420.0),
+                "{right:?} {assistant:?}"
+            );
+            w.assistant = false;
+            w.frame(Vec::new());
+        }
     }
 }

@@ -287,6 +287,7 @@ pub fn show(ui: &mut egui::Ui, shell: &mut Shell) {
         overlays(ui, shell, rect, &to_screen);
         selection_overlay(ui, shell, &response, &screen, hover_hit);
         crate::panels::selbar::show(ui.ctx(), shell, rect, &screen);
+        crate::panels::bone_bar::show(ui.ctx(), shell, rect);
         point_overlay(ui, shell, rect, &to_screen);
         pen_overlay(ui, shell, rect, &to_screen);
         curvature_overlay(ui, shell, rect, &to_screen);
@@ -306,6 +307,16 @@ pub fn show(ui: &mut egui::Ui, shell: &mut Shell) {
         menus::item(ui, shell, Action::ZoomIn);
         menus::item(ui, shell, Action::ZoomOut);
         ui.separator();
+        let bone = shell.editor.selected_bone().is_some()
+            && shell.editor.tool.group() == fanimate_editor::ToolGroup::Bone;
+        if bone {
+            shell.editor.set_focus(fanimate_editor::Focus::Canvas);
+            menus::item(ui, shell, Action::Tool(Tool::TransformBone));
+            menus::item(ui, shell, Action::Tool(Tool::ManipulateBones));
+            menus::item(ui, shell, Action::Tool(Tool::ReparentBone));
+            menus::item(ui, shell, Action::Delete);
+            ui.separator();
+        }
         if shell.editor.tool.edits_points() {
             // the canvas has the focus here, so these act on points and shapes
             shell.editor.set_focus(fanimate_editor::Focus::Canvas);
@@ -316,7 +327,13 @@ pub fn show(ui: &mut egui::Ui, shell: &mut Shell) {
             menus::shape_items(ui, shell);
             ui.separator();
         }
-        menus::layer_context(ui, shell);
+        // with a bone's own commands above, the layer's go in a submenu, or
+        // the menu runs off a 768 px screen
+        if bone {
+            ui.menu_button("Layer", |ui| menus::layer_context(ui, shell));
+        } else {
+            menus::layer_context(ui, shell);
+        }
     });
 }
 
@@ -421,7 +438,9 @@ fn tool_cursor(ctx: &egui::Context, response: &egui::Response, tool: Tool) -> eg
         Tool::ZoomCamera => CursorIcon::ZoomIn,
         Tool::Text => CursorIcon::Text,
         Tool::RollCamera => CursorIcon::Crosshair,
-        Tool::SelectPoints | Tool::SelectBone | Tool::ManipulateBones => CursorIcon::Default,
+        Tool::SelectPoints | Tool::SelectBone | Tool::TransformBone | Tool::ManipulateBones => {
+            CursorIcon::Default
+        }
         // over a bone it can be grabbed; the rest of the canvas is not a target
         Tool::ReparentBone => CursorIcon::Default,
         Tool::Zoom if ctx.input(|i| i.modifiers.alt) => CursorIcon::ZoomOut,
@@ -1021,7 +1040,12 @@ fn bone_tools(
     let tool = shell.editor.tool;
     if !matches!(
         tool,
-        Tool::AddBone | Tool::SelectBone | Tool::ReparentBone | Tool::ManipulateBones | Tool::PaintWeights
+        Tool::AddBone
+            | Tool::SelectBone
+            | Tool::TransformBone
+            | Tool::ReparentBone
+            | Tool::ManipulateBones
+            | Tool::PaintWeights
     ) {
         return;
     }
@@ -1029,6 +1053,14 @@ fn bone_tools(
     let doc = |p: Pos2| to_doc(center, zoom, p);
     let slop = BONE_SLOP_PX / zoom;
     let (mods, press_origin) = ctx.input(|i| (i.modifiers, i.pointer.press_origin()));
+
+    // right-clicking a bone picks it, so the menu acts on it
+    if response.secondary_clicked()
+        && let Some(pos) = response.interact_pointer_pos()
+        && let Some(bone) = shell.editor.bone_at(doc(pos), slop)
+    {
+        shell.editor.select_bone(Some(bone));
+    }
 
     // a click picks a bone (or clears the choice) with any bone tool but Add
     if response.clicked_by(egui::PointerButton::Primary)
@@ -1043,7 +1075,11 @@ fn bone_tools(
                 shell.editor.end_paint_weights();
             }
         } else {
-            let bone = shell.editor.bone_at(doc(pos), slop);
+            // Transform Bone keeps the chosen bone where bones meet
+            let bone = match tool {
+                Tool::TransformBone => shell.editor.transform_bone_at(doc(pos), slop).map(|h| h.0),
+                _ => shell.editor.bone_at(doc(pos), slop),
+            };
             shell.editor.select_bone(bone);
         }
         return;
@@ -1062,6 +1098,9 @@ fn bone_tools(
                     shell.editor.select_bone(bone);
                     shell.editor.begin_bone_edit(at, slop);
                 }
+            }
+            Tool::TransformBone => {
+                shell.editor.begin_transform_bone(at, slop);
             }
             Tool::ReparentBone => {
                 shell.editor.begin_reparent(at, slop);
@@ -1084,6 +1123,12 @@ fn bone_tools(
                 .editor
                 .paint_weights(doc(pos), shell.editor.draw.weight_brush / 2.0, amount, mods.alt);
             ctx.request_repaint();
+        } else if shell.editor.is_dragging_bone() && tool == Tool::TransformBone {
+            let step = mods.shift.then_some(shell.snap.angle_step);
+            shell.editor.drag_transform_bone(doc(pos), step);
+        } else if shell.editor.is_dragging_bone() && tool == Tool::ManipulateBones {
+            // snapping would pull the held point away from the pointer
+            shell.editor.drag_bone(doc(pos));
         } else if shell.editor.is_dragging_bone() && tool != Tool::ReparentBone {
             let mut tip = do_snap(shell, doc(pos));
             // Shift + AddBone: snap the bone angle to 15° multiples
@@ -1413,6 +1458,36 @@ fn bone_overlay(
         } else {
             painter.circle_filled(sa, 4.5, color);
             painter.circle_stroke(sa, 4.5, Stroke::new(1.0, p.bg));
+        }
+    }
+
+    // what the selected bone's swing stops at: the floor and the body parts
+    if selected.is_some() {
+        let outline = Stroke::new(1.0, p.bone.gamma_multiply(0.7));
+        if let Some(floor) = ed.spring_extra.floor {
+            let ends = [0.0, ed.doc.width].map(|x| to_screen(c, z, Vec2::new(x, floor)));
+            painter.extend(egui::Shape::dashed_line(&ends, outline, 8.0, 6.0));
+        }
+        for collider in &ed.spring_extra.colliders {
+            let index = ed.skeleton(rig).and_then(|s| s.index_of(collider.bone));
+            let Some((_, a, b)) = positions.iter().find(|(i, _, _)| Some(*i) == index) else {
+                continue;
+            };
+            let along = (*b - *a).normalize_or_zero();
+            let side = along.perp() * collider.radius;
+            for s in [side, -side] {
+                painter.line_segment([to_screen(c, z, *a + s), to_screen(c, z, *b + s)], outline);
+            }
+            // the rounded ends
+            for (centre, from) in [(*b, -side), (*a, side)] {
+                let arc: Vec<Pos2> = (0..=12)
+                    .map(|k| {
+                        let turn = Vec2::from_angle(std::f32::consts::PI * k as f32 / 12.0);
+                        to_screen(c, z, centre + turn.rotate(from))
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(arc, outline));
+            }
         }
     }
 

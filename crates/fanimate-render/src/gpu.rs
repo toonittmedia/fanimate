@@ -136,6 +136,14 @@ pub struct RenderTarget<'a> {
     pub size: (u32, u32),
 }
 
+/// A video layer's picture on the graphics card.
+struct VideoTexture {
+    texture: wgpu::Texture,
+    group: wgpu::BindGroup,
+    /// Which picture it holds.
+    serial: usize,
+}
+
 pub struct Renderer {
     format: wgpu::TextureFormat,
     sample_count: u32,
@@ -157,7 +165,13 @@ pub struct Renderer {
     missing: wgpu::BindGroup,
     /// Uploaded pictures by media name, with the bytes they came from so a
     /// changed file is uploaded again.
-    textures: HashMap<String, (std::sync::Arc<fanimate_core::MediaFile>, wgpu::BindGroup)>,
+    textures: HashMap<String, Picture>,
+    /// Bytes of picture textures held, and a count of frames drawn, so the
+    /// pictures a sequence has moved past can be let go.
+    picture_bytes: u64,
+    drawn: u64,
+    /// One picture for each video layer, overwritten as the clip moves on.
+    videos: HashMap<String, VideoTexture>,
     ramp_layout: wgpu::BindGroupLayout,
     /// The frame's gradients, [`RAMP_STRIDE`] bytes apart. The first is none
     /// at all, for flat colour and pictures.
@@ -287,6 +301,9 @@ impl Renderer {
             texture_layout,
             sampler,
             textures: HashMap::new(),
+            picture_bytes: 0,
+            drawn: 0,
+            videos: HashMap::new(),
             ramp_layout,
             ramps,
             ramp_group,
@@ -323,6 +340,88 @@ impl Renderer {
         }
     }
 
+    /// Give video layer `layer` its picture: `width` by `height` straight
+    /// RGBA pixels. `serial` says which picture it is, so the same one is
+    /// not sent again; the texture is reused while the size stays.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_video(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layer: fanimate_core::LayerId,
+        serial: usize,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) {
+        let most = device.limits().max_texture_dimension_2d;
+        if width == 0
+            || height == 0
+            || width > most
+            || height > most
+            || rgba.len() != width as usize * height as usize * 4
+        {
+            return;
+        }
+        let name = crate::tess::video_name(layer);
+        let have = self.videos.get_mut(&name);
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let layout = wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        };
+        if let Some(v) = have
+            && v.texture.size() == size
+        {
+            if v.serial != serial {
+                queue.write_texture(v.texture.as_image_copy(), rgba, layout, size);
+                v.serial = serial;
+            }
+            return;
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fanimate video"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(texture.as_image_copy(), rgba, layout, size);
+        let group = bind_texture(device, &self.texture_layout, &self.sampler, &texture);
+        self.videos.insert(
+            name,
+            VideoTexture {
+                texture,
+                group,
+                serial,
+            },
+        );
+    }
+
+    /// Free the pictures of video layers that are not in `keep`.
+    pub fn retain_videos(&mut self, keep: &[fanimate_core::LayerId]) {
+        if !self.videos.is_empty() {
+            self.videos
+                .retain(|name, _| keep.iter().any(|l| *name == crate::tess::video_name(*l)));
+        }
+    }
+
+    /// Bytes of graphics memory the video pictures take.
+    pub fn video_memory(&self) -> u64 {
+        self.videos
+            .values()
+            .map(|v| u64::from(v.texture.width()) * u64::from(v.texture.height()) * 4)
+            .sum()
+    }
+
     /// The bind group for picture `name`, uploading it on first use.
     fn texture(
         &mut self,
@@ -334,10 +433,10 @@ impl Renderer {
         let Some(file) = media.get(name) else {
             return &self.missing;
         };
-        let fresh = self
-            .textures
-            .get(name)
-            .is_some_and(|(f, _)| std::sync::Arc::ptr_eq(f, file));
+        let fresh = self.textures.get_mut(name).is_some_and(|p| {
+            p.used = self.drawn;
+            std::sync::Arc::ptr_eq(&p.file, file)
+        });
         if !fresh {
             match image::load_from_memory(&file.bytes) {
                 Ok(img) => {
@@ -351,7 +450,16 @@ impl Renderer {
                         rgba.height(),
                         rgba.as_raw(),
                     );
-                    self.textures.insert(name.to_owned(), (file.clone(), group));
+                    let picture = Picture {
+                        file: file.clone(),
+                        group,
+                        bytes: rgba.as_raw().len() as u64,
+                        used: self.drawn,
+                    };
+                    self.picture_bytes += picture.bytes;
+                    if let Some(old) = self.textures.insert(name.to_owned(), picture) {
+                        self.picture_bytes -= old.bytes;
+                    }
                 }
                 Err(e) => {
                     log::warn!("picture {name} could not be read: {e}");
@@ -359,7 +467,24 @@ impl Renderer {
                 }
             }
         }
-        &self.textures[name].1
+        &self.textures[name].group
+    }
+
+    /// Let go of the pictures used longest ago until what is held fits the
+    /// budget. Those of the frame being drawn stay.
+    fn trim_pictures(&mut self) {
+        while self.picture_bytes > PICTURE_BUDGET {
+            let oldest = self
+                .textures
+                .iter()
+                .filter(|(_, p)| p.used < self.drawn)
+                .min_by_key(|(_, p)| p.used)
+                .map(|(name, _)| name.clone());
+            let Some(old) = oldest.and_then(|name| self.textures.remove(&name)) else {
+                break;
+            };
+            self.picture_bytes -= old.bytes;
+        }
     }
 
     /// Draw `mesh` into `target`, clearing it to `clear`. `runs` say which
@@ -381,13 +506,16 @@ impl Renderer {
         // so painting does not fill the graphics memory with old versions
         if self.textures.len() > media.len() {
             self.textures.retain(|name, _| media.contains_key(name));
+            self.picture_bytes = self.textures.values().map(|p| p.bytes).sum();
         }
+        self.drawn += 1;
         // upload any new pictures before the pass borrows the cache
         for run in runs {
             if let Some(name) = &run.media {
                 self.texture(device, queue, media, name);
             }
         }
+        self.trim_pictures();
         self.upload_ramps(device, queue, runs);
         let RenderTarget { view: target, size } = target;
         let g = [view.scale.x, view.scale.y, view.offset.x, view.offset.y];
@@ -584,6 +712,15 @@ fn texture_bind_group(
         aspect: wgpu::TextureAspect::All,
     };
     queue.write_texture(copy, rgba, layout_info, size);
+    bind_texture(device, layout, sampler, &texture)
+}
+
+fn bind_texture(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    texture: &wgpu::Texture,
+) -> wgpu::BindGroup {
     let view = texture.create_view(&Default::default());
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("fanimate picture"),
@@ -611,6 +748,20 @@ fn empty_buffer(device: &wgpu::Device, usage: wgpu::BufferUsages) -> wgpu::Buffe
 }
 
 /// Write `data` into `buf`, growing it (to the next power of two) if needed.
+/// An uploaded picture.
+struct Picture {
+    /// The bytes it came from, so a changed file is uploaded again.
+    file: std::sync::Arc<fanimate_core::MediaFile>,
+    group: wgpu::BindGroup,
+    bytes: u64,
+    /// The last frame that drew it.
+    used: u64,
+}
+
+/// How much picture texture is kept before old pictures are let go: about
+/// forty-five full HD pictures, far more than a frame shows.
+const PICTURE_BUDGET: u64 = 384 * 1024 * 1024;
+
 fn upload(
     device: &wgpu::Device,
     queue: &wgpu::Queue,

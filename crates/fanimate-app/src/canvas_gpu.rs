@@ -8,7 +8,8 @@
 use eframe::egui;
 use eframe::egui_wgpu::RenderState;
 use fanimate_core::eval::Evaluator;
-use fanimate_core::{Affine2, Document, DrawItem, LayerId, Shape};
+use fanimate_core::{Affine2, Document, DrawItem, LayerId, LayerKind, Shape};
+use fanimate_export::video::player::Player;
 use fanimate_render::{Mesh, RenderTarget, Renderer, Tessellator, View};
 
 /// How strongly the light table shows layers other than the selection.
@@ -46,6 +47,8 @@ pub struct Overlays {
 
 pub struct CanvasGpu {
     renderer: Renderer,
+    /// Frames of the video layers, read from their proxies.
+    pub player: Option<std::sync::Arc<Player>>,
     target: Option<Target>,
     evaluator: Evaluator,
     tess: Tessellator,
@@ -54,6 +57,9 @@ pub struct CanvasGpu {
     pub cpu_time: std::time::Duration,
     pub shapes: usize,
 }
+
+/// How many frames before the last one a loop's first video frames are read.
+const LOOP_WARNING: i32 = 12;
 
 /// A size a texture can have. A window stretched past what the graphics card
 /// can draw (another program can ask for any size, and several screens can be
@@ -66,6 +72,7 @@ impl CanvasGpu {
     pub fn new(rs: &RenderState) -> Self {
         Self {
             renderer: Renderer::new(&rs.device, &rs.queue, RENDER_FORMAT, 4),
+            player: None,
             target: None,
             evaluator: Evaluator::default(),
             tess: Tessellator::new(),
@@ -101,6 +108,33 @@ impl CanvasGpu {
         self.evaluator.camera = overlays.camera;
         self.evaluator.peek.clone_from(&overlays.peek);
         self.evaluator.evaluate_into(doc, frame, &mut items);
+        // video layers show what has been decoded; one still on its way
+        // leaves the last picture up, and a repaint follows it
+        if let Some(player) = &self.player {
+            player.begin();
+            let mut clips = Vec::new();
+            for item in &items {
+                if let Some(shot) = item.image.as_ref().and_then(|i| i.video) {
+                    clips.push(item.layer);
+                    if let Some(p) = player.frame(shot.fingerprint, f64::from(shot.seconds)) {
+                        self.renderer.set_video(
+                            &rs.device, &rs.queue, item.layer, p.serial, p.width, p.height, &p.rgba,
+                        );
+                    }
+                }
+            }
+            self.renderer.retain_videos(&clips);
+            // the first frames again, before playback loops back to them
+            if frame > (doc.end - LOOP_WARNING) as f32 {
+                doc.walk(|l| {
+                    if let LayerKind::Video(v) = &l.kind
+                        && let Some(seconds) = v.time_at(doc.start as f32, doc.fps)
+                    {
+                        player.expect(&v.fingerprint, f64::from(seconds));
+                    }
+                });
+            }
+        }
         let turn = overlays.turn;
         if let Some(shape) = extra {
             items.push(DrawItem {
@@ -141,6 +175,8 @@ impl CanvasGpu {
         for &(at, tint, opacity) in &overlays.onion {
             let mut skin = Vec::new();
             onion.evaluate_into(doc, at, &mut skin);
+            // a clip has one picture at a time, so it has no ghosts
+            skin.retain(|i| i.image.as_ref().is_none_or(|m| m.video.is_none()));
             skin.retain(|i| {
                 overlays
                     .onion_layers

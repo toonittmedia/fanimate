@@ -435,6 +435,24 @@ impl Editor {
         }
     }
 
+    /// Delete shapes of vector layer `layer` by their place in it, as one
+    /// undo step. Indices out of range are left alone.
+    pub fn delete_layer_shapes(&mut self, layer: LayerId, indices: &[usize]) {
+        let chosen: std::collections::BTreeSet<usize> = indices.iter().copied().collect();
+        self.checkpoint("Delete shapes");
+        self.points.clear();
+        if let Some(fanimate_core::LayerKind::Vector { shapes }) =
+            self.doc.find_mut(layer).map(|l| &mut l.kind)
+        {
+            for &i in chosen.iter().rev() {
+                if i < shapes.len() {
+                    shapes.remove(i);
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
     // ------------------------------------------------------------------
     // Changing a layer's kind
 
@@ -451,12 +469,19 @@ impl Editor {
             LayerKind::Bone { skeleton, children } => {
                 loss.bones = skeleton.bones.len();
                 loss.actions = skeleton.actions.len();
-                loss.keys = skeleton.bones.iter().map(|b| b.angle.keys.len()).sum::<usize>()
+                loss.keys = skeleton
+                    .bones
+                    .iter()
+                    .map(|b| b.angle.keys.len() + b.shift.keys.len() + b.stretch.keys.len())
+                    .sum::<usize>()
                     + skeleton
                         .actions
                         .iter()
                         .map(|a| {
-                            a.bones.iter().map(|b| b.angle.keys.len()).sum::<usize>()
+                            a.bones
+                                .iter()
+                                .map(|b| b.angle.keys.len() + b.shift.keys.len() + b.stretch.keys.len())
+                                .sum::<usize>()
                                 + a.shapes.iter().map(|s| s.path_keys.len()).sum::<usize>()
                         })
                         .sum::<usize>();
@@ -619,6 +644,20 @@ mod tests {
         let ed = Editor::new(doc);
         assert!(ed.is_locked(inner_id));
         assert!(ed.shape_at(Vec2::new(5.0, 5.0), 2.0).is_none());
+    }
+
+    #[test]
+    fn do_not_render_toggles_as_one_step_and_undoes() {
+        let (mut ed, id) = with_shapes();
+        ed.select(id, SelectMode::Replace);
+        ed.run(Action::ToggleRender);
+        assert!(ed.doc.find(id).unwrap().no_render);
+        ed.run(Action::Undo);
+        assert!(!ed.doc.find(id).unwrap().no_render);
+        // setting what is already so records nothing
+        let before = ed.revision;
+        ed.set_render(id, true);
+        assert_eq!(ed.revision, before);
     }
 
     #[test]

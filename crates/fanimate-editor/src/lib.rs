@@ -19,13 +19,16 @@ mod templates;
 
 pub use action::{Action, Preset, Sample, Tool, ToolGroup, Workspace, search, tool_groups_for};
 pub use axis_lock::{Axis, AxisLock};
+pub use editor::VideoFile;
 pub use editor::{
-    AlignTo, AnimatorProp, BoneRef, CaptionImport, ConvertTo, DrawStyle, Editor, Focus, Handle, HandleMods,
-    Loss, MouthCue, Outcome, PAUSE_TO_EDIT, Placement, PointRef, PropValue, RadiusTarget, SOUND_EXTENSIONS,
-    SelectMode, SelectionFrame, ShapeBuilderState, SoundInfo, StatusKind, TxError, parse_rhubarb,
-    path_from_svg, sound_info, sound_to_wav,
+    AlignTo, AnimatorProp, BonePart, BoneRef, CaptionImport, ConvertTo, DrawStyle, Editor, Focus, Handle,
+    HandleMods, Loss, MouthCue, Outcome, PAUSE_TO_EDIT, Placement, PointRef, PropValue, RadiusTarget,
+    SOUND_EXTENSIONS, SelectMode, SelectionFrame, ShapeBuilderState, SoundInfo, StatusKind, TxError,
+    parse_rhubarb, path_from_svg, sound_info, sound_to_wav,
 };
+pub use editor::{CameraKey, CameraMove, PresetReport, RunSettings, WalkSettings};
 pub use editor::{Clipboards, KeyRef, KeySelect, KeyTarget};
+pub use editor::{MAX_SEQUENCE_BYTES, MAX_SEQUENCE_PICTURES, SequencePicture, numbered};
 pub use history::History;
 pub mod pose_library;
 pub use keymap::{Chord, Keymap, KeymapKind};

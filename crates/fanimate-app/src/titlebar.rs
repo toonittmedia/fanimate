@@ -311,9 +311,9 @@ fn assistant_chip(ui: &mut egui::Ui, shell: &mut Shell) {
     let p = shell.palette;
     let chord = shell.keymap.shortcut_text(fanimate_editor::Action::AskAssistant);
     let label = if chord.is_empty() {
-        "Ask".to_owned()
+        "Assistant".to_owned()
     } else {
-        format!("Ask   {chord}")
+        format!("Assistant   {chord}")
     };
     let galley = ui
         .painter()
@@ -339,7 +339,8 @@ fn assistant_chip(ui: &mut egui::Ui, shell: &mut Shell) {
         galley,
         p.text,
     );
-    let response = response.on_hover_text("Ask the Assistant");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Open the Assistant"));
+    let response = response.on_hover_text("Open the Assistant");
     if response.clicked() {
         shell.pending.push(fanimate_editor::Action::AskAssistant);
     }

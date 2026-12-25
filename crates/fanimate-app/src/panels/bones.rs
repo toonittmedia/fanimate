@@ -597,6 +597,7 @@ fn bone_editor(ui: &mut egui::Ui, shell: &mut Shell, b: BoneRef) {
             let r = ui.add(
                 egui::DragValue::new(&mut edited.length)
                     .range(0.5..=100_000.0)
+                    .max_decimals(1)
                     .speed(0.5),
             );
             if r.changed() {
@@ -627,6 +628,7 @@ fn bone_editor(ui: &mut egui::Ui, shell: &mut Shell, b: BoneRef) {
                         egui::DragValue::new(&mut a)
                             .range(-360.0..=z)
                             .suffix("°")
+                            .max_decimals(1)
                             .speed(0.5),
                     );
                     ui.label("to");
@@ -634,6 +636,7 @@ fn bone_editor(ui: &mut egui::Ui, shell: &mut Shell, b: BoneRef) {
                         egui::DragValue::new(&mut z)
                             .range(a..=360.0)
                             .suffix("°")
+                            .max_decimals(1)
                             .speed(0.5),
                     );
                     *lo = a.to_radians();
@@ -669,78 +672,221 @@ fn bone_editor(ui: &mut egui::Ui, shell: &mut Shell, b: BoneRef) {
     secondary_motion(ui, shell);
 }
 
-/// Spring settings and the button that bakes them: a tail, ear or scarf
-/// follows the bones above it, swings and settles, and the swing is written
-/// as ordinary keys the animator can then edit.
+/// The swing of a tail, ear or scarf: a preset, a few choices and the button
+/// that bakes it to ordinary keys.
 fn secondary_motion(ui: &mut egui::Ui, shell: &mut Shell) {
-    use fanimate_core::physics::SpringParams;
+    use fanimate_core::physics::SpringPreset;
+    use fanimate_editor::Action;
+    shell.editor.load_spring_setup();
+    let busy = ui.input(|i| i.pointer.any_down());
+    let stale = shell.editor.selected_swing_out_of_date(busy);
+    let baked = shell.editor.selected_swing().is_some();
     heading(ui, shell, "Secondary motion");
     ui.label(
-        egui::RichText::new(
-            "Makes the bone and those below it follow their keys on a spring, thrown about by the bones above. The result is baked to keys.",
-        )
-        .color(shell.palette.text_muted),
+        egui::RichText::new("This bone and those below it swing as the body moves.")
+            .color(shell.palette.text_muted),
     );
+    ui.horizontal_wrapped(|ui| {
+        for preset in SpringPreset::ALL {
+            let on = shell.editor.spring == preset.params();
+            if ui.selectable_label(on, preset.name()).clicked() {
+                shell.editor.spring = preset.params();
+            }
+        }
+    });
+    egui::CollapsingHeader::new("Fine-tune")
+        .id_salt("spring-fine")
+        .show(ui, |ui| spring_values(ui, shell));
+    ui.checkbox(&mut shell.editor.spring_extra.cycle, "Loop")
+        .on_hover_text("The end of the swing joins its start, for walks");
+    let height = shell.editor.doc.height;
+    ui.horizontal(|ui| {
+        let mut on = shell.editor.spring_extra.floor.is_some();
+        if ui
+            .checkbox(&mut on, "Floor")
+            .on_hover_text("The swing stops at this height on the canvas")
+            .changed()
+        {
+            shell.editor.spring_extra.floor = on.then_some((height * 0.9).round());
+        }
+        if let Some(floor) = &mut shell.editor.spring_extra.floor {
+            ui.add(egui::DragValue::new(floor).speed(1.0));
+        }
+    });
+    keep_out_of(ui, shell);
+    if stale {
+        ui.label(
+            egui::RichText::new("The motion has changed since this was baked.").color(shell.palette.keyframe),
+        );
+    }
+    ui.horizontal_wrapped(|ui| {
+        let label = if baked {
+            "Bake Again"
+        } else {
+            Action::BakeSpring.label()
+        };
+        if ui
+            .add_enabled(shell.editor.can_run(Action::BakeSpring), egui::Button::new(label))
+            .on_hover_text("Writes the swing as keys over the whole animation")
+            .clicked()
+        {
+            shell.pending.push(Action::BakeSpring);
+        }
+        if baked
+            && ui
+                .add_enabled(
+                    shell.editor.can_run(Action::RemoveSpring),
+                    egui::Button::new("Remove"),
+                )
+                .on_hover_text("Brings back the keys from before the bake")
+                .clicked()
+        {
+            shell.pending.push(Action::RemoveSpring);
+        }
+    });
+}
+
+fn spring_values(ui: &mut egui::Ui, shell: &mut Shell) {
+    use fanimate_core::physics::SpringParams;
     let mut spring = shell.editor.spring;
+    let value = |ui: &mut egui::Ui, name: &str, v: &mut f32, range: (f32, f32), speed: f64, tip: &str| {
+        ui.label(name);
+        ui.add(egui::DragValue::new(v).range(range.0..=range.1).speed(speed))
+            .on_hover_text(tip);
+        ui.end_row();
+    };
     egui::Grid::new("spring-settings")
         .num_columns(2)
         .spacing([8.0, 6.0])
         .show(ui, |ui| {
-            ui.label("Stiffness");
-            ui.add(
-                egui::DragValue::new(&mut spring.stiffness)
-                    .range(SpringParams::STIFFNESS_RANGE.0..=SpringParams::STIFFNESS_RANGE.1)
-                    .speed(1.0),
-            )
-            .on_hover_text(
-                "How hard the bone is pulled back to its key. 100 is a loose tail, 1000 a stiff one",
+            let s = &mut spring;
+            value(
+                ui,
+                "Stiffness",
+                &mut s.stiffness,
+                SpringParams::STIFFNESS_RANGE,
+                1.0,
+                "How hard it is pulled back to its pose",
             );
-            ui.end_row();
-            ui.label("Damping");
-            ui.add(
-                egui::DragValue::new(&mut spring.damping)
-                    .range(SpringParams::DAMPING_RANGE.0..=SpringParams::DAMPING_RANGE.1)
-                    .speed(0.1),
-            )
-            .on_hover_text(
-                "How fast the swing dies away. Twice the square root of the stiffness stops it overshooting",
+            value(
+                ui,
+                "Damping",
+                &mut s.damping,
+                SpringParams::DAMPING_RANGE,
+                0.1,
+                "How fast the swing dies away",
             );
-            ui.end_row();
-            ui.label("Inertia");
-            ui.add(
-                egui::DragValue::new(&mut spring.inertia)
-                    .range(SpringParams::INERTIA_RANGE.0..=SpringParams::INERTIA_RANGE.1)
-                    .speed(0.02),
-            )
-            .on_hover_text("How much the turning of the bones above throws it. 0 is none, 1 a free weight");
-            ui.end_row();
-            ui.label("Gravity");
-            ui.add(
-                egui::DragValue::new(&mut spring.gravity)
-                    .range(SpringParams::GRAVITY_RANGE.0..=SpringParams::GRAVITY_RANGE.1)
-                    .speed(0.2),
-            )
-            .on_hover_text(
-                "How hard gravity pulls the bone down the canvas. 0 is none; 10 droops a loose tail gently",
+            value(
+                ui,
+                "Turning",
+                &mut s.inertia,
+                SpringParams::INERTIA_RANGE,
+                0.02,
+                "How much turning bones above throw it",
             );
-            ui.end_row();
-            ui.label("Wind");
-            ui.add(
-                egui::DragValue::new(&mut spring.wind)
-                    .range(SpringParams::WIND_RANGE.0..=SpringParams::WIND_RANGE.1)
-                    .speed(0.2),
-            )
-            .on_hover_text("How hard a steady wind blows the bone to the right. Negative blows left");
-            ui.end_row();
+            value(
+                ui,
+                "Movement",
+                &mut s.movement,
+                SpringParams::MOVEMENT_RANGE,
+                0.02,
+                "How much bouncing and travel throw it",
+            );
+            value(
+                ui,
+                "Gravity",
+                &mut s.gravity,
+                SpringParams::GRAVITY_RANGE,
+                0.2,
+                "How hard it is pulled down",
+            );
+            value(
+                ui,
+                "Wind",
+                &mut s.wind,
+                SpringParams::WIND_RANGE,
+                0.2,
+                "Blows to the right. Negative blows left",
+            );
         });
     shell.editor.spring = spring;
-    let enabled = shell.editor.can_run(fanimate_editor::Action::BakeSpring);
-    if ui
-        .add_enabled(enabled, egui::Button::new(fanimate_editor::Action::BakeSpring.label()))
-        .on_hover_text("Replaces the keys of the bone and those below it, over the whole animation. Undo brings them back")
-        .clicked()
+}
+
+/// The body parts the swing stays out of, each a bone with a thickness.
+fn keep_out_of(ui: &mut egui::Ui, shell: &mut Shell) {
+    use fanimate_core::physics::{Collider, MAX_COLLIDERS};
+    let Some(selected) = shell.editor.selected_bone() else {
+        return;
+    };
+    let swinging = shell.editor.bone_and_descendants(selected);
+    let Some(skeleton) = shell.editor.skeleton(selected.layer) else {
+        return;
+    };
+    let chosen = &shell.editor.spring_extra.colliders;
+    let names: Vec<(u32, String)> = chosen
+        .iter()
+        .map(|c| {
+            let name = skeleton.index_of(c.bone).map(|i| skeleton.bones[i].name.clone());
+            (c.bone, name.unwrap_or_else(|| "Missing bone".to_owned()))
+        })
+        .collect();
+    let others: Vec<(u32, String, f32)> = skeleton
+        .bones
+        .iter()
+        .enumerate()
+        .filter(|(i, b)| !swinging.contains(i) && !chosen.iter().any(|c| c.bone == b.id))
+        .map(|(_, b)| (b.id, b.name.clone(), (b.length * 0.25).round().max(4.0)))
+        .collect();
+    if !names.is_empty() {
+        ui.label("Keep out of");
+    }
+    let mut remove = None;
+    for (n, (collider, (_, name))) in shell
+        .editor
+        .spring_extra
+        .colliders
+        .iter_mut()
+        .zip(&names)
+        .enumerate()
     {
-        shell.pending.push(fanimate_editor::Action::BakeSpring);
+        ui.horizontal(|ui| {
+            ui.label(name);
+            ui.add(
+                egui::DragValue::new(&mut collider.radius)
+                    .range(0.0..=10_000.0)
+                    .speed(0.5),
+            )
+            .on_hover_text("How thick the body is around this bone");
+            if ui.small_button("Remove").clicked() {
+                remove = Some(n);
+            }
+        });
+    }
+    if let Some(n) = remove {
+        shell.editor.spring_extra.colliders.remove(n);
+    }
+    if !others.is_empty() && names.len() < MAX_COLLIDERS {
+        ui.menu_button(
+            if names.is_empty() {
+                "Keep out of…"
+            } else {
+                "Add part…"
+            },
+            |ui| {
+                for (bone, name, radius) in others {
+                    if ui.button(name).clicked() {
+                        shell
+                            .editor
+                            .spring_extra
+                            .colliders
+                            .push(Collider { bone, radius });
+                        ui.close();
+                    }
+                }
+            },
+        )
+        .response
+        .on_hover_text("Stop the swing passing through part of the body");
     }
 }
 

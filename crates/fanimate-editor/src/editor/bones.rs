@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 
 use fanimate_core::bones::{self, Skeleton};
+use fanimate_core::bones::{MAX_STRETCH, MIN_STRETCH};
 use fanimate_core::{Affine2, Bone, LayerId, LayerKind, Shape, Vec2};
 
 use super::{Editor, StatusKind, labelled};
@@ -26,19 +27,60 @@ pub(super) enum BoneDrag {
     Add { bone: BoneRef },
     /// Editing the rest pose: moving the joint, or the tip.
     Rest { bone: BoneRef, tip: bool },
-    /// Posing: the angles when the drag began, and whether only the one
-    /// bone turns (forward kinematics) or its chain follows (inverse).
+    /// Posing: the angles when the drag began and as they are now, and
+    /// whether only the one bone turns (forward kinematics) or its chain
+    /// follows (inverse).
     Pose {
         bone: BoneRef,
         start: Vec<f32>,
-        grab: Vec2,
+        angles: Vec<f32>,
+        /// The point of the bone that follows the pointer, in bone space.
+        grip: Vec2,
+        /// From the pointer to that point, so taking hold moves nothing.
+        offset: Vec2,
+        /// Where the pointer was last, in bone layer space.
+        last: Vec2,
         fk: bool,
+    },
+    /// Transform Bone: moving, turning or stretching one bone.
+    Transform {
+        bone: BoneRef,
+        part: BonePart,
+        offset: Vec2,
+        last: Vec2,
+        /// The angle gathered so far, not yet limited or snapped.
+        angle: f32,
     },
     /// Painting weights for the selected bone.
     Paint { recorded: bool },
     /// Dragging from a bone to the bone that will be its parent. Nothing
     /// changes until the pointer is let go.
     Reparent { bone: BoneRef },
+}
+
+/// Which end of a bone Transform Bone has hold of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BonePart {
+    /// The joint: moves the bone (a key on later frames).
+    Joint,
+    /// The middle: turns it.
+    Middle,
+    /// The tip: turns it and changes its length (a key on later frames).
+    Tip,
+}
+
+/// How much of a bone, from the joint, is too near the pivot to steer by.
+const PIVOT_SHARE: f32 = 0.25;
+/// A pointer closer than this to a joint gives no steady angle.
+const PIVOT_RADIUS: f32 = 1.0;
+
+/// The turn from `from` to `to` about `pivot`, the short way round.
+fn turned(pivot: Vec2, from: Vec2, to: Vec2) -> Option<f32> {
+    let (a, b) = (from - pivot, to - pivot);
+    if a.length() < PIVOT_RADIUS || b.length() < PIVOT_RADIUS {
+        return None;
+    }
+    Some(a.angle_to(b)).filter(|t| t.is_finite())
 }
 
 impl Editor {
@@ -177,6 +219,10 @@ impl Editor {
             for key in &mut bone.angle.keys {
                 key.value += turn;
             }
+            // moves are in the parent's space, which turned by the same
+            for key in &mut bone.shift.keys {
+                key.value = Vec2::from_angle(turn).rotate(key.value);
+            }
             if let Some([lo, hi]) = &mut bone.limits {
                 *lo += turn;
                 *hi += turn;
@@ -281,7 +327,11 @@ impl Editor {
         (0..skeleton.bones.len())
             .map(|i| {
                 let joint = world.transform_point2(poses[i].transform_point2(Vec2::ZERO));
-                (i, joint, world.transform_point2(skeleton.tip(&poses, i)))
+                (
+                    i,
+                    joint,
+                    world.transform_point2(skeleton.tip_at(&poses, i, self.current_frame() as f32)),
+                )
             })
             .collect()
     }
@@ -349,7 +399,9 @@ impl Editor {
         let mut poses = Vec::new();
         skeleton.pose(frame, &mut poses);
         let parent_world = parent.map_or(Affine2::IDENTITY, |p| poses[p]);
-        let origin = parent_world.inverse().transform_point2(local);
+        let mut origin = parent_world.inverse().transform_point2(local);
+        // the joint is kept in its parent's unstretched length
+        origin.x /= parent.map_or(1.0, |p| skeleton.bones[p].stretch_at(frame));
         let n = skeleton.bones.len() + 1;
         let index = skeleton.add(format!("Bone {n}"), parent, origin, 0.0, 0.0);
         let bone = BoneRef { layer, bone: index };
@@ -461,36 +513,303 @@ impl Editor {
         let Some(bone) = self.bone_at(at, tolerance) else {
             return false;
         };
+        let grab = self.to_rig(bone.layer).transform_point2(at);
+        let frame = self.current_frame() as f32;
         let Some(skeleton) = self.skeleton(bone.layer) else {
             return false;
         };
         let mut start = Vec::new();
-        skeleton.angles(self.current_frame() as f32, &mut start);
+        skeleton.angles(frame, &mut start);
+        let mut poses = Vec::new();
+        skeleton.pose_from_at(&start, frame, &mut poses);
+        let taken = &skeleton.bones[bone.bone];
+        let length = taken.length * taken.stretch_at(frame);
+        // the point taken hold of, but never one close to the joint, where a
+        // small move of the pointer would swing the bone wildly
+        let mut grip = poses[bone.bone].inverse().transform_point2(grab);
+        grip.x = grip.x.clamp(length * PIVOT_SHARE, length.max(0.0));
+        let offset = poses[bone.bone].transform_point2(grip) - grab;
+        if !grip.is_finite() || !offset.is_finite() {
+            return false;
+        }
         self.checkpoint("Pose bones");
         self.bone = Some(bone);
-        let grab = self.to_rig(bone.layer).transform_point2(at);
         self.bone_drag = Some(BoneDrag::Pose {
             bone,
+            angles: start.clone(),
             start,
-            grab,
+            grip,
+            offset,
+            last: grab,
             fk,
         });
         true
     }
 
+    // ------------------------------------------------------------------
+    // Transform Bone
+
+    /// The bone Transform Bone would take hold of at `at`, and by which part.
+    /// The selected bone wins where bones meet, so what is chosen stays chosen.
+    pub fn transform_bone_at(&self, at: Vec2, tolerance: f32) -> Option<(BoneRef, BonePart)> {
+        let layer = self.bone_layer()?;
+        let positions = self.bone_positions(layer);
+        let selected = self.selected_bone().filter(|b| {
+            b.layer == layer
+                && positions
+                    .get(b.bone)
+                    .is_some_and(|&(_, a, z)| segment_distance(at, a, z) <= tolerance)
+        });
+        let bone = selected.or_else(|| self.bone_at(at, tolerance))?;
+        let &(_, joint, tip) = positions.get(bone.bone)?;
+        // on a short bone the two ends overlap: the nearer one is meant
+        let (to_joint, to_tip) = (joint.distance(at), tip.distance(at));
+        let reach = tolerance.min(joint.distance(tip) / 3.0).max(tolerance / 2.0);
+        let part = if to_joint <= reach && to_joint <= to_tip {
+            BonePart::Joint
+        } else if to_tip <= reach {
+            BonePart::Tip
+        } else {
+            BonePart::Middle
+        };
+        Some((bone, part))
+    }
+
+    /// Whether an edit here changes the rest pose (how the rig is built)
+    /// rather than keying a pose.
+    pub fn on_rest_frame(&self) -> bool {
+        self.current_frame() <= fanimate_core::REST_FRAME && self.doc.action_edit.is_none()
+    }
+
+    /// Transform Bone, drag start at `at`: select the bone and take hold.
+    /// The joint moves it, the rest of it turns it, and the tip changes its
+    /// length too. On frame 0 that is how the rig is built; on any later
+    /// frame it keys the pose.
+    pub fn begin_transform_bone(&mut self, at: Vec2, tolerance: f32) -> bool {
+        let Some((bone, part)) = self.transform_bone_at(at, tolerance) else {
+            return false;
+        };
+        self.bone = Some(bone);
+        let Some(&(_, joint, tip)) = self.bone_positions(bone.layer).get(bone.bone) else {
+            return false;
+        };
+        let to_rig = self.to_rig(bone.layer);
+        let grab = to_rig.transform_point2(at);
+        let held = match part {
+            BonePart::Joint => joint,
+            BonePart::Tip => tip,
+            BonePart::Middle => at,
+        };
+        let offset = to_rig.transform_point2(held) - grab;
+        let angle = self.bone_angle(bone).unwrap_or(0.0);
+        if !offset.is_finite() || !angle.is_finite() {
+            return false;
+        }
+        self.checkpoint("Transform bone");
+        self.bone_drag = Some(BoneDrag::Transform {
+            bone,
+            part,
+            offset,
+            last: grab,
+            angle,
+        });
+        true
+    }
+
+    /// Continue a Transform Bone drag with the pointer at `to`. `snap` is
+    /// the angle step (degrees) when the angle is held to steps.
+    pub fn drag_transform_bone(&mut self, to: Vec2, snap: Option<f32>) {
+        let Some(BoneDrag::Transform {
+            bone,
+            part,
+            offset,
+            mut last,
+            mut angle,
+        }) = self.bone_drag.take()
+        else {
+            return;
+        };
+        let now = self.to_rig(bone.layer).transform_point2(to);
+        let held = |angle: f32| snap.map_or(angle, |step| crate::snap::snap_angle(angle, step));
+        if now.is_finite() {
+            match part {
+                BonePart::Joint => {
+                    if let Some(parent) = self.bone_parent_world(bone) {
+                        let mut to = parent.inverse().transform_point2(now + offset);
+                        to.x /= self.parent_stretch(bone);
+                        self.set_bone_origin(bone, to);
+                    }
+                    last = now;
+                }
+                BonePart::Tip => {
+                    let parent = self.bone_parent_world(bone);
+                    let joint = self
+                        .bone_positions(bone.layer)
+                        .get(bone.bone)
+                        .map(|p| self.to_rig(bone.layer).transform_point2(p.1));
+                    if let (Some(parent), Some(joint)) = (parent, joint) {
+                        let back = parent.inverse();
+                        let v = back.transform_point2(now + offset) - back.transform_point2(joint);
+                        if v.is_finite() && v.length() >= PIVOT_RADIUS {
+                            // the short way from where it was, so the angle
+                            // never comes back a whole turn away
+                            angle += Vec2::from_angle(angle).angle_to(v);
+                            self.set_bone_length(bone, v.length());
+                            self.set_bone_angle_now(bone, held(angle));
+                        }
+                    }
+                    last = now;
+                }
+                BonePart::Middle => {
+                    let joint = self
+                        .bone_positions(bone.layer)
+                        .get(bone.bone)
+                        .map(|p| self.to_rig(bone.layer).transform_point2(p.1));
+                    if let Some(turn) = joint.and_then(|j| turned(j, last, now)) {
+                        angle += turn;
+                        last = now;
+                        self.set_bone_angle_now(bone, held(angle));
+                    }
+                }
+            }
+        }
+        self.bone_drag = Some(BoneDrag::Transform {
+            bone,
+            part,
+            offset,
+            last,
+            angle,
+        });
+    }
+
+    /// The pose of the parent of `b` in bone layer space, now.
+    fn bone_parent_world(&self, b: BoneRef) -> Option<Affine2> {
+        let skeleton = self.skeleton(b.layer)?;
+        let mut poses = Vec::new();
+        skeleton.pose(self.current_frame() as f32, &mut poses);
+        (b.bone < poses.len()).then(|| poses_parent(skeleton, &poses, b.bone).unwrap_or(Affine2::IDENTITY))
+    }
+
+    /// The angle of `b` on the current frame, from its parent, in radians.
+    pub fn bone_angle(&self, b: BoneRef) -> Option<f32> {
+        let bone = self.bone(b)?;
+        Some(bone.clamp(bone.angle.sample(self.current_frame() as f32)))
+    }
+
+    /// How much the parent of `b` is stretched on the current frame.
+    fn parent_stretch(&self, b: BoneRef) -> f32 {
+        let frame = self.current_frame() as f32;
+        self.skeleton(b.layer)
+            .and_then(|s| Some(s.bones.get(s.bones.get(b.bone)?.parent?)?.stretch_at(frame)))
+            .unwrap_or(1.0)
+    }
+
+    /// Where the joint of `b` is on the current frame, from its parent.
+    pub fn bone_place(&self, b: BoneRef) -> Option<Vec2> {
+        let bone = self.bone(b)?;
+        Some(bone.origin + bone.shift_at(self.current_frame() as f32))
+    }
+
+    /// How long `b` is on the current frame.
+    pub fn bone_length(&self, b: BoneRef) -> Option<f32> {
+        let bone = self.bone(b)?;
+        Some(bone.length * bone.stretch_at(self.current_frame() as f32))
+    }
+
+    /// Put the joint of `b` at `place`, measured from its parent: where it is
+    /// built on frame 0, a movement key on any later frame. Does not
+    /// checkpoint.
+    pub fn set_bone_origin(&mut self, b: BoneRef, place: Vec2) {
+        let Some(now) = self.bone_place(b) else {
+            return;
+        };
+        if !place.is_finite() || place.distance(now) <= 1e-4 {
+            return;
+        }
+        let rest = self.on_rest_frame();
+        let frame = self.current_frame();
+        let keying = self.keying();
+        self.edit_bone(b, |bone| {
+            if rest {
+                bone.origin = place - bone.shift_at(frame as f32);
+            } else if frame > keying.base {
+                bone.shift.write(frame, place - bone.origin, keying);
+            } else {
+                // movement without keys is always none
+                bone.shift.set_key(frame, place - bone.origin, keying.interp);
+            }
+        });
+    }
+
+    /// Make `b` `length` long: its built length on frame 0, a stretch key on
+    /// any later frame. Does not checkpoint.
+    pub fn set_bone_length(&mut self, b: BoneRef, length: f32) {
+        let Some(now) = self.bone_length(b) else {
+            return;
+        };
+        if !length.is_finite() || length < PIVOT_RADIUS || (length - now).abs() <= 1e-4 {
+            return;
+        }
+        let rest = self.on_rest_frame();
+        let frame = self.current_frame();
+        let keying = self.keying();
+        self.edit_bone(b, |bone| {
+            if rest {
+                bone.length = length / bone.stretch_at(frame as f32);
+                return;
+            }
+            // a bone built with no length has nothing to stretch
+            if bone.length < 1e-4 {
+                return;
+            }
+            let by = (length / bone.length).clamp(MIN_STRETCH, MAX_STRETCH);
+            if frame > keying.base {
+                bone.stretch.write(frame, by, keying);
+            } else {
+                bone.stretch.set_key(frame, by, keying.interp);
+            }
+        });
+    }
+
+    /// Turn `b` to `angle` from its parent, within its limits: the rest angle
+    /// on frame 0, a key on any later frame. Does not checkpoint.
+    pub fn set_bone_angle_now(&mut self, b: BoneRef, angle: f32) {
+        if !angle.is_finite() {
+            return;
+        }
+        let rest = self.on_rest_frame();
+        let frame = self.current_frame();
+        let keying = self.keying();
+        self.edit_bone(b, |bone| {
+            if rest {
+                refit(bone, angle, frame);
+            } else {
+                bone.angle.write(frame, bone.clamp(angle), keying);
+            }
+        });
+    }
+
     /// Continue the bone gesture with the pointer at `to` (document space).
     pub fn drag_bone(&mut self, to: Vec2) {
-        let Some(drag) = self.bone_drag.take() else { return };
-        match &drag {
+        if matches!(self.bone_drag, Some(BoneDrag::Transform { .. })) {
+            return self.drag_transform_bone(to, None);
+        }
+        let Some(mut drag) = self.bone_drag.take() else {
+            return;
+        };
+        match &mut drag {
             BoneDrag::Add { bone } | BoneDrag::Rest { bone, tip: true } => self.set_tip(*bone, to),
             BoneDrag::Rest { bone, tip: false } => self.set_joint(*bone, to),
             BoneDrag::Pose {
                 bone,
                 start,
-                grab,
+                angles,
+                grip,
+                offset,
+                last,
                 fk,
-            } => self.pose(*bone, start, *grab, to, *fk),
-            BoneDrag::Paint { .. } | BoneDrag::Reparent { .. } => {}
+            } => self.pose(*bone, start, angles, *grip, *offset, last, to, *fk),
+            BoneDrag::Transform { .. } | BoneDrag::Paint { .. } | BoneDrag::Reparent { .. } => {}
         }
         self.bone_drag = Some(drag);
     }
@@ -537,13 +856,15 @@ impl Editor {
         }
         // in the bone's parent space, where its origin and angle are
         let parent = poses_parent(skeleton, &poses, b.bone).unwrap_or(Affine2::IDENTITY);
-        let v = parent.inverse().transform_point2(local) - skeleton.bones[b.bone].origin;
+        let back = parent.inverse();
+        let v =
+            back.transform_point2(local) - back.transform_point2(poses[b.bone].transform_point2(Vec2::ZERO));
         if !v.is_finite() || v.length() < 1e-4 {
             return;
         }
         let bone = &mut skeleton.bones[b.bone];
-        bone.length = v.length();
-        bone.angle.base = bone.clamp(v.to_angle());
+        bone.length = v.length() / bone.stretch_at(frame);
+        refit(bone, v.to_angle(), frame as i32);
         self.dirty = true;
     }
 
@@ -556,35 +877,63 @@ impl Editor {
         let mut poses = Vec::new();
         skeleton.pose(frame, &mut poses);
         let parent = poses_parent(skeleton, &poses, b.bone).unwrap_or(Affine2::IDENTITY);
-        let origin = parent.inverse().transform_point2(local);
+        let mut origin = parent.inverse().transform_point2(local);
+        let above = skeleton.bones.get(b.bone).and_then(|bone| bone.parent);
+        origin.x /= above.map_or(1.0, |p| skeleton.bones[p].stretch_at(frame));
         if origin.is_finite() {
+            origin -= skeleton.bones[b.bone].shift_at(frame);
             skeleton.bones[b.bone].origin = origin;
             self.dirty = true;
         }
     }
 
-    fn pose(&mut self, b: BoneRef, start: &[f32], grab: Vec2, to: Vec2, fk: bool) {
+    /// One step of posing. It carries on from the pose of the step before, so
+    /// the limb does not jump between two answers as the pointer moves.
+    #[allow(clippy::too_many_arguments)]
+    fn pose(
+        &mut self,
+        b: BoneRef,
+        start: &[f32],
+        angles: &mut [f32],
+        grip: Vec2,
+        offset: Vec2,
+        last: &mut Vec2,
+        to: Vec2,
+        fk: bool,
+    ) {
         let local = self.to_rig(b.layer).transform_point2(to);
+        if !local.is_finite() {
+            return;
+        }
         let frame = self.current_frame();
-        let interp = self.key_interp;
+        let keying = self.keying();
         let Some(skeleton) = self.skeleton_mut(b.layer) else {
             return;
         };
-        let mut angles = start.to_vec();
         if fk {
             let mut poses = Vec::new();
-            skeleton.pose_from(start, &mut poses);
+            skeleton.pose_from_at(start, frame as f32, &mut poses);
             let joint = poses[b.bone].transform_point2(Vec2::ZERO);
-            let turn = (grab - joint).angle_to(local - joint);
-            if turn.is_finite() {
-                angles[b.bone] = skeleton.bones[b.bone].clamp(start[b.bone] + turn);
+            if let Some(turn) = turned(joint, *last, local) {
+                // gathered unlimited, so coming back off a limit is exact
+                angles[b.bone] += turn;
+                *last = local;
             }
         } else {
-            skeleton.solve_ik(&mut angles, b.bone, local);
+            skeleton.solve_ik_at(angles, frame as f32, b.bone, grip, local + offset);
+            *last = local;
         }
         for (i, bone) in skeleton.bones.iter_mut().enumerate() {
-            if (angles[i] - start[i]).abs() > 1e-6 || bone.angle.keys.iter().any(|k| k.frame == frame) {
-                bone.angle.set_key(frame, angles[i], interp);
+            let angle = bone.clamp(angles[i]);
+            if (angle - start[i]).abs() <= 1e-6 && !bone.angle.keys.iter().any(|k| k.frame == frame) {
+                continue;
+            }
+            if frame > keying.base {
+                // seeds a key on frame 0, so the earlier frames stay put
+                bone.angle.write(frame, angle, keying);
+            } else {
+                // never the rest angle: bound artwork is measured from it
+                bone.angle.set_key(frame, angle, keying.interp);
             }
         }
         self.dirty = true;
@@ -613,6 +962,52 @@ impl Editor {
         self.remove_bone(b);
         self.set_status(StatusKind::Info, format!("Deleted bone \"{name}\""));
         true
+    }
+
+    /// Delete bone `b`, as one undo step: its children join its parent and
+    /// artwork bound to it is released.
+    pub fn delete_bone(&mut self, b: BoneRef) {
+        if self.bone(b).is_none() {
+            return;
+        }
+        self.checkpoint("Delete bone");
+        // the indices after it change, so no selection is kept
+        self.bone = None;
+        self.remove_bone(b);
+    }
+
+    /// Put the tip of bone `b` at `target` (the rig's space) on `frame` by
+    /// inverse kinematics, as dragging it does: the chain stops at a pinned
+    /// or branching bone and limits hold. Every bone of the chain is keyed by
+    /// the keying rule (on the first frame with a key, never the rest angle,
+    /// which bound artwork is measured from). Returns where the tip got to
+    /// and the chain's angles. Does not checkpoint.
+    pub fn reach_bone(&mut self, b: BoneRef, target: Vec2, frame: i32) -> Option<(Vec2, Vec<(usize, f32)>)> {
+        let keying = self.keying();
+        let at = frame as f32;
+        let skeleton = self.skeleton_mut(b.layer)?;
+        let bone = skeleton.bones.get(b.bone)?;
+        let grip = Vec2::new(bone.length * bone.stretch_at(at), 0.0);
+        let mut angles = Vec::new();
+        skeleton.angles(at, &mut angles);
+        // a second go gets closer when the first had far to travel
+        for _ in 0..2 {
+            skeleton.solve_ik_at(&mut angles, at, b.bone, grip, target);
+        }
+        let turned: Vec<(usize, f32)> = skeleton.chain(b.bone).iter().map(|&i| (i, angles[i])).collect();
+        for &(i, angle) in &turned {
+            let channel = &mut skeleton.bones[i].angle;
+            if frame > keying.base {
+                channel.write(frame, angle, keying);
+            } else {
+                channel.set_key(frame, angle, keying.interp);
+            }
+        }
+        let mut poses = Vec::new();
+        skeleton.pose_from_at(&angles, at, &mut poses);
+        let tip = skeleton.tip_at(&poses, b.bone, at);
+        self.dirty = true;
+        Some((tip, turned))
     }
 
     // ------------------------------------------------------------------
@@ -712,7 +1107,8 @@ impl Editor {
         let (mut pose, mut rest) = (Vec::new(), Vec::new());
         skeleton.pose(frame, &mut pose);
         skeleton.rest_pose(&mut rest);
-        let skin = pose[bone.bone] * rest[bone.bone].inverse();
+        let stretch = skeleton.bones[bone.bone].stretch_at(frame);
+        let skin = Skeleton::skin(pose[bone.bone], rest[bone.bone], stretch);
         let moves: Vec<(LayerId, Vec<usize>, Affine2)> = targets
             .into_iter()
             .map(|(id, rig, shapes)| {
@@ -1096,6 +1492,24 @@ fn renumber_shape(s: &mut Shape, map: &[Option<usize>]) {
     }
 }
 
+/// Turn a bone's rest pose so it shows `angle` on `frame`. Its keys and
+/// limits turn with it, so bound artwork does not move and the animation
+/// still does what it did, also when the bone shows a key and not the rest.
+fn refit(bone: &mut Bone, angle: f32, frame: i32) {
+    let turn = angle - bone.clamp(bone.angle.sample(frame as f32));
+    if !turn.is_finite() {
+        return;
+    }
+    bone.angle.base += turn;
+    for key in &mut bone.angle.keys {
+        key.value += turn;
+    }
+    if let Some([lo, hi]) = &mut bone.limits {
+        *lo += turn;
+        *hi += turn;
+    }
+}
+
 /// Whether putting the bones in `order` (`order[new] = old`) keeps every
 /// bone after its parent.
 fn parents_first(skeleton: &Skeleton, order: &[usize]) -> bool {
@@ -1153,7 +1567,7 @@ fn renumber_bones(layer: &mut fanimate_core::Layer, map: &[Option<usize>]) {
                 }
             }
             // a nested bone layer's shapes refer to its own bones
-            LayerKind::Bone { .. } | LayerKind::Audio(_) | LayerKind::Text(_) => {}
+            LayerKind::Bone { .. } | LayerKind::Audio(_) | LayerKind::Text(_) | LayerKind::Video(_) => {}
             LayerKind::Group { children } | LayerKind::Switch { children, .. } => {
                 children.iter_mut().for_each(|c| go(c, map))
             }
@@ -1245,7 +1659,7 @@ mod tests {
         let (mut ed, rig, _) = rig();
         ed.tool = Tool::ManipulateBones;
         ed.go_to(10);
-        assert!(ed.begin_pose(Vec2::new(190.0, 100.0), 3.0, false));
+        assert!(ed.begin_pose(Vec2::new(200.0, 100.0), 3.0, false));
         ed.drag_bone(Vec2::new(150.0, 160.0));
         ed.end_bone_drag();
         let pos = ed.bone_positions(rig);
@@ -1263,6 +1677,203 @@ mod tests {
         let s = skeleton(&ed, rig);
         assert!(s.bones[0].angle.keys.is_empty());
         assert!(!s.bones[1].angle.keys.is_empty());
+    }
+
+    fn tip(ed: &Editor, rig: LayerId, bone: usize) -> Vec2 {
+        ed.bone_positions(rig)[bone].2
+    }
+
+    #[test]
+    fn taking_hold_of_a_bone_moves_nothing() {
+        let (mut ed, rig, _) = rig();
+        ed.tool = Tool::ManipulateBones;
+        ed.go_to(10);
+        for fk in [false, true] {
+            // by its middle, a little off the line
+            let at = Vec2::new(175.0, 102.0);
+            assert!(ed.begin_pose(at, 3.0, fk));
+            ed.drag_bone(at);
+            assert!(tip(&ed, rig, 1).distance(Vec2::new(200.0, 100.0)) < 0.05);
+            // and a small move of the pointer is a small move of the bone
+            ed.drag_bone(at + Vec2::new(0.0, 2.0));
+            assert!(tip(&ed, rig, 1).distance(Vec2::new(200.0, 100.0)) < 6.0);
+            ed.end_bone_drag();
+            ed.run(Action::Undo);
+        }
+    }
+
+    #[test]
+    fn posing_a_later_frame_leaves_the_earlier_ones() {
+        let (mut ed, rig, _) = rig();
+        ed.tool = Tool::ManipulateBones;
+        ed.go_to(10);
+        assert!(ed.begin_pose(Vec2::new(200.0, 100.0), 3.0, false));
+        ed.drag_bone(Vec2::new(160.0, 160.0));
+        ed.end_bone_drag();
+        ed.go_to(0);
+        assert!(tip(&ed, rig, 1).distance(Vec2::new(200.0, 100.0)) < 0.05);
+    }
+
+    #[test]
+    fn a_turn_past_half_way_does_not_spin_back() {
+        let (mut ed, rig, _) = rig();
+        ed.tool = Tool::ManipulateBones;
+        ed.go_to(10);
+        assert!(ed.begin_pose(Vec2::new(200.0, 100.0), 3.0, true));
+        // round the joint at (150, 100), past straight back
+        for degrees in [60.0_f32, 120.0, 170.0, 200.0, 250.0] {
+            let v = Vec2::from_angle(degrees.to_radians()) * 50.0;
+            ed.drag_bone(Vec2::new(150.0, 100.0) + v);
+        }
+        ed.end_bone_drag();
+        let angle = ed.bone_angle(BoneRef { layer: rig, bone: 1 }).unwrap();
+        assert!((angle - 250.0_f32.to_radians()).abs() < 1e-3, "{angle}");
+    }
+
+    #[test]
+    fn transform_bone_moves_turns_and_stretches_on_frame_0() {
+        let (mut ed, rig, _) = rig();
+        ed.tool = Tool::TransformBone;
+        let second = BoneRef { layer: rig, bone: 1 };
+        // the middle turns it and keeps its length; the first bone stays
+        assert!(ed.begin_transform_bone(Vec2::new(175.0, 100.0), 6.0));
+        ed.drag_bone(Vec2::new(150.0, 125.0));
+        ed.end_bone_drag();
+        assert!(tip(&ed, rig, 1).distance(Vec2::new(150.0, 150.0)) < 0.05);
+        assert!(tip(&ed, rig, 0).distance(Vec2::new(150.0, 100.0)) < 0.05);
+        assert!(ed.bone(second).unwrap().angle.keys.is_empty());
+        ed.run(Action::Undo);
+        // the tip, taken 2 units off, keeps that offset
+        assert!(ed.begin_transform_bone(Vec2::new(202.0, 100.0), 6.0));
+        ed.drag_bone(Vec2::new(232.0, 100.0));
+        ed.end_bone_drag();
+        assert!((ed.bone(second).unwrap().length - 80.0).abs() < 1e-3);
+        ed.run(Action::Undo);
+        // the joint moves it, with no jump
+        ed.select_bone(Some(second));
+        assert!(ed.begin_transform_bone(Vec2::new(151.0, 101.0), 6.0));
+        ed.drag_bone(Vec2::new(151.0, 121.0));
+        ed.end_bone_drag();
+        assert!(tip(&ed, rig, 1).distance(Vec2::new(200.0, 120.0)) < 0.05);
+        assert_eq!(ed.history.undo_label(), Some("Transform bone"));
+        assert!(fanimate_fnm::validate(&ed.doc).is_clean());
+    }
+
+    #[test]
+    fn refitting_a_keyed_bone_on_frame_0_leaves_the_artwork() {
+        let (mut ed, rig, art) = rig();
+        ed.selection = vec![art];
+        ed.add_drag_shape(
+            Tool::Rectangle,
+            Vec2::new(160.0, 90.0),
+            Vec2::new(190.0, 110.0),
+            false,
+            false,
+            1.0,
+        );
+        let second = BoneRef { layer: rig, bone: 1 };
+        ed.select_bone(Some(second));
+        ed.run(Action::BindToBone);
+        ed.selection = vec![rig];
+        // keys from frame 1 on, none on frame 0, as an animated walk has
+        ed.edit_bone(second, |b| {
+            b.angle.set_key(1, 0.5, fanimate_core::Interpolation::Linear);
+            b.angle.set_key(10, 1.0, fanimate_core::Interpolation::Linear);
+        });
+        let art_at = |ed: &Editor, frame: f32| {
+            let i = &evaluate(&ed.doc, frame)[0];
+            i.transform.transform_point2(i.shape.path.on_curve_points()[0])
+        };
+        let before = [art_at(&ed, 0.0), art_at(&ed, 10.0)];
+        ed.tool = Tool::TransformBone;
+        let at = tip(&ed, rig, 1);
+        assert!(ed.begin_transform_bone(at, 6.0));
+        let to = Vec2::new(150.0, 160.0);
+        ed.drag_bone(to);
+        ed.end_bone_drag();
+        assert!(tip(&ed, rig, 1).distance(to) < 0.05, "the bone follows");
+        assert!(art_at(&ed, 0.0).distance(before[0]) < 0.05);
+        assert!(art_at(&ed, 10.0).distance(before[1]) < 0.05);
+    }
+
+    #[test]
+    fn transform_bone_on_a_later_frame_keys_moves_turns_and_stretches() {
+        let (mut ed, rig, art) = rig();
+        ed.selection = vec![art];
+        ed.add_drag_shape(
+            Tool::Rectangle,
+            Vec2::new(160.0, 90.0),
+            Vec2::new(190.0, 110.0),
+            false,
+            false,
+            1.0,
+        );
+        let second = BoneRef { layer: rig, bone: 1 };
+        ed.select_bone(Some(second));
+        ed.run(Action::BindToBone);
+        ed.selection = vec![rig];
+        ed.tool = Tool::TransformBone;
+        let corner = |ed: &Editor, frame: f32| {
+            let i = &evaluate(&ed.doc, frame)[0];
+            i.transform.transform_point2(i.shape.path.on_curve_points()[0])
+        };
+        let built = corner(&ed, 0.0);
+        ed.go_to(10);
+        // the joint moves, and the bound art goes with it
+        assert!(ed.begin_transform_bone(Vec2::new(150.0, 100.0), 6.0));
+        ed.drag_bone(Vec2::new(150.0, 130.0));
+        ed.end_bone_drag();
+        let bone = ed.bone(second).unwrap().clone();
+        assert_eq!((bone.origin, bone.length), (Vec2::new(50.0, 0.0), 50.0));
+        assert_eq!(
+            bone.shift.keys.iter().map(|k| k.frame).collect::<Vec<_>>(),
+            [0, 10]
+        );
+        assert!(tip(&ed, rig, 1).distance(Vec2::new(200.0, 130.0)) < 0.05);
+        assert!(corner(&ed, 10.0).distance(built + Vec2::new(0.0, 30.0)) < 0.05);
+        assert!(corner(&ed, 0.0).distance(built) < 0.05, "frame 0 is as built");
+        // the tip stretches it, and the art stretches along the bone
+        assert!(ed.begin_transform_bone(Vec2::new(200.0, 130.0), 6.0));
+        ed.drag_bone(Vec2::new(250.0, 130.0));
+        ed.end_bone_drag();
+        let bone = ed.bone(second).unwrap().clone();
+        assert_eq!(bone.length, 50.0, "the built length stays");
+        assert!((bone.stretch.sample(10.0) - 2.0).abs() < 1e-3);
+        assert!(tip(&ed, rig, 1).distance(Vec2::new(250.0, 130.0)) < 0.05);
+        let along = Vec2::new((built.x - 150.0) * 2.0 + 150.0, built.y + 30.0);
+        assert!(corner(&ed, 10.0).distance(along) < 0.05);
+        assert!(corner(&ed, 0.0).distance(built) < 0.05);
+        assert!(fanimate_fnm::validate(&ed.doc).is_clean());
+        // one gesture, one step
+        ed.run(Action::Undo);
+        assert!(ed.bone(second).unwrap().stretch.keys.is_empty());
+        ed.run(Action::Undo);
+        assert!(!ed.bone(second).unwrap().moves());
+    }
+
+    #[test]
+    fn a_stretched_parent_carries_its_child_and_posing_uses_the_length_shown() {
+        let (mut ed, rig, _) = rig();
+        let first = BoneRef { layer: rig, bone: 0 };
+        ed.go_to(10);
+        ed.set_bone_length(first, 100.0);
+        assert!(tip(&ed, rig, 0).distance(Vec2::new(200.0, 100.0)) < 0.05);
+        assert!(tip(&ed, rig, 1).distance(Vec2::new(250.0, 100.0)) < 0.05);
+        // taking hold of the longer bone moves nothing
+        ed.tool = Tool::ManipulateBones;
+        assert!(ed.begin_pose(Vec2::new(250.0, 100.0), 3.0, false));
+        ed.drag_bone(Vec2::new(250.0, 100.0));
+        ed.end_bone_drag();
+        assert!(tip(&ed, rig, 1).distance(Vec2::new(250.0, 100.0)) < 0.05);
+        // moving the child on a later frame is measured in the parent's own length
+        ed.tool = Tool::TransformBone;
+        let second = BoneRef { layer: rig, bone: 1 };
+        ed.select_bone(Some(second));
+        assert!(ed.begin_transform_bone(Vec2::new(200.0, 100.0), 6.0));
+        ed.drag_bone(Vec2::new(220.0, 100.0));
+        ed.end_bone_drag();
+        assert!((ed.bone_place(second).unwrap().x - 60.0).abs() < 1e-3);
+        assert!(tip(&ed, rig, 1).distance(Vec2::new(270.0, 100.0)) < 0.05);
     }
 
     #[test]

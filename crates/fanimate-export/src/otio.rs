@@ -66,7 +66,7 @@ struct Sound {
 
 fn sounds(layers: &[Layer], shown: bool, out: &mut Vec<Sound>, hidden: &mut usize) {
     for l in layers {
-        let visible = shown && l.visible;
+        let visible = shown && l.visible && !l.no_render;
         match &l.kind {
             LayerKind::Audio(a) if visible => out.push(Sound {
                 name: l.name.clone(),
@@ -187,9 +187,12 @@ pub fn timeline(doc: &Document, options: &Options) -> Otio {
         }));
     }
 
+    let mut videos = 0usize;
+    doc.walk(|l| videos += usize::from(matches!(l.kind, LayerKind::Video(_))));
+    report.add_many("video layers and their sound not carried", videos);
     let mut drawn = 0usize;
     doc.walk(|l| {
-        if !matches!(l.kind, LayerKind::Audio(_)) && l.kind.children().is_none() {
+        if !matches!(l.kind, LayerKind::Audio(_) | LayerKind::Video(_)) && l.kind.children().is_none() {
             drawn += 1;
         }
     });

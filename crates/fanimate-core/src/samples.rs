@@ -191,12 +191,12 @@ pub fn benchmark(bones: usize) -> Document {
         let driver = k * bones / smart;
         let rest = skel.bones[driver].angle.base;
         let mut act = crate::actions::RigAction::new(format!("smart {k}"), Some(driver), 25);
-        act.bones.push(crate::actions::BoneKeys {
-            bone: driver,
-            angle: crate::Channel::new(rest)
+        act.bones.push(crate::actions::BoneKeys::new(
+            driver,
+            crate::Channel::new(rest)
                 .with_key(1, rest, Interpolation::Linear)
                 .with_key(25, rest + 0.6, Interpolation::Linear),
-        });
+        ));
         let mut pushed = body.path.clone();
         let point = k % 4;
         let out = pushed.on_curve_points()[point] - center;

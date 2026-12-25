@@ -15,6 +15,58 @@ fn ask(ed: &mut Editor, line: &str) -> Value {
     serde_json::from_str(&answer).expect("the answer is JSON")
 }
 
+/// A one second mono WAV of silence at 100 samples a second.
+fn wav() -> Vec<u8> {
+    let data = 200u32;
+    let mut b = b"RIFF".to_vec();
+    b.extend((36 + data).to_le_bytes());
+    b.extend(b"WAVEfmt ");
+    for v in [
+        16u32.to_le_bytes(),
+        [1, 0, 1, 0],
+        100u32.to_le_bytes(),
+        200u32.to_le_bytes(),
+        [2, 0, 16, 0],
+    ] {
+        b.extend(v);
+    }
+    b.extend(b"data");
+    b.extend(data.to_le_bytes());
+    b.resize(b.len() + data as usize, 0);
+    b
+}
+
+#[test]
+fn a_sound_is_moved_and_turned_up_as_one_step() {
+    let mut ed = editor();
+    let id = ed.import_audio("line.wav", wav()).expect("imports").0;
+    let ask_for = |ed: &mut Editor, method: &str, params: Value| {
+        ask(
+            ed,
+            &json!({"id": 1, "method": method, "params": params}).to_string(),
+        )
+    };
+    let was = ask_for(&mut ed, "audio", json!({"id": id}))["result"].clone();
+    assert_eq!(
+        (was["start"].as_i64(), was["seconds"].as_f64()),
+        (Some(0), Some(1.0))
+    );
+    let now = ask_for(
+        &mut ed,
+        "set_audio",
+        json!({"id": id, "start": 13, "volume": 9.0}),
+    )["result"]
+        .clone();
+    assert_eq!(
+        (now["start"].as_i64(), now["volume"].as_f64()),
+        (Some(13), Some(2.0))
+    );
+    assert_eq!(ask_for(&mut ed, "undo", json!({}))["result"], true);
+    assert_eq!(ask_for(&mut ed, "audio", json!({"id": id}))["result"], was);
+    let none = ask_for(&mut ed, "audio", json!({"id": 999}));
+    assert_eq!(none["error"]["data"]["code"], "not_found");
+}
+
 #[test]
 fn a_request_gets_its_id_back_with_a_result() {
     let mut ed = editor();
@@ -388,11 +440,14 @@ fn every_method_needs_a_permission_and_the_list_says_which() {
         let name = m["name"].as_str().unwrap();
         let edits = m["edits"].as_bool().unwrap();
         let needed = rpc::required(name).unwrap_or_else(|| panic!("{name} needs no permission"));
-        assert_eq!(
-            needed,
-            if edits { Permission::Edit } else { Permission::Read },
-            "{name}"
-        );
+        // the calls that reach past the project have permissions of their own
+        let expected = match name {
+            "list_assets" | "look_assets" | "place_asset" => Permission::Files,
+            "search_artwork" => Permission::Network,
+            _ if edits => Permission::Edit,
+            _ => Permission::Read,
+        };
+        assert_eq!(needed, expected, "{name}");
         assert_eq!(m["permission"], needed.as_str(), "{name}");
     }
     assert_eq!(rpc::required("save"), Some(Permission::Save));

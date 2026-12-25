@@ -31,6 +31,15 @@ pub struct Bone {
     /// Rotation relative to the parent, in radians. The channel's `base`
     /// value is the rest pose.
     pub angle: Channel<f32>,
+    /// How far the joint is moved from `origin`, in the parent's space. Keys
+    /// only: the base is always zero. A project using it requires
+    /// `bone-motion@1`.
+    #[serde(default = "no_shift", skip_serializing_if = "is_no_shift")]
+    pub shift: Channel<Vec2>,
+    /// What `length` is multiplied by. Keys only: the base is always one.
+    /// Artwork bound to the bone stretches with it along the bone.
+    #[serde(default = "no_stretch", skip_serializing_if = "is_no_stretch")]
+    pub stretch: Channel<f32>,
     /// Lowest and highest angle the bone may turn to, relative to its
     /// parent, in radians. Kinematics never take it outside them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,6 +62,29 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+/// The unmoved `Bone::shift`.
+pub fn no_shift() -> Channel<Vec2> {
+    Channel::new(Vec2::ZERO)
+}
+
+/// The unstretched `Bone::stretch`.
+pub fn no_stretch() -> Channel<f32> {
+    Channel::new(1.0)
+}
+
+fn is_no_shift(c: &Channel<Vec2>) -> bool {
+    *c == no_shift()
+}
+
+fn is_no_stretch(c: &Channel<f32>) -> bool {
+    *c == no_stretch()
+}
+
+/// The least a stretched bone keeps of its length.
+pub const MIN_STRETCH: f32 = 0.01;
+/// The most a bone is stretched.
+pub const MAX_STRETCH: f32 = 100.0;
+
 /// The highest bone id a sound skeleton holds, leaving room above it.
 pub const MAX_BONE_ID: u32 = 1 << 30;
 
@@ -71,9 +103,39 @@ impl Bone {
             origin,
             length,
             angle: Channel::new(angle),
+            shift: no_shift(),
+            stretch: no_stretch(),
             limits: None,
             pinned: false,
             strength: None,
+        }
+    }
+
+    /// Whether the bone moves or stretches over time.
+    pub fn moves(&self) -> bool {
+        !self.shift.keys.is_empty() || !self.stretch.keys.is_empty()
+    }
+
+    /// How far the joint is moved on `frame`.
+    pub fn shift_at(&self, frame: f32) -> Vec2 {
+        if self.shift.keys.is_empty() {
+            return Vec2::ZERO;
+        }
+        Some(self.shift.sample(frame))
+            .filter(|v| v.is_finite())
+            .unwrap_or(Vec2::ZERO)
+    }
+
+    /// What the length is multiplied by on `frame`.
+    pub fn stretch_at(&self, frame: f32) -> f32 {
+        if self.stretch.keys.is_empty() {
+            return 1.0;
+        }
+        let s = self.stretch.sample(frame);
+        if s.is_finite() {
+            s.clamp(MIN_STRETCH, MAX_STRETCH)
+        } else {
+            1.0
         }
     }
 
@@ -111,6 +173,11 @@ pub struct Skeleton {
     /// A project that has any requires `controllers@1`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controllers: Vec<crate::actions::Controller>,
+    /// How the baked swings were made, to bake them again (see
+    /// [`crate::physics::SpringBake`]). The keys are ordinary keys, so a
+    /// reader that knows nothing of this plays them the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub springs: Vec<crate::physics::SpringBake>,
 }
 
 impl Skeleton {
@@ -216,6 +283,10 @@ impl Skeleton {
                 for k in &mut bone.angle.keys {
                     k.value += shift;
                 }
+                // moves are in the parent's space, which turned by the same
+                for k in &mut bone.shift.keys {
+                    k.value = Vec2::from_angle(shift).rotate(k.value);
+                }
                 if let Some(l) = &mut bone.limits {
                     *l = [l[0] + shift, l[1] + shift];
                 }
@@ -242,13 +313,91 @@ impl Skeleton {
         out.extend(self.bones.iter().map(|b| b.clamp(b.angle.sample(frame))));
     }
 
+    /// Every bone's move and stretch on `frame`.
+    pub fn placing(&self, frame: f32, out: &mut Placing) {
+        out.clear();
+        for b in &self.bones {
+            out.shift.push(b.shift_at(frame));
+            out.stretch.push(b.stretch_at(frame));
+        }
+    }
+
+    /// World transforms for the given angles, with bones moved and stretched
+    /// as `placing` says. A stretched parent carries its children's joints
+    /// along; no bone's space is scaled, see [`skin`](Self::skin).
+    pub fn pose_placed(&self, angles: &[f32], placing: &Placing, out: &mut Vec<Affine2>) {
+        out.clear();
+        out.reserve(self.bones.len());
+        for (i, bone) in self.bones.iter().enumerate() {
+            let mut origin = bone.origin + placing.shift.get(i).copied().unwrap_or(Vec2::ZERO);
+            origin.x *= bone
+                .parent
+                .and_then(|p| placing.stretch.get(p))
+                .copied()
+                .unwrap_or(1.0);
+            let angle = angles.get(i).copied().unwrap_or(bone.angle.base);
+            self.push_pose(out, bone, Affine2::from_angle_translation(angle, origin));
+        }
+    }
+
+    /// [`pose_placed`](Self::pose_placed) with the moves and stretches of
+    /// `frame`, without a buffer for them.
+    pub fn pose_from_at(&self, angles: &[f32], frame: f32, out: &mut Vec<Affine2>) {
+        out.clear();
+        out.reserve(self.bones.len());
+        for (i, bone) in self.bones.iter().enumerate() {
+            let angle = angles.get(i).copied().unwrap_or(bone.angle.base);
+            let local = self.placed_local(i, angle, frame);
+            self.push_pose(out, bone, local);
+        }
+    }
+
+    /// Bone `i`'s transform in its parent's space, moved as on `frame`.
+    fn placed_local(&self, i: usize, angle: f32, frame: f32) -> Affine2 {
+        let bone = &self.bones[i];
+        let mut origin = bone.origin + bone.shift_at(frame);
+        if let Some(p) = bone.parent.and_then(|p| self.bones.get(p)) {
+            origin.x *= p.stretch_at(frame);
+        }
+        Affine2::from_angle_translation(angle, origin)
+    }
+
+    fn push_pose(&self, out: &mut Vec<Affine2>, bone: &Bone, local: Affine2) {
+        // Parents precede children (enforced by `add`, checked by the
+        // validator), so the parent's world transform is already known.
+        // A bad parent index is treated as a root rather than panicking.
+        let world = match bone.parent.and_then(|p| out.get(p)) {
+            Some(parent) => *parent * local,
+            None => local,
+        };
+        out.push(world);
+    }
+
+    /// What carries artwork bound to a bone from the rest pose to a pose:
+    /// stretched along the bone, then turned and moved.
+    pub fn skin(pose: Affine2, rest: Affine2, stretch: f32) -> Affine2 {
+        if stretch == 1.0 {
+            pose * rest.inverse()
+        } else {
+            pose * Affine2::from_scale(Vec2::new(stretch, 1.0)) * rest.inverse()
+        }
+    }
+
+    /// Where a bone's tip is on `frame`, given that frame's transforms.
+    pub fn tip_at(&self, poses: &[Affine2], bone: usize, frame: f32) -> Vec2 {
+        let b = &self.bones[bone];
+        poses[bone].transform_point2(Vec2::new(b.length * b.stretch_at(frame), 0.0))
+    }
+
     /// World (bone-layer space) transforms for the given angles.
     pub fn pose_from(&self, angles: &[f32], out: &mut Vec<Affine2>) {
         self.solve(out, |i, b| angles.get(i).copied().unwrap_or(b.angle.base));
     }
 
-    /// The bones a drag on `bone` moves: it and its ancestors, up to and
-    /// not including the first pinned one. Nearest first.
+    /// The bones a drag on `bone` moves, nearest first: the bone and its
+    /// ancestors, as far as the limb goes. It stops short of a pinned bone and
+    /// of a bone that others branch from (a chest with a head and two arms, a
+    /// hip with two legs), so posing a hand never turns the whole body.
     pub fn chain(&self, bone: usize) -> Vec<usize> {
         let mut out = Vec::new();
         let mut current = Some(bone);
@@ -260,38 +409,59 @@ impl Skeleton {
             if self.bones[b].pinned {
                 break;
             }
-            current = self.bones[b].parent.filter(|&p| p < b);
+            current = self.bones[b].parent.filter(|&p| p < b && !self.branches(p));
         }
         out
+    }
+
+    /// Whether more than one bone hangs from `bone`.
+    fn branches(&self, bone: usize) -> bool {
+        self.bones.iter().filter(|b| b.parent == Some(bone)).count() > 1
     }
 
     /// Inverse kinematics: turn the bones in [`chain`](Self::chain) of
     /// `bone` so its tip reaches towards `target` (bone-layer space),
     /// starting from `angles` and changing them in place. Limits hold.
-    /// Cyclic coordinate descent: stable, cheap, and moves the bones
-    /// nearest the tip most, which reads naturally for limbs.
     pub fn solve_ik(&self, angles: &mut [f32], bone: usize, target: Vec2) {
-        if bone >= self.bones.len() || !target.is_finite() || angles.len() != self.bones.len() {
+        if let Some(b) = self.bones.get(bone) {
+            self.solve_ik_at(angles, 0.0, bone, Vec2::new(b.length, 0.0), target);
+        }
+    }
+
+    /// Like [`solve_ik`](Self::solve_ik), for any point of the bone: `grip`
+    /// is in the bone's own space, so a bone taken by its middle is pulled by
+    /// its middle. Cyclic coordinate descent in small steps: each bone turns
+    /// a little at a time, so the motion is shared along the limb and the
+    /// answer stays close to the pose it started from, without flips.
+    /// Bones are moved and stretched as on `frame`.
+    pub fn solve_ik_at(&self, angles: &mut [f32], frame: f32, bone: usize, grip: Vec2, target: Vec2) {
+        /// The most one bone turns in one pass, in radians.
+        const STEP: f32 = 0.15;
+        if bone >= self.bones.len()
+            || !target.is_finite()
+            || !grip.is_finite()
+            || angles.len() != self.bones.len()
+        {
             return;
         }
         let chain = self.chain(bone);
         let mut poses = Vec::with_capacity(self.bones.len());
-        for _ in 0..24 {
+        for _ in 0..64 {
             for &j in &chain {
-                self.pose_from(angles, &mut poses);
-                let tip = self.tip(&poses, bone);
+                self.pose_from_at(angles, frame, &mut poses);
+                let held = poses[bone].transform_point2(grip);
                 let joint = poses[j].transform_point2(Vec2::ZERO);
-                let (to_tip, to_target) = (tip - joint, target - joint);
-                if to_tip.length_squared() < 1e-8 || to_target.length_squared() < 1e-8 {
+                let (to_held, to_target) = (held - joint, target - joint);
+                if to_held.length_squared() < 1e-8 || to_target.length_squared() < 1e-8 {
                     continue;
                 }
-                let turn = to_tip.angle_to(to_target);
+                let turn = to_held.angle_to(to_target);
                 if turn.is_finite() {
-                    angles[j] = self.bones[j].clamp(angles[j] + turn);
+                    angles[j] = self.bones[j].clamp(angles[j] + turn.clamp(-STEP, STEP));
                 }
             }
-            self.pose_from(angles, &mut poses);
-            if self.tip(&poses, bone).distance(target) < 0.01 {
+            self.pose_from_at(angles, frame, &mut poses);
+            if poses[bone].transform_point2(grip).distance(target) < 0.01 {
                 break;
             }
         }
@@ -303,7 +473,12 @@ impl Skeleton {
 
     /// World (bone-layer space) transform of every bone at `frame`.
     pub fn pose(&self, frame: f32, out: &mut Vec<Affine2>) {
-        self.solve(out, |_, b| b.clamp(b.angle.sample(frame)));
+        out.clear();
+        out.reserve(self.bones.len());
+        for (i, bone) in self.bones.iter().enumerate() {
+            let local = self.placed_local(i, bone.clamp(bone.angle.sample(frame)), frame);
+            self.push_pose(out, bone, local);
+        }
     }
 
     /// World transform of every bone in the rest pose.
@@ -315,21 +490,27 @@ impl Skeleton {
         out.clear();
         out.reserve(self.bones.len());
         for (i, bone) in self.bones.iter().enumerate() {
-            let local = bone.local(angle(i, bone));
-            // Parents precede children (enforced by `add`, checked by the
-            // validator), so the parent's world transform is already known.
-            // A bad parent index is treated as a root rather than panicking.
-            let world = match bone.parent.and_then(|p| out.get(p)) {
-                Some(parent) => *parent * local,
-                None => local,
-            };
-            out.push(world);
+            self.push_pose(out, bone, bone.local(angle(i, bone)));
         }
     }
 
     /// Where a bone's tip is, given world transforms from [`pose`](Self::pose).
     pub fn tip(&self, poses: &[Affine2], bone: usize) -> Vec2 {
         poses[bone].transform_point2(Vec2::new(self.bones[bone].length, 0.0))
+    }
+}
+
+/// How far each bone is moved and stretched on one frame.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Placing {
+    pub shift: Vec<Vec2>,
+    pub stretch: Vec<f32>,
+}
+
+impl Placing {
+    pub fn clear(&mut self) {
+        self.shift.clear();
+        self.stretch.clear();
     }
 }
 
@@ -474,6 +655,53 @@ mod tests {
         s.solve_ik(&mut angles, 1, Vec2::new(10.0, 10.0));
         assert_eq!(angles[0], 0.0);
         assert!(angles[1] > 1.0);
+    }
+
+    #[test]
+    fn a_drag_stops_below_a_bone_that_others_branch_from() {
+        let mut s = Skeleton::default();
+        let hip = s.add("hip", None, Vec2::ZERO, 10.0, 0.0);
+        let chest = s.add("chest", Some(hip), Vec2::new(10.0, 0.0), 10.0, 0.0);
+        s.add("head", Some(chest), Vec2::new(10.0, 0.0), 5.0, 0.0);
+        let upper = s.add("upper", Some(chest), Vec2::new(10.0, 0.0), 10.0, 1.0);
+        let lower = s.add("lower", Some(upper), Vec2::new(10.0, 0.0), 10.0, 0.0);
+        assert_eq!(s.chain(lower), [lower, upper]);
+        let mut angles: Vec<f32> = s.bones.iter().map(|b| b.angle.base).collect();
+        let before = angles.clone();
+        s.solve_ik(&mut angles, lower, Vec2::new(-30.0, 30.0));
+        assert_eq!(angles[..3], before[..3], "the body stays still");
+    }
+
+    #[test]
+    fn moved_and_stretched_bones_carry_their_children_and_their_artwork() {
+        let mut s = arm();
+        s.bones[0]
+            .shift
+            .set_key(0, Vec2::new(0.0, 5.0), Interpolation::Linear);
+        s.bones[0].stretch.set_key(0, 2.0, Interpolation::Linear);
+        let (mut poses, mut rest) = (Vec::new(), Vec::new());
+        s.pose(0.0, &mut poses);
+        s.rest_pose(&mut rest);
+        assert!(s.tip_at(&poses, 0, 0.0).abs_diff_eq(Vec2::new(20.0, 5.0), 1e-4));
+        // the child joint rides the tip, and keeps its own length
+        assert!(s.tip_at(&poses, 1, 0.0).abs_diff_eq(Vec2::new(30.0, 5.0), 1e-4));
+        // a point halfway along the parent stays halfway
+        let skin = Skeleton::skin(poses[0], rest[0], 2.0);
+        assert!(
+            skin.transform_point2(Vec2::new(5.0, 0.0))
+                .abs_diff_eq(Vec2::new(10.0, 5.0), 1e-4)
+        );
+        // a damaged value is no stretch at all
+        s.bones[0].stretch.keys[0].value = f32::NAN;
+        assert_eq!(s.bones[0].stretch_at(0.0), 1.0);
+    }
+
+    #[test]
+    fn a_bone_that_never_moves_is_written_as_before() {
+        let s = arm();
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(!text.contains("shift") && !text.contains("stretch"), "{text}");
+        assert_eq!(serde_json::from_str::<Skeleton>(&text).unwrap(), s);
     }
 
     #[test]

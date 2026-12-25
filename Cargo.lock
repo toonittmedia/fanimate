@@ -1672,6 +1672,7 @@ dependencies = [
  "fanimate-import",
  "fanimate-oscodec",
  "fanimate-render",
+ "fanimate-text",
  "hound",
  "image",
  "log",

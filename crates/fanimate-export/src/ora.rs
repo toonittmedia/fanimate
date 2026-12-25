@@ -147,7 +147,7 @@ fn collect(
     out: &mut Vec<Piece>,
     report: &mut Report,
 ) -> Result<(), String> {
-    for layer in layers {
+    for layer in layers.iter().filter(|l| !l.no_render) {
         let t = layer.transform.sample(frame);
         let here = Inherited {
             offset: parent.offset + t.position,
@@ -158,7 +158,10 @@ fn collect(
         let is_picture =
             layer.raster.is_some() || matches!(&layer.kind, LayerKind::Image(_) | LayerKind::Group { .. });
         if !is_picture {
-            report.add("layers that are not pictures left out");
+            report.add(match layer.kind {
+                LayerKind::Video(_) => "video layers left out",
+                _ => "layers that are not pictures left out",
+            });
             continue;
         }
         if !straight {

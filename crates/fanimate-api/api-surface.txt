@@ -1,9 +1,11 @@
+pub mod guides;
 pub mod permissions;
 pub mod rpc;
 pub use permissions::{MAX_MANIFEST_BYTES, Manifest, Permission, Permissions};
 pub const API_VERSION: &str = "0.1.0-unstable";
 pub const MAX_IMPORT_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_NAME_CHARS: usize = 200;
+pub const MAX_MEASURED_FRAMES: i32 = 600;
 pub enum ErrorCode {
 pub fn as_str(self) -> &'static str {
 pub struct ApiError {
@@ -20,6 +22,25 @@ pub end: i32,
 pub layers: usize,
 pub format_version: u32,
 pub api_version: &'static str,
+pub struct AudioInfo {
+pub id: u32,
+pub start: i32,
+pub volume: f32,
+pub seconds: Option<f32>,
+pub struct VideoInfo {
+pub id: u32,
+pub source: String,
+pub width: f32,
+pub height: f32,
+pub pixels: [u32; 2],
+pub fps: f32,
+pub duration: f32,
+pub trim_in: f32,
+pub trim_out: f32,
+pub start: i32,
+pub last: i32,
+pub sound: bool,
+pub volume: f32,
 pub struct LayerInfo {
 pub id: u32,
 pub name: String,
@@ -27,8 +48,10 @@ pub kind: &'static str,
 pub parent: Option<u32>,
 pub visible: bool,
 pub locked: bool,
+pub render: bool,
 pub children: usize,
 pub provenance: Option<Provenance>,
+pub credit: Option<fanimate_core::Credit>,
 pub composite: Composite,
 pub struct CompositeChange {
 pub blend: Option<Blend>,
@@ -36,11 +59,33 @@ pub mask: Option<MaskRole>,
 pub unmasked: Option<bool>,
 pub clip: Option<bool>,
 pub flatten: Option<bool>,
+pub struct MotionReport {
+pub first: i32,
+pub last: i32,
+pub ground: Option<f32>,
+pub faults: Vec<String>,
+pub notes: Vec<String>,
+pub frames: Vec<i32>,
+pub bones: Vec<BoneTrack>,
+pub struct BoneTrack {
+pub id: u32,
+pub name: String,
+pub joint: Vec<[f32; 2]>,
+pub tip: Vec<[f32; 2]>,
 pub struct BoneInfo {
 pub id: u32,
 pub name: String,
 pub parent: Option<u32>,
 pub length: f32,
+pub stretch: f32,
+pub x: f32,
+pub y: f32,
+pub tip_x: f32,
+pub tip_y: f32,
+pub rest_degrees: f32,
+pub degrees: f32,
+pub limits: Option<[f32; 2]>,
+pub pinned: bool,
 pub struct FontsInfo {
 pub bundled: Vec<String>,
 pub installed: Vec<String>,
@@ -98,6 +143,34 @@ pub radius: Option<f32>,
 pub fill: Option<String>,
 pub stroke: Option<String>,
 pub stroke_width: Option<f32>,
+pub struct ShapeInfo {
+pub index: usize,
+pub name: String,
+pub x: f32,
+pub y: f32,
+pub width: f32,
+pub height: f32,
+pub fill: Option<String>,
+pub stroke: Option<String>,
+pub stroke_width: Option<f32>,
+pub struct ShapeChange {
+pub name: Option<String>,
+pub fill: Option<String>,
+pub stroke: Option<String>,
+pub stroke_width: Option<f32>,
+pub x: Option<f32>,
+pub y: Option<f32>,
+pub width: Option<f32>,
+pub height: Option<f32>,
+pub path: Option<String>,
+pub struct ReachInfo {
+pub x: f32,
+pub y: f32,
+pub off: f32,
+pub bones: Vec<BoneTurn>,
+pub struct BoneTurn {
+pub bone: u32,
+pub degrees: f32,
 pub struct GradientSpec {
 pub kind: String,
 pub stops: Vec<GradientStopSpec>,
@@ -140,6 +213,25 @@ pub damping: Option<f32>,
 pub inertia: Option<f32>,
 pub gravity: Option<f32>,
 pub wind: Option<f32>,
+pub movement: Option<f32>,
+pub preset: Option<String>,
+pub cycle: Option<bool>,
+pub floor: Option<f32>,
+pub colliders: Option<Vec<fanimate_core::physics::Collider>>,
+pub struct SpringInfo {
+pub bones: Vec<u32>,
+pub start: i32,
+pub end: i32,
+pub cycle: bool,
+pub floor: Option<f32>,
+pub colliders: Vec<fanimate_core::physics::Collider>,
+pub stiffness: f32,
+pub damping: f32,
+pub inertia: f32,
+pub movement: f32,
+pub gravity: f32,
+pub wind: f32,
+pub out_of_date: bool,
 pub struct CaptionInfo {
 pub layer: u32,
 pub captions: usize,
@@ -157,6 +249,7 @@ pub tracking: Option<f32>,
 pub line_height: Option<f32>,
 pub width: Option<f32>,
 pub wrap: Option<bool>,
+pub color: Option<String>,
 pub struct PaletteColour {
 pub color: String,
 pub count: usize,
@@ -175,18 +268,57 @@ pub layer: u32,
 pub bones: usize,
 pub bound: usize,
 pub left_out: Vec<String>,
+pub view: &'static str,
+pub facing: Option<&'static str>,
+pub notes: Vec<String>,
+pub struct CameraInfo {
+pub x: f32,
+pub y: f32,
+pub zoom: f32,
+pub roll: f32,
+pub keys: Vec<i32>,
+pub struct CameraKeySpec {
+pub frame: i32,
+pub x: Option<f32>,
+pub y: Option<f32>,
+pub zoom: Option<f32>,
+pub roll: Option<f32>,
+pub interp: Option<serde_json::Value>,
+pub struct SwitchKeySpec {
+pub frame: i32,
+pub show: String,
+pub struct CueSpec {
+pub time: f32,
+pub shape: String,
+pub struct StyleInfo {
+pub name: String,
+pub line: String,
+pub width: f32,
+pub fill: Option<String>,
+pub outline: bool,
+pub struct MovementInfo {
+pub first: i32,
+pub last: i32,
+pub notes: Vec<String>,
 pub struct Api<'a> {
 pub fn new(editor: &'a mut Editor) -> Self {
 pub fn with_provenance(editor: &'a mut Editor, provenance: Provenance) -> Self {
 pub fn document(&self) -> DocumentInfo {
 pub fn layers(&self) -> Vec<LayerInfo> {
+pub fn video(&self, id: u32) -> Result<VideoInfo, ApiError> {
+pub fn audio(&self, id: u32) -> Result<AudioInfo, ApiError> {
+pub fn set_audio( &mut self, id: u32, start: Option<i32>, volume: Option<f32>, ) -> Result<AudioInfo, ApiError> {
+pub fn set_video( &mut self, id: u32, start: Option<i32>, trim_in: Option<f32>, trim_out: Option<f32>, volume: Option<f32>, ) -> Result<VideoInfo, ApiError> {
 pub fn layer(&self, id: u32) -> Result<LayerInfo, ApiError> {
 pub fn bones(&self, layer: u32) -> Result<Vec<BoneInfo>, ApiError> {
+pub fn bones_at(&self, layer: u32, frame: Option<i32>) -> Result<Vec<BoneInfo>, ApiError> {
+pub fn measure_motion( &self, layer: u32, start: Option<i32>, end: Option<i32>, step: Option<u32>, bones: Option<Vec<u32>>, ground: Option<f32>, ) -> Result<MotionReport, ApiError> {
 pub fn fonts(&self) -> FontsInfo {
 pub fn text(&self, layer: u32) -> Result<TextInfo, ApiError> {
 pub fn rename_layer(&mut self, id: u32, name: &str) -> Result<(), ApiError> {
 pub fn rename_bone(&mut self, layer: u32, bone: u32, name: &str) -> Result<(), ApiError> {
 pub fn set_layer_visible(&mut self, id: u32, visible: bool) -> Result<(), ApiError> {
+pub fn set_layer_render(&mut self, id: u32, render: bool) -> Result<(), ApiError> {
 pub fn set_layer_provenance(&mut self, id: u32, provenance: Option<Provenance>) -> Result<(), ApiError> {
 pub fn add_text_layer(&mut self, content: &str, x: f32, y: f32) -> Result<u32, ApiError> {
 pub fn set_text_content(&mut self, layer: u32, content: &str) -> Result<(), ApiError> {
@@ -220,12 +352,17 @@ pub fn paint( &mut self, layer: u32, points: Vec<[f32; 2]>, color: Option<String
 pub fn fill( &mut self, layer: u32, x: f32, y: f32, color: String, tolerance: Option<f32>, gap: Option<u32>, ) -> Result<usize, ApiError> {
 pub fn clean_up_lines( &mut self, layer: u32, shapes: Option<Vec<usize>>, tolerance: Option<f32>, ) -> Result<CleanedLines, ApiError> {
 pub fn suggest_inbetween(&mut self, layer: u32) -> Result<Inbetween, ApiError> {
-pub fn auto_rig(&mut self, layers: Vec<u32>) -> Result<AutoRigged, ApiError> {
+pub fn auto_rig(&mut self, layers: Vec<u32>, view: Option<&str>) -> Result<AutoRigged, ApiError> {
 pub fn add_bone_layer(&mut self, name: &str) -> Result<u32, ApiError> {
 pub fn add_bone( &mut self, layer: u32, name: &str, parent: Option<u32>, x: f32, y: f32, length: f32, ) -> Result<u32, ApiError> {
 pub fn set_bone_angle( &mut self, layer: u32, bone: u32, degrees: f32, frame: Option<i32>, ) -> Result<(), ApiError> {
+pub fn set_bone_shape( &mut self, layer: u32, bone: u32, x: Option<f32>, y: Option<f32>, length: Option<f32>, frame: Option<i32>, ) -> Result<(), ApiError> {
 pub fn set_bone_keys(&mut self, layer: u32, keys: Vec<BoneKey>) -> Result<usize, ApiError> {
 pub fn bake_spring( &mut self, layer: u32, bones: &[u32], settings: SpringSettings, start: Option<i32>, end: Option<i32>, ) -> Result<usize, ApiError> {
+pub fn springs(&self, layer: u32) -> Result<Vec<SpringInfo>, ApiError> {
+pub fn remove_spring(&mut self, layer: u32, bones: &[u32]) -> Result<usize, ApiError> {
+pub fn set_bone_limits( &mut self, layer: u32, bone: u32, min: Option<f32>, max: Option<f32>, ) -> Result<(), ApiError> {
+pub fn set_bone_pinned(&mut self, layer: u32, bone: u32, pinned: bool) -> Result<(), ApiError> {
 pub fn actions(&self, layer: u32) -> Result<Vec<ActionInfo>, ApiError> {
 pub fn save_pose( &mut self, layer: u32, name: Option<&str>, frame: Option<i32>, ) -> Result<usize, ApiError> {
 pub fn mirror_pose(&mut self, layer: u32, index: usize) -> Result<usize, ApiError> {
@@ -250,3 +387,29 @@ pub fn set_text_animator_value( &mut self, layer: u32, index: usize, property: &
 pub fn set_text_path(&mut self, layer: u32, shape_layer: u32) -> Result<(), ApiError> {
 pub fn clear_text_path(&mut self, layer: u32) -> Result<(), ApiError> {
 pub fn set_text_path_offset(&mut self, layer: u32, percent: f32) -> Result<(), ApiError> {
+pub fn camera(&self, frame: Option<i32>) -> Result<CameraInfo, ApiError> {
+pub fn set_camera_keys(&mut self, keys: Vec<CameraKeySpec>) -> Result<usize, ApiError> {
+pub fn set_switch_keys(&mut self, layer: u32, keys: Vec<SwitchKeySpec>) -> Result<usize, ApiError> {
+pub fn lip_sync( &mut self, layer: u32, audio: Option<u32>, cues: Option<Vec<CueSpec>>, start: Option<i32>, ) -> Result<usize, ApiError> {
+pub fn styles(&self) -> Vec<StyleInfo> {
+pub fn apply_style(&mut self, layer: u32, style: &str, index: Option<usize>) -> Result<usize, ApiError> {
+pub fn delete_keys( &mut self, layer: Option<u32>, channel: Option<&str>, frames: Vec<i32>, ) -> Result<usize, ApiError> {
+pub fn guide(&self, topic: Option<&str>) -> Result<String, ApiError> {
+pub fn shapes(&self, layer: u32) -> Result<Vec<ShapeInfo>, ApiError> {
+pub fn add_shapes(&mut self, layer: u32, shapes: Vec<ShapeSpec>) -> Result<Vec<usize>, ApiError> {
+pub fn set_shape( &mut self, layer: u32, index: usize, change: ShapeChange, frame: Option<i32>, ) -> Result<(), ApiError> {
+pub fn remove_shapes(&mut self, layer: u32, shapes: Vec<usize>) -> Result<usize, ApiError> {
+pub fn remove_bone(&mut self, layer: u32, bone: u32) -> Result<(), ApiError> {
+pub fn set_bone_parent(&mut self, layer: u32, bone: u32, parent: Option<u32>) -> Result<bool, ApiError> {
+pub fn set_layer_pivot(&mut self, id: u32, x: f32, y: f32) -> Result<bool, ApiError> {
+pub fn set_loop(&mut self, layer: Option<u32>, channel: &str, mode: &str) -> Result<bool, ApiError> {
+pub fn reach( &mut self, layer: u32, bone: u32, x: f32, y: f32, frame: Option<i32>, ) -> Result<ReachInfo, ApiError> {
+pub fn walk( &mut self, layer: Option<u32>, start: Option<i32>, end: Option<i32>, cycle: Option<u32>, stride: Option<f32>, in_place: bool, ) -> Result<MovementInfo, ApiError> {
+pub fn run_cycle( &mut self, layer: Option<u32>, start: Option<i32>, end: Option<i32>, cycle: Option<u32>, stride: Option<f32>, in_place: bool, ) -> Result<MovementInfo, ApiError> {
+pub fn jump( &mut self, layer: Option<u32>, start: Option<i32>, height: Option<f32>, ) -> Result<MovementInfo, ApiError> {
+pub fn idle( &mut self, layer: Option<u32>, start: Option<i32>, end: Option<i32>, breath: Option<f32>, ) -> Result<MovementInfo, ApiError> {
+pub fn talk_gesture( &mut self, layer: Option<u32>, start: Option<i32>, beats: Option<u32>, side: Option<&str>, ) -> Result<MovementInfo, ApiError> {
+pub fn wave( &mut self, layer: Option<u32>, start: Option<i32>, swings: Option<u32>, side: Option<&str>, ) -> Result<MovementInfo, ApiError> {
+pub fn blink( &mut self, layer: Option<u32>, start: Option<i32>, end: Option<i32>, every: Option<f32>, ) -> Result<MovementInfo, ApiError> {
+pub fn bounce( &mut self, layer: u32, start: Option<i32>, height: Option<f32>, bounces: Option<u32>, ) -> Result<MovementInfo, ApiError> {
+pub fn camera_move( &mut self, kind: &str, layer: Option<u32>, start: Option<i32>, end: Option<i32>, ) -> Result<MovementInfo, ApiError> {

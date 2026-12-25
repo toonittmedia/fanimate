@@ -15,7 +15,20 @@ This is the outline of the manual, with the essentials of each chapter. Chapters
 - **File › New**, **Open**, **Save** and **Save As**. A project is one `.fnm` file (a ZIP archive of readable files; [format](../spec/fnm.md)). Older projects saved as folders still open and stay folders.
 - Fanimate keeps a copy of your work after every change. If it closes unexpectedly, the next start offers to recover it.
 - **File › Open Moho or Animate Project…** brings in `.moho` and `.fla` files: see [Importing](../import.md).
-- **File › Import** (Ctrl+I) adds pictures (PNG, JPEG), Photoshop files and OpenRaster (`.ora`, from Krita, MyPaint and GIMP) files (as layers, groups kept; an OpenRaster layer's blend mode other than normal is shown as normal, and the status bar says how many), SVG drawings and sound (WAV, MP3, Ogg, FLAC, AAC and M4A, turned into WAV when imported) to the open project. You can also drop these files on the window.
+- **File › Import** (Ctrl+I) adds pictures (PNG, JPEG), Photoshop files and OpenRaster (`.ora`, from Krita, MyPaint and GIMP) files (as layers, groups kept; an OpenRaster layer's blend mode other than normal is shown as normal, and the status bar says how many), SVG drawings and sound (WAV, MP3, Ogg, FLAC, AAC and M4A, turned into WAV when imported) and video (MP4, MOV, WebM, MKV, AVI and FLV, see [Video](#video)) to the open project. You can also drop these files on the window.
+
+### Send your work to another animator
+
+A project keeps only the place of each video file, and fonts from your computer are not in it. **File › Package Project…** makes a copy that has what the other person needs.
+
+1. Choose **Zip file** (one file to send) or **Folder**.
+2. Choose where to save it. Your project and videos are copied, never moved or changed.
+
+The copy holds the project and every video it uses, side by side, with no folder names or user name from your computer. If a video is missing, its name is shown: cancel and use **Relink Video**, or tick **Package without it**.
+
+Fonts that do not come with Fanimate are listed. **Include the font files** is off, because a font's licence may not allow sharing it. A file called `fonts.txt` in the package names them.
+
+The other person unzips it, installs any fonts listed, and opens the `.fnm`. From a terminal: `fanimate-cli package film.fnm -o film.zip`.
 
 ## 3. Drawing
 
@@ -25,11 +38,23 @@ This is the outline of the manual, with the essentials of each chapter. Chapters
 - The Style panel sets colours, line width and taper for new drawings, and lists the colours your artwork uses (Palette): change a swatch and every use of that colour changes at once.
 - **Painting with pixels:** Layer > New Raster Layer makes a layer you paint on with the Brush and the Eraser (Style sets the size and the edge's hardness). The **Paint Bucket** on a raster layer floods the area you click, up to the lines around it and the edge of the page, with the fill colour (the line colour when fill is off). It also covers the soft edge of a line behind the line, so no pale halo is left. Small breaks in the outline (up to about 6 pixels) do not let the fill out; a wider one does, so close it, or undo (one click is one undo step). The **Eyedropper** on a raster layer takes the colour of the painted pixel you click as the line colour (and the fill colour when fill is on). Styles can be shared: in the Style panel, the "…" menu next to the style name has **Export style…** (a small `.fnstyle` file) and **Import style…** (adds it to your list and chooses it; a name you already have gets a number, so nothing is replaced). The Style panel's **Flow** (how strongly each dab lays paint: low builds colour up as you go over it) **Smudge** (above 0 the Brush drags the paint under it along the stroke instead of laying the line colour), **Pressure to flow** (with a pen, a light touch lays lighter paint instead of only a smaller dab) and **Spacing** (the distance between dabs, as a share of the brush size) shape the raster brush too. It also has **Bucket tolerance** (how different a colour may be and still be filled; higher fills across soft edges) and **Bucket gap** (0 to 8 pixels: the breaks it holds back are about twice that wide; 0 lets the paint out of any break).
 
+### Picture sequences
+
+**File > Import Picture Sequence…**: choose the first of a set of numbered PNG or JPEG files (walk_0001.png, walk_0002.png) and the rest of the series in that folder comes with it, or choose several pictures. They come in as one switch layer showing one picture a frame from the playhead. A missing number holds the picture before it. A sequence holds up to 2000 pictures and 512 MB; for longer footage, import a video.
+
+### Sound
+
+Drag the ruler to hear the sound under the playhead. Drag a sound's bar on its timeline row to change the frame it starts on. Video layers are heard while scrubbing too.
+
+### Reference layers
+
+To trace over a picture or time to a scratch track without it reaching the film, right-click its layer and choose **Do Not Render** (or untick **In renders** in Properties). The canvas and playback still show and play it. Renders, exports and the player leave it out, with everything inside it. The Layers panel marks it with a crossed-out picture; click the mark to render it again.
+
 ### Masks, clips and blend modes
 
 Layer › **Compositing** (or the Compositing section of Properties, and the right-click menu of a layer) says how a layer is mixed with the others:
 
-- **Mask.** Set a layer's mask role to **Add to mask** or **Subtract from mask** and it stops being drawn. The mask layers of one group (or of the top level) together decide where that group's other layers show: what an adding layer covers is let through, what a subtracting layer covers is taken out of it. A layer marked **not held back by the mask** shows regardless. Hiding every mask layer turns the mask off, so you can look past it. The Layers panel says "Mask" beside such a layer.
+- **Mask.** Set a layer's mask role to **Add to mask** or **Subtract from mask** and it stops being drawn. The mask layers of one group (or of the top level) together decide where that group's other layers show: what an adding layer covers is let through, what a subtracting layer covers is taken out of it. With only subtracting layers, everything shows except what they cover. A layer marked **not held back by the mask** shows regardless. Hiding every mask layer turns the mask off, so you can look past it. The Layers panel says "Mask" beside such a layer.
 - **Clip to the layer below.** The layer shows only where the layer under it is drawn, and takes its own colours there, as a clipping mask in a paint program does. Several layers clipped in a row to one base and the base are one picture; hiding the base hides them.
 - **Blend mode.** Multiply darkens, Screen lightens and Add adds light. A layer with a blend mode is drawn as a picture of its own and laid over the rest, its opacity applying to the picture.
 - **Flatten** (groups). Without it a group's opacity fades each shape separately, so overlapping shapes show through each other; with it the group is drawn as one picture and then faded.
@@ -50,9 +75,19 @@ In the graph, scroll the wheel to move up and down, Shift+scroll to move along t
 
 **Bake expression** (the button under the property buttons) writes a formula as keys. Type a formula such as `value + 10 * sin(frame / 3)`, choose the frames (and X or Y for a position) and press Bake or Enter: the formula is worked out on every frame of the range and the answers replace the keys there, in one undo step. `value` is what the curve had on that frame, in the units the graph shows. Other names are `frame`, `time`, `progress`, `first` and `last`; functions include `sin`, `clamp`, `lerp`, `smoothstep`, `if`, `mod`, and the seeded `noise`, `random` and `blink` (the same on every frame order and every computer). If any frame fails, nothing is written and the status bar says which.
 
+### Ready-made movements
+
+**Animation > Add Movement** keys a walk, a run, a jump, a standing idle, a talking gesture, a wave, blinks or a bounce from the playhead, and **Animation > Camera Move** pushes in, pulls out, pans or frames the selected layer. Each is one undo step and writes ordinary keys you can change. Walk and wave find bones by name: thigh and shin, arm and forearm, each with L or R. Blink uses a switch with a child named closed. Without one it hides the layers named eye and shows a lid line in a new "closed eye" layer, which you can redraw. A walk shows a switch child named walking or side while it lasts, goes the way the feet point, and slows to a standing pose at the end. A run winds up, runs and stops. A jump crouches, stretches and lands with a squash. Idle breathes and shifts the weight as a loop. Run, jump and idle need a bone named hips (idle also spine). A walk, run, jump or idle replaces one already on those frames and leaves your own keys alone. A talking gesture over one of them moves only its arm.
+
+### Video
+
+A video becomes a layer with its picture and sound, to animate over or to keep in the finished film. It needs [FFmpeg](../install.md#more-video-formats-with-ffmpeg). Fanimate first makes a small working copy in the background, with its progress and a Cancel button in the status bar; playback and scrubbing use it. Videos in imported Moho and Animate projects come in as video layers too: see [importing](../import.md). Move, scale, rotate and fade the layer like any other, and lock it to draw over it. Drag its bar in the timeline to move it, or drag either end to trim it. Properties has the start frame, trim and volume.
+
+The project keeps the place of the video file, not the video itself, so keep the two together. Export uses the original at full quality. If the file has moved, choose **Relink Video** in Properties. Clips up to 10 minutes can be imported. The browser player does not show video, and SVG, Lottie and other vector exports leave it out and say so.
+
 ## 5. Rigging
 
-- Bone layers hold a skeleton. **Add Bone** draws chains; **Select Bone** edits the rest pose; **Manipulate Bones** poses with inverse kinematics (Alt for one bone) and always keys the frame.
+- Bone layers hold a skeleton. **Add Bone** draws chains; **Select Bone** edits the rest pose; **Transform Bone** changes one bone: drag it to turn it, drag its joint to move it or its tip to resize it. On frame 0 that changes how the rig is built; on a later frame it sets keys, so a bone can move and stretch over time. **Manipulate Bones** poses a limb with inverse kinematics (Alt for one bone) and always keys the frame.
 - Bind artwork to a bone (Ctrl+B), smoothly to several (Ctrl+Shift+B), or paint weights (W). Pictures bend with bones on a mesh.
 - **Actions** and **Smart Bones** store poses that bones drive: a turning head, a correcting elbow.
 - **Controllers** (Actions panel, New Slider or New Pad) are one control for a whole movement: right-click one and choose Play Action for each action it should play. Dragging a slider from 0 to 1 plays the action from its first frame to its last, and a pad has two values (across and down). Like any value, a controller is keyed on frames after the rest pose.
@@ -99,7 +134,13 @@ Every value can have keys: the diamond beside it adds or removes a key on the cu
 
 ### Secondary motion (springs)
 
-A tail, an ear or a scarf should lag behind the body and swing back, not turn rigidly with it. Key the body the way you want it, select the first bone of the tail in the **Bones** panel, and under **Secondary motion** set the spring: **Stiffness** (how hard the bone is pulled back to its key: about 100 is a loose tail, 1000 a stiff one), **Damping** (how fast the swing dies; about twice the square root of the stiffness stops it overshooting) and **Inertia** (how much the turning of the bones above throws it: 0 none, 1 like a free weight, more for a whip). Then **Animation › Bake Spring Motion**. The bone and every bone below it get a key on every frame over the whole animation, replacing the keys they had there, so the result is ordinary animation you can edit, retime or delete; undo brings the old keys back. Bake again only after undoing, or the spring will spring the spring.
+A tail, hair, an ear or a scarf should lag behind the body and swing back. Key the body first, select the first bone of the tail in the **Bones** panel and, under **Secondary motion**, pick **Hair**, **Tail**, **Cloth** or **Ear**. Then press **Bake Spring Motion**. That bone and every bone below it get a key on every frame, so the result is ordinary animation you can edit. The swing follows the turning of the bones above and the movement of the body: bouncing, swaying and travelling, by bone or by layer. The camera does not affect it.
+
+- **Loop** makes the end of the swing join its start, for walks and idles.
+- **Floor** stops the swing at a height on the canvas.
+- **Keep out of…** picks body parts the swing must not pass through, each with a thickness. The floor and these parts are drawn on the canvas while a bone is selected.
+- **Fine-tune** has Stiffness, Damping, Turning, Movement, Gravity and Wind.
+- **Bake Again** redoes a swing from the keys it had before the first bake, and the panel says when the motion has changed since. **Remove** brings those keys back. Editing baked keys and then baking again replaces the edits.
 
 ### Text in SVG files
 
@@ -117,7 +158,7 @@ Not built yet: text following a shape live (a copy of the path is used) and text
 
 - **Clean Up Lines** (Ctrl+Alt+L) refits the lines of the selected shapes, or of the whole layer, with the fewest smooth curves that stay within a tolerance. The tolerance is in **Properties › Outline › Tolerance** (smaller keeps more of the wobble). Corners you drew stay corners, and a brush stroke keeps its thick and thin. Shapes that have point keys, hidden edges or smooth binding are left as they are, and the status bar says how many.
 - **Suggest Inbetween** (Ctrl+Alt+I) works on a frame-by-frame layer. With the playhead on a drawing it adds a drawing halfway to the next one; with the playhead on a later frame it adds one there. Shapes are paired by position and size, and points move along arcs, so a swinging arm keeps its length. A shape with no partner is held as it was and counted. Edit the new drawing like any other.
-- **Auto-Rig Character** (Ctrl+Alt+R) builds bones from layer names: torso, body or chest; head, face or hair; arm, forearm and hand; leg, thigh, shin and foot; tail. A side is named with L, R, A, B, left or right. The layers go into a new bone layer and each is bound to the bone of its part without moving the artwork. A character needs a torso layer; a layer that names no body part stays where it was. Everything is an ordinary rig afterwards: move the bones, add more.
+- **Auto-Rig Character** (Ctrl+Alt+R) builds bones from layer names: torso, body or chest; head, face or hair; arm, forearm and hand; leg, thigh, shin and foot; tail. A side is named with L, R, A, B, left or right. The layers go into a new bone layer and each is bound to the bone of its part without moving the artwork. A character needs a torso layer; a layer that names no body part stays where it was. A character drawn side on works too: name the limbs near and far (or stack the left and right ones), with the feet on their own layers. Its knees and elbows bend the way it faces. Everything is an ordinary rig afterwards: move the bones, add more.
 
 **Edit › Combine Shapes › Offset Path** (Ctrl+Alt+O) adds an outline a set distance outside a shape, or inside when the distance is negative. Set the distance in **Properties › Outline**.
 

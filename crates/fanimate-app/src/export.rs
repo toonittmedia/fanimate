@@ -147,6 +147,20 @@ impl ExportForm {
     }
 }
 
+/// A video the frames show whose file is not where it was.
+fn missing_video(shell: &Shell, first: Frame, last: Frame) -> Option<Problem> {
+    let beside = shell.editor.path.as_deref().and_then(Path::parent);
+    fanimate_export::video::originals::shown(&shell.editor.doc, first, last)
+        .into_iter()
+        .find(|(_, v)| !crate::videos::has_source(&v.source, beside))
+        .map(|(layer, _)| {
+            Problem::new(format!(
+                "The video for \"{}\" is missing. Relink it in Properties.",
+                layer.name
+            ))
+        })
+}
+
 /// The user's Videos folder, if there is one.
 fn videos_folder() -> Option<PathBuf> {
     let home = std::env::var_os("USERPROFILE")
@@ -323,7 +337,9 @@ pub fn window(ctx: &egui::Context, shell: &mut Shell) {
                 notes.push(format!("made {}x{} for video", s.width, s.height));
             }
             kit::note(ui, &p, notes.join(", "));
-            let problem = form.problem(&shell.video);
+            let problem = form
+                .problem(&shell.video)
+                .or_else(|| missing_video(shell, form.start, form.end));
             if let Some(problem) = &problem {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(&problem.text).size(11.5).color(p.error));
@@ -367,7 +383,10 @@ fn add_to_queue(shell: &mut Shell, form: &ExportForm) {
     let output = form.output();
     shell.last_export = Some(form.dir.clone());
     shell.places.remember(&form.dir);
-    let doc = shell.editor.doc.mainline();
+    let mut doc = shell.editor.doc.mainline().into_owned();
+    // the queue runs from a copy of the project, so footage that moved with
+    // the project is pointed at where it is
+    fanimate_export::video::originals::locate_sources(&mut doc, shell.editor.path.as_deref());
     match queue.add(&doc, &output, &form.settings(shell.video.chosen.as_deref())) {
         Ok(id) => {
             shell.renders.watch(id);

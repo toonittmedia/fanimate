@@ -50,6 +50,7 @@ pub enum Icon {
     XSheet,
     SwitchLayer,
     AudioLayer,
+    VideoLayer,
     TextLayer,
     Grip,
     Home,
@@ -61,6 +62,8 @@ pub enum Icon {
     ZoomFit,
     Lock,
     Unlock,
+    /// A layer left out of renders.
+    NoRender,
     Align,
     /// The pivot picker: a target to click where the pivot goes.
     Pivot,
@@ -77,6 +80,8 @@ pub enum Icon {
     Attach,
     /// Earlier conversations.
     Chats,
+    /// Back to what was on screen before.
+    Back,
 }
 
 macro_rules! lucide {
@@ -123,6 +128,7 @@ impl Icon {
                 Tool::ZoomCamera => own!("camera-zoom"),
                 Tool::RollCamera => own!("camera-roll"),
                 Tool::SelectBone => own!("bone-select"),
+                Tool::TransformBone => own!("bone-transform"),
                 Tool::AddBone => own!("bone-plus"),
                 Tool::ReparentBone => own!("bone-reparent"),
                 Tool::ManipulateBones => own!("bone-rotate"),
@@ -139,6 +145,7 @@ impl Icon {
             Self::Settings => lucide!("settings"),
             Self::Terminal => lucide!("terminal"),
             Self::Attach => lucide!("paperclip"),
+            Self::Back => lucide!("arrow-left"),
             Self::Chats => lucide!("messages-square"),
             Self::Add => lucide!("plus"),
             Self::Duplicate => lucide!("copy"),
@@ -171,6 +178,7 @@ impl Icon {
             Self::XSheet => lucide!("table-2"),
             Self::SwitchLayer => lucide!("toggle-left"),
             Self::AudioLayer => lucide!("audio-lines"),
+            Self::VideoLayer => lucide!("clapperboard"),
             Self::TextLayer => lucide!("type"),
             Self::Grip => lucide!("grip-vertical"),
             Self::Home => lucide!("house"),
@@ -182,6 +190,7 @@ impl Icon {
             Self::ZoomFit => lucide!("maximize-2"),
             Self::Lock => lucide!("lock"),
             Self::Unlock => lucide!("lock-open"),
+            Self::NoRender => lucide!("image-off"),
             Self::Align => lucide!("align-center-vertical"),
             Self::Pivot => lucide!("crosshair"),
             Self::Save => lucide!("save"),
@@ -330,6 +339,7 @@ mod tests {
             Icon::XSheet,
             Icon::SwitchLayer,
             Icon::AudioLayer,
+            Icon::VideoLayer,
             Icon::TextLayer,
             Icon::Grip,
             Icon::Home,
@@ -341,6 +351,7 @@ mod tests {
             Icon::ZoomFit,
             Icon::Lock,
             Icon::Unlock,
+            Icon::NoRender,
             Icon::Align,
             Icon::Pivot,
             Icon::Save,
@@ -351,6 +362,7 @@ mod tests {
             Icon::Terminal,
             Icon::Attach,
             Icon::Chats,
+            Icon::Back,
         ]);
         icons
     }

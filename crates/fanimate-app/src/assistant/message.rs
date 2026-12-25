@@ -1,21 +1,26 @@
-//! What goes with a message besides its words: pictures (pasted, dropped or
-//! chosen) and the layers named with `@`.
+//! What goes with a message besides its words: attachments (pictures, pasted,
+//! dropped or chosen; projects and videos) and the layers, bones and styles
+//! named with `@`.
 //!
-//! Pictures are read, turned the right way up and made small enough to send
-//! on a thread. A picture is a reference for the model only: it never becomes
-//! part of the project. Layers are looked up when the message is sent, so what
-//! is typed by hand works as well as what is picked from the list.
+//! Attachments are read on a thread and made into a picture small enough to
+//! send. An attachment is a reference for the model: it becomes part of the
+//! project only when the person asks for a picture to be placed, and the file
+//! it came from is never written. Names are looked up when the message is
+//! sent, so what is typed by hand works as well as what is picked.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, SystemTime};
 
 use eframe::egui;
 use fanimate_agent::cli::Attachment;
-use fanimate_core::{Document, Layer};
+use fanimate_core::{Document, Layer, LayerKind};
 use fanimate_export::snapshot::base64;
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
+
+use super::{Picture, references};
 
 /// The longest side of a picture that is sent. Models see no more than this.
 const LONGEST: u32 = 1568;
@@ -37,7 +42,7 @@ pub const MOST: usize = 8;
 pub struct Message {
     pub text: String,
     pub pictures: Vec<Attached>,
-    /// The layers picked from the list, by id and name.
+    /// What was picked from the list.
     pub picked: Vec<Named>,
 }
 
@@ -47,23 +52,70 @@ impl Message {
     }
 }
 
-/// A picture that goes with a message.
+/// What an attachment is.
+pub enum Kind {
+    /// The file as it was, turned the right way up: what is placed.
+    Picture {
+        original: Arc<[u8]>,
+        width: u32,
+        height: u32,
+    },
+    Project(Arc<Document>),
+    Video(Box<references::Clip>),
+    /// A Photoshop or OpenRaster file, placed as separate image layers.
+    Layers(Arc<[u8]>),
+}
+
+/// Something that goes with a message.
 #[derive(Clone)]
 pub struct Attached {
+    /// The number the model names it by.
+    pub id: u32,
+    /// The picture that is sent: the picture itself, or a sheet of frames.
     pub file: Attachment,
-    pub small: egui::TextureHandle,
+    pub picture: Picture,
+    pub name: String,
+    /// What the model is told besides the picture.
+    pub note: String,
+    pub kind: Arc<Kind>,
 }
 
-/// A layer's id and name.
-pub type Named = (u32, String);
+impl Attached {
+    /// The line that tells the model about it.
+    pub fn told(&self) -> String {
+        let (id, name, note) = (self.id, &self.name, &self.note);
+        match &*self.kind {
+            Kind::Picture { width, height, .. } => format!(
+                "Attachment {id}: picture \"{name}\", {width}x{height} pixels, to look at. Call place_picture with {id} only when the user asks for it on the canvas."
+            ),
+            Kind::Project(_) => format!(
+                "Attachment {id}: the project \"{name}\", a reference you cannot change (inspect_attachment looks closer). It is not the open project.\n{note}"
+            ),
+            Kind::Layers(_) => format!(
+                "Attachment {id}: the layered picture \"{name}\", to look at. {note} Call place_picture with {id} only when the user asks for it on the canvas: its layers come in as separate image layers."
+            ),
+            Kind::Video(_) => format!(
+                "Attachment {id}: the video \"{name}\", a reference (inspect_attachment looks closer at a stretch). {note}"
+            ),
+        }
+    }
+}
 
-/// A picture that has been read.
+/// Something picked from the `@` list: what it is, its id and its name.
+pub type Named = (What, u32, String);
+
+/// An attachment that has been read.
 pub struct Loaded {
+    pub name: String,
+    pub note: String,
+    pub kind: Kind,
     pub file: Attachment,
     pub small: egui::ColorImage,
+    /// The bytes of the file, to preview it.
+    pub full: Arc<[u8]>,
 }
 
-/// Where a picture comes from.
+/// Where an attachment comes from.
 pub enum From {
     Files(Vec<PathBuf>),
     Clipboard,
@@ -76,17 +128,39 @@ pub fn is_picture(path: &Path) -> bool {
         .is_some_and(|e| ["png", "jpg", "jpeg"].iter().any(|k| e.eq_ignore_ascii_case(k)))
 }
 
-/// What reading one or more pictures came to.
+/// Whether a file can be attached: a picture, layered or not, a video or a
+/// project.
+pub fn is_reference(path: &Path) -> bool {
+    is_picture(path)
+        || references::is_layered(path)
+        || references::is_project(path)
+        || fanimate_export::video::is_video_path(path)
+}
+
+/// What reading one or more attachments came to.
 pub type Read = Vec<Result<Loaded, String>>;
 
-/// Read pictures on a thread. One answer comes back for all of them.
-pub fn load(ctx: &egui::Context, from: From, folder: PathBuf) -> Receiver<Read> {
+/// Read attachments on a thread. One answer comes back for all of them.
+pub fn load(ctx: &egui::Context, from: From, folder: PathBuf, ffmpeg: Option<PathBuf>) -> Receiver<Read> {
     let (done, read) = mpsc::channel();
     let ctx = ctx.clone();
     let work = move || {
         tidy(&folder);
         let read = match from {
-            From::Files(files) => files.iter().map(|f| from_file(f, &folder)).collect(),
+            From::Files(files) => files
+                .iter()
+                .map(|f| {
+                    if references::is_project(f) {
+                        references::project(f, &folder)
+                    } else if references::is_layered(f) {
+                        references::layered(f, &folder)
+                    } else if fanimate_export::video::is_video_path(f) {
+                        references::clip(f, ffmpeg.as_deref(), &folder)
+                    } else {
+                        from_file(f, &folder)
+                    }
+                })
+                .collect(),
             From::Clipboard => from_clipboard(&folder),
         };
         let _ = done.send(read);
@@ -104,14 +178,35 @@ fn from_file(path: &Path, folder: &Path) -> Result<Loaded, String> {
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     if !is_picture(path) {
-        return Err(format!("\"{name}\" cannot be sent. Use a PNG or JPEG picture."));
+        return Err(format!(
+            "\"{name}\" cannot be sent. Use a picture, a video or a Fanimate project."
+        ));
     }
     read(path)
-        .and_then(|picture| prepare(picture, folder))
+        .and_then(|(picture, turned)| {
+            // the file itself is kept to be placed, unless it lies on its side
+            let original = if turned {
+                png(&picture.to_rgba8())?
+            } else {
+                std::fs::read(path).map_err(|e| e.to_string())?
+            };
+            whole(picture, original, name.clone(), folder)
+        })
         .map_err(|why| format!("\"{name}\" could not be read: {why}"))
 }
 
-fn read(path: &Path) -> Result<DynamicImage, String> {
+/// An attached picture: the small copy to send and the whole one to place.
+fn whole(picture: DynamicImage, original: Vec<u8>, name: String, folder: &Path) -> Result<Loaded, String> {
+    let kind = Kind::Picture {
+        original: original.into(),
+        width: picture.width(),
+        height: picture.height(),
+    };
+    prepare(picture, folder, name, String::new(), kind)
+}
+
+/// The picture the right way up, and whether it had to be turned.
+fn read(path: &Path) -> Result<(DynamicImage, bool), String> {
     let reader = ImageReader::open(path)
         .and_then(ImageReader::with_guessed_format)
         .map_err(|e| e.to_string())?;
@@ -122,9 +217,10 @@ fn read(path: &Path) -> Result<DynamicImage, String> {
     decoder.set_limits(limits).map_err(|e| e.to_string())?;
     // a phone writes a photo on its side and says so
     let turned = decoder.orientation().map_err(|e| e.to_string())?;
+    let on_its_side = turned != image::metadata::Orientation::NoTransforms;
     let mut picture = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     picture.apply_orientation(turned);
-    Ok(picture)
+    Ok((picture, on_its_side))
 }
 
 fn from_clipboard(folder: &Path) -> Vec<Result<Loaded, String>> {
@@ -141,7 +237,10 @@ fn from_clipboard(folder: &Path) -> Vec<Result<Loaded, String>> {
         return vec![
             picture
                 .ok_or_else(|| "The copied picture could not be read.".to_owned())
-                .and_then(|p| prepare(p.into(), folder)),
+                .and_then(|p| {
+                    let original = png(&p)?;
+                    whole(p.into(), original, "Pasted picture".to_owned(), folder)
+                }),
         ];
     }
     // files copied in the file manager
@@ -152,8 +251,22 @@ fn from_clipboard(folder: &Path) -> Vec<Result<Loaded, String>> {
     files.iter().take(MOST).map(|f| from_file(f, folder)).collect()
 }
 
+fn png(picture: &RgbaImage) -> Result<Vec<u8>, String> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    picture
+        .write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
 /// Make a picture small enough to send, and write it where an agent can read it.
-fn prepare(mut picture: DynamicImage, folder: &Path) -> Result<Loaded, String> {
+pub(super) fn prepare(
+    mut picture: DynamicImage,
+    folder: &Path,
+    name: String,
+    note: String,
+    kind: Kind,
+) -> Result<Loaded, String> {
     if picture.width().max(picture.height()) > LONGEST {
         picture = picture.resize(LONGEST, LONGEST, image::imageops::FilterType::CatmullRom);
     }
@@ -161,10 +274,10 @@ fn prepare(mut picture: DynamicImage, folder: &Path) -> Result<Loaded, String> {
     let small = DynamicImage::from(picture.clone())
         .thumbnail(SMALL.min(picture.width()), SMALL.min(picture.height()))
         .into_rgba8();
-    let (bytes, kind) = encode(&picture)?;
+    let (bytes, format) = encode(&picture)?;
     static NEXT: AtomicU32 = AtomicU32::new(1);
     let path = folder.join(format!(
-        "picture-{}-{}.{kind}",
+        "picture-{}-{}.{format}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
@@ -172,9 +285,13 @@ fn prepare(mut picture: DynamicImage, folder: &Path) -> Result<Loaded, String> {
         .and_then(|()| std::fs::write(&path, &bytes))
         .map_err(|e| e.to_string())?;
     Ok(Loaded {
+        name,
+        note,
+        kind,
+        full: bytes.as_slice().into(),
         file: Attachment {
             path,
-            mime: format!("image/{}", if kind == "jpg" { "jpeg" } else { kind }),
+            mime: format!("image/{}", if format == "jpg" { "jpeg" } else { format }),
             data: base64(&bytes),
         },
         small: egui::ColorImage::from_rgba_unmultiplied(
@@ -219,32 +336,102 @@ fn tidy(folder: &Path) {
     }
 }
 
-/// A layer that can be named, with the group it is in.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Choice {
-    pub id: u32,
-    pub name: String,
-    pub group: String,
+/// What an `@` name stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum What {
+    Layer,
+    /// A bone, of the bone layer with this id.
+    Bone(u32),
+    Style,
 }
 
-/// Every layer with a name, top of the stack first, as the Layers panel lists them.
-pub fn layers(doc: &Document) -> Vec<Choice> {
-    fn go(layers: &[Layer], group: &str, out: &mut Vec<Choice>) {
+/// Something that can be named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub what: What,
+    /// A layer's id, a bone's id, or a style's place in the list.
+    pub id: u32,
+    pub name: String,
+    /// The group a layer is in, or the layer a bone belongs to.
+    pub group: String,
+    /// A style's settings, so the model needs no other call to know them.
+    pub about: String,
+}
+
+impl Choice {
+    /// What the list says beside the name.
+    pub fn detail(&self) -> String {
+        match self.what {
+            What::Layer => self.group.clone(),
+            What::Bone(_) => format!("Bone in {}", self.group),
+            What::Style => "Style".to_owned(),
+        }
+    }
+
+    fn picked(&self, picked: &[Named]) -> bool {
+        picked
+            .iter()
+            .any(|(what, id, _)| *what == self.what && *id == self.id)
+    }
+}
+
+/// Everything with a name: layers (top of the stack first, as the Layers panel
+/// lists them), then bones, then saved styles.
+pub fn choices(doc: &Document) -> Vec<Choice> {
+    fn go(layers: &[Layer], group: &str, out: &mut Vec<Choice>, bones: &mut Vec<Choice>) {
         for layer in layers.iter().rev() {
             if !layer.name.trim().is_empty() {
                 out.push(Choice {
+                    what: What::Layer,
                     id: layer.id.0,
                     name: layer.name.clone(),
                     group: group.to_owned(),
+                    about: String::new(),
                 });
             }
+            if let LayerKind::Bone { skeleton, .. } = &layer.kind {
+                bones.extend(
+                    skeleton
+                        .bones
+                        .iter()
+                        .filter(|b| !b.name.trim().is_empty())
+                        .map(|b| Choice {
+                            what: What::Bone(layer.id.0),
+                            id: b.id,
+                            name: b.name.clone(),
+                            group: layer.name.clone(),
+                            about: String::new(),
+                        }),
+                );
+            }
             if let Some(children) = layer.kind.children() {
-                go(children, &layer.name, out);
+                go(children, &layer.name, out, bones);
             }
         }
     }
-    let mut out = Vec::new();
-    go(&doc.layers, "", &mut out);
+    let (mut out, mut bones) = (Vec::new(), Vec::new());
+    go(&doc.layers, "", &mut out, &mut bones);
+    out.append(&mut bones);
+    out.extend(
+        doc.styles
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.name.trim().is_empty())
+            .map(|(i, s)| Choice {
+                what: What::Style,
+                id: i as u32,
+                name: s.name.clone(),
+                group: String::new(),
+                about: format!(
+                    "line {}, width {}, {}{}",
+                    s.line.to_hex(),
+                    s.width,
+                    s.fill
+                        .map_or_else(|| "no fill".to_owned(), |c| format!("fill {}", c.to_hex())),
+                    if s.outline { "" } else { ", no outline" }
+                ),
+            }),
+    );
     out
 }
 
@@ -278,7 +465,7 @@ pub fn being_named(text: &str, cursor: usize, picked: &[Named]) -> Option<(usize
     let typed = &text[at + 1..end];
     let done = picked
         .iter()
-        .any(|(_, name)| typed.len() > name.len() && begins_with(typed, name));
+        .any(|(_, _, name)| typed.len() > name.len() && begins_with(typed, name));
     (begins_name(text, at) && !done && typed.chars().count() <= 60).then(|| (at, typed.to_owned()))
 }
 
@@ -318,11 +505,7 @@ pub fn named(text: &str, layers: &[Choice], picked: &[Named]) -> Vec<Choice> {
             .iter()
             .filter(|l| l.name.len() == longest && begins_with(rest, &l.name))
             .collect();
-        let chosen: Vec<&Choice> = same
-            .iter()
-            .copied()
-            .filter(|l| picked.iter().any(|(id, _)| *id == l.id))
-            .collect();
+        let chosen: Vec<&Choice> = same.iter().copied().filter(|l| l.picked(picked)).collect();
         for layer in if chosen.is_empty() { same } else { chosen } {
             if !out.contains(layer) {
                 out.push(layer.clone());
@@ -332,16 +515,35 @@ pub fn named(text: &str, layers: &[Choice], picked: &[Named]) -> Vec<Choice> {
     out
 }
 
-/// The layers a message names, for the model.
+/// What a message names, for the model.
 pub fn named_text(named: &[Choice]) -> Option<String> {
-    let list: Vec<String> = named
-        .iter()
-        .map(|l| match l.group.as_str() {
+    let of = |wanted: fn(What) -> bool, line: fn(&Choice) -> String| {
+        let list: Vec<String> = named.iter().filter(|c| wanted(c.what)).map(line).collect();
+        (!list.is_empty()).then(|| list.join(", "))
+    };
+    let layers = of(
+        |w| w == What::Layer,
+        |l| match l.group.as_str() {
             "" => format!("{} \"{}\"", l.id, l.name),
             group => format!("{} \"{}\" (in \"{group}\")", l.id, l.name),
-        })
-        .collect();
-    (!list.is_empty()).then(|| format!("Layers the message names with @, by id: {}.", list.join(", ")))
+        },
+    )
+    .map(|list| format!("Layers the message names with @, by id: {list}."));
+    let bones = of(
+        |w| matches!(w, What::Bone(_)),
+        |b| {
+            let layer = match b.what {
+                What::Bone(layer) => layer,
+                _ => 0,
+            };
+            format!("bone {} \"{}\" of layer {layer} \"{}\"", b.id, b.name, b.group)
+        },
+    )
+    .map(|list| format!("Bones the message names with @, by id: {list}."));
+    let styles = of(|w| w == What::Style, |s| format!("\"{}\" ({})", s.name, s.about))
+        .map(|list| format!("Saved styles the message names with @ (apply_style takes the name): {list}."));
+    let all: Vec<String> = [layers, bones, styles].into_iter().flatten().collect();
+    (!all.is_empty()).then(|| all.join("\n"))
 }
 
 #[cfg(test)]
@@ -357,9 +559,11 @@ mod tests {
             (5, "Sun", ""),
         ]
         .map(|(id, name, group)| Choice {
+            what: What::Layer,
             id,
             name: name.into(),
             group: group.into(),
+            about: String::new(),
         })
         .to_vec()
     }
@@ -375,7 +579,7 @@ mod tests {
         assert_eq!(being_named("₦ @Bo then", 5, &[]), Some((4, "Bo".into())));
         assert_eq!(being_named("write to me@home", 16, &[]), None, "an address");
         assert_eq!(being_named("@Boy\nnext", 9, &[]), None, "another line");
-        let picked = [(1, "Boy".to_owned())];
+        let picked = [(What::Layer, 1, "Boy".to_owned())];
         assert_eq!(being_named("@Boy walks", 10, &picked), None, "already picked");
         assert_eq!(being_named("@Boyish", 7, &picked), Some((0, "Boyish".into())));
     }
@@ -388,9 +592,11 @@ mod tests {
         list.insert(
             0,
             Choice {
+                what: What::Layer,
                 id: 9,
                 name: "The sun".into(),
                 group: String::new(),
+                about: String::new(),
             },
         );
         assert_eq!(ids(&matching("sun", &list)), [5, 9]);
@@ -404,10 +610,49 @@ mod tests {
         assert_eq!(ids(&named("@boy, look at @Sun.", &list, &[])), [1, 5]);
         assert_eq!(ids(&named("@Boyish @Moon a@Sun", &list, &[])), Vec::<u32>::new());
         assert_eq!(ids(&named("Turn @Hand", &list, &[])), [3, 4]);
-        assert_eq!(ids(&named("Turn @Hand", &list, &[(4, "Hand".into())])), [4]);
-        let text = named_text(&named("@Hand", &list, &[(4, "Hand".into())])).unwrap();
+        assert_eq!(
+            ids(&named("Turn @Hand", &list, &[(What::Layer, 4, "Hand".into())])),
+            [4]
+        );
+        let text = named_text(&named("@Hand", &list, &[(What::Layer, 4, "Hand".into())])).unwrap();
         assert!(text.contains("4 \"Hand\" (in \"Boy right arm\")"));
         assert_eq!(named_text(&[]), None);
+    }
+
+    #[test]
+    fn bones_and_styles_are_named_as_layers_are() {
+        let mut doc = fanimate_core::Document::new("Scene", 640.0, 480.0, 24.0);
+        let mut skeleton = fanimate_core::Skeleton::default();
+        skeleton.add("Forearm", None, fanimate_core::Vec2::ZERO, 50.0, 0.0);
+        let layer = doc.new_layer(
+            "Rig",
+            LayerKind::Bone {
+                skeleton,
+                children: Vec::new(),
+            },
+        );
+        let rig = layer.id.0;
+        doc.layers.push(layer);
+        let mut ed = fanimate_editor::Editor::new(doc);
+        let mut style = fanimate_editor::StyleBook::new(Vec::new(), "").saved().to_vec();
+        style.clear();
+        ed.doc.styles = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "Ink", "line": "#102030", "width": 3.0, "outline": true,
+                "smoothing": 0.0, "taper": 0.0, "pressure": false
+            }))
+            .unwrap(),
+        ];
+        let all = super::choices(&ed.doc);
+        let text = named_text(&named("Bend @Forearm with @Ink", &all, &[])).unwrap();
+        assert!(
+            text.contains(&format!("\"Forearm\" of layer {rig} \"Rig\"")),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"Ink\" (line #102030, width 3, no fill)"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -420,13 +665,20 @@ mod tests {
             .unwrap();
         let loaded = from_file(&path, &folder).unwrap();
         assert_eq!(loaded.file.mime, "image/png");
+        let Kind::Picture { original, width, .. } = &loaded.kind else {
+            panic!("a picture")
+        };
+        assert_eq!(
+            (*width, &original[..]),
+            (3000, &std::fs::read(&path).unwrap()[..])
+        );
         let sent = image::open(&loaded.file.path).unwrap();
         assert_eq!((sent.width(), sent.height()), (LONGEST, 16));
         assert!(loaded.small.size[0] <= SMALL as usize);
         std::fs::write(folder.join("bad.png"), b"not a picture").unwrap();
         let why = |name: &str| from_file(&folder.join(name), &folder).err().unwrap();
         assert!(why("bad.png").contains("\"bad.png\" could not be read"));
-        assert!(why("film.mov").contains("PNG or JPEG"));
+        assert!(why("film.mov").contains("cannot be sent"));
         assert!(why("gone.png").contains("could not be read"));
         std::fs::remove_dir_all(folder).unwrap();
     }

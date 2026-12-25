@@ -12,7 +12,8 @@ use std::collections::HashSet;
 use std::fmt;
 
 use fanimate_core::anim::Animatable;
-use fanimate_core::{Channel, Document, Interpolation, Key, Layer, LayerId, LayerKind, LoopMode};
+use fanimate_core::bones::{MAX_STRETCH, MIN_STRETCH, no_shift, no_stretch};
+use fanimate_core::{Channel, Document, Interpolation, Key, Layer, LayerId, LayerKind, LoopMode, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
@@ -447,6 +448,20 @@ impl Checker {
             }
         }
 
+        if let Some(credit) = &mut layer.credit
+            && !credit.is_sound()
+        {
+            self.issue(
+                Severity::Warning,
+                &loc,
+                "the note of where this picture came from is too long".into(),
+                true,
+            );
+            if self.repair {
+                credit.repair();
+            }
+        }
+
         match &mut layer.kind {
             LayerKind::Vector { shapes } => {
                 for (i, shape) in shapes.iter_mut().enumerate() {
@@ -520,6 +535,7 @@ impl Checker {
                 }
             }
             LayerKind::Text(text) => self.text(text, &loc, end),
+            LayerKind::Video(video) => self.video(video, &loc),
             LayerKind::Audio(audio) => {
                 self.media_file(&audio.media, &loc, "sound");
                 if !(audio.volume.is_finite() && audio.volume >= 0.0) {
@@ -595,6 +611,14 @@ impl Checker {
                     let mut angle = std::mem::replace(&mut bone.angle, Channel::new(0.0));
                     self.channel(&mut angle, &bloc, "angle", end);
                     skeleton.bones[i].angle = angle;
+                    let bone = &mut skeleton.bones[i];
+                    let (mut shift, mut stretch) = (
+                        std::mem::replace(&mut bone.shift, no_shift()),
+                        std::mem::replace(&mut bone.stretch, no_stretch()),
+                    );
+                    self.bone_motion(&mut shift, &mut stretch, &bloc, end);
+                    let bone = &mut skeleton.bones[i];
+                    (bone.shift, bone.stretch) = (shift, stretch);
                 }
                 let n = skeleton.bones.len();
                 let mut actions = std::mem::take(&mut skeleton.actions);
@@ -633,6 +657,7 @@ impl Checker {
                 let action_count = actions.len();
                 skeleton.actions = actions;
                 self.controllers(&mut skeleton.controllers, &loc, action_count, end);
+                self.springs(skeleton, &loc, end);
                 let siblings = children.len();
                 for child in children {
                     self.layer(child, end, Some(n), siblings);
@@ -640,6 +665,50 @@ impl Checker {
             }
         }
     }
+    /// Remembered spring bakes: bones that are there, settings in range,
+    /// frames in order and old keys that are sound. The baked keys themselves
+    /// are ordinary keys, checked with the bones.
+    fn springs(&mut self, skeleton: &mut fanimate_core::Skeleton, loc: &str, end: i32) {
+        use fanimate_core::physics::{MAX_BAKE_FRAMES, MAX_COLLIDERS};
+        if skeleton.springs.is_empty() {
+            return;
+        }
+        let ids: Vec<u32> = skeleton.bones.iter().map(|b| b.id).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut sound = skeleton.springs.clone();
+        sound.retain(|r| r.start >= 0 && r.end >= r.start && r.end - r.start < MAX_BAKE_FRAMES);
+        for record in &mut sound {
+            // one swing a bone, and only on bones that are there
+            record
+                .bones
+                .retain(|b| ids.contains(&b.bone) && seen.insert(b.bone));
+            for baked in &mut record.bones {
+                let mut keys = Channel::new(0.0);
+                keys.keys = std::mem::take(&mut baked.source);
+                self.channel(&mut keys, loc, "spring motion keys", end);
+                baked.source = keys.keys;
+            }
+            record.settings = record.settings.held();
+            record.floor = record.floor.filter(|f| f.is_finite());
+            record
+                .colliders
+                .retain(|c| ids.contains(&c.bone) && c.radius.is_finite() && c.radius >= 0.0);
+            record.colliders.truncate(MAX_COLLIDERS);
+        }
+        sound.retain(|r| !r.bones.is_empty());
+        if sound != skeleton.springs {
+            self.issue(
+                Severity::Warning,
+                loc,
+                "saved spring settings name missing bones or bad values; they are tidied".into(),
+                true,
+            );
+            if self.repair {
+                skeleton.springs = sound;
+            }
+        }
+    }
+
     /// A stroke's width profile: one finite, non-negative value per point.
     fn widths(&mut self, shape: &mut fanimate_core::Shape, loc: &str) {
         let points = shape.path.on_curve_count();
@@ -900,8 +969,6 @@ impl Checker {
         }
     }
 
-    /// An image layer: a picture the project holds, a sensible size and
-    /// mesh, and bone references that exist.
     /// A media file reference: a safe name, for a file the project holds.
     fn media_file(&mut self, name: &str, loc: &str, what: &str) {
         if !crate::is_media_name(name) {
@@ -926,6 +993,65 @@ impl Checker {
         }
     }
 
+    /// A video layer: values within range and a fingerprint that is safe to
+    /// make a cache file's name from. The file itself is not looked at: a
+    /// missing one is for the app to say, so the project still opens.
+    fn video(&mut self, v: &mut fanimate_core::Video, loc: &str) {
+        use fanimate_core::video::{MAX_CLIP_FPS, MAX_CLIP_SECONDS, MAX_VIDEO_SIZE, is_fingerprint};
+        let mut wrong = Vec::new();
+        if !is_fingerprint(&v.fingerprint) {
+            wrong.push("the video's fingerprint is not valid; relink the video");
+            if self.repair {
+                v.fingerprint = "0".into();
+            }
+        }
+        let size = |s: f32| s.is_finite() && s > 0.0 && s <= MAX_VIDEO_SIZE;
+        if !(size(v.width) && size(v.height)) {
+            wrong.push("the video's size is out of range");
+            if self.repair {
+                (v.width, v.height) = (320.0, 180.0);
+            }
+        }
+        if v.pixels.iter().any(|p| !(1..=32_768).contains(p)) {
+            wrong.push("the video's picture size is out of range");
+            if self.repair {
+                v.pixels = [320, 180];
+            }
+        }
+        if !(v.source_fps > 0.0 && v.source_fps <= MAX_CLIP_FPS) {
+            wrong.push("the video's frame rate is out of range");
+            if self.repair {
+                v.source_fps = 30.0;
+            }
+        }
+        if !(v.duration > 0.0 && v.duration <= MAX_CLIP_SECONDS) {
+            wrong.push("the video's length is out of range");
+            if self.repair {
+                v.duration = v.duration.clamp(0.04, MAX_CLIP_SECONDS);
+                if v.duration.is_nan() {
+                    v.duration = 1.0;
+                }
+            }
+        }
+        if !(v.trim_in >= 0.0 && v.trim_out > v.trim_in && v.trim_out <= v.duration) {
+            wrong.push("the video's trim is outside the clip");
+            if self.repair {
+                v.set_trim(v.trim_in, v.trim_out, 0.04);
+            }
+        }
+        if !(v.volume >= 0.0 && v.volume <= 2.0) {
+            wrong.push("the video's volume is out of range");
+            if self.repair {
+                v.volume = 1.0;
+            }
+        }
+        for message in wrong {
+            self.issue(Severity::Error, loc, message.to_owned(), true);
+        }
+    }
+
+    /// An image layer: a picture the project holds, a sensible size and
+    /// mesh, and bone references that exist.
     fn image(&mut self, img: &mut fanimate_core::Image, loc: &str, bones: Option<usize>) {
         self.media_file(&img.media, loc, "picture");
         if !(img.width.is_finite() && img.width > 0.0 && img.height.is_finite() && img.height > 0.0) {
@@ -1091,6 +1217,8 @@ impl Checker {
         for b in &mut act.bones {
             let name = format!("bone {} angle", b.bone);
             self.channel(&mut b.angle, loc, &name, act.length);
+            let bloc = format!("{loc} > bone {}", b.bone);
+            self.bone_motion(&mut b.shift, &mut b.stretch, &bloc, act.length);
         }
         for s in &mut act.shapes {
             let sloc = format!("{loc} > layer {} shape {}", s.layer.0, s.shape);
@@ -1204,6 +1332,55 @@ impl Checker {
                 ch.loop_mode = LoopMode::Off;
             }
         }
+    }
+
+    /// A bone's movement and stretch. Their values without keys are fixed
+    /// (no movement, the rest length), and a stretch stays within range.
+    fn bone_motion(&mut self, shift: &mut Channel<Vec2>, stretch: &mut Channel<f32>, loc: &str, end: i32) {
+        for (bad, name) in [
+            (shift.base != Vec2::ZERO, "movement"),
+            (stretch.base != 1.0, "stretch"),
+        ] {
+            if bad {
+                self.issue(
+                    Severity::Warning,
+                    &format!("{loc} > {name}"),
+                    "has a value of its own without keys; it is reset".into(),
+                    true,
+                );
+            }
+        }
+        if self.repair {
+            shift.base = Vec2::ZERO;
+            stretch.base = 1.0;
+        }
+        // the bases were reported above, so they are not checked twice
+        let mut moved = std::mem::replace(shift, no_shift());
+        let mut long = std::mem::replace(stretch, no_stretch());
+        if !moved.base.is_finite() {
+            moved.base = Vec2::ZERO;
+        }
+        if !long.base.is_finite() {
+            long.base = 1.0;
+        }
+        self.channel(&mut moved, loc, "movement", end);
+        self.channel(&mut long, loc, "stretch", end);
+        let outside = |v: f32| v.is_finite() && !(MIN_STRETCH..=MAX_STRETCH).contains(&v);
+        let out = long.keys.iter().filter(|k| outside(k.value)).count();
+        if out > 0 {
+            self.issue(
+                Severity::Warning,
+                &format!("{loc} > stretch"),
+                format!("{out} keyframe(s) stretch the bone out of range; they are held within"),
+                true,
+            );
+            if self.repair {
+                for k in &mut long.keys {
+                    k.value = k.value.clamp(MIN_STRETCH, MAX_STRETCH);
+                }
+            }
+        }
+        (*shift, *stretch) = (moved, long);
     }
 
     /// A layer's order channel: keys like any other, whose values are a slot
@@ -1643,10 +1820,8 @@ mod tests {
             unreachable!()
         };
         let mut good = fanimate_core::RigAction::new("good", Some(0), 10);
-        good.bones.push(fanimate_core::actions::BoneKeys {
-            bone: 5,
-            angle: Channel::new(0.0),
-        });
+        good.bones
+            .push(fanimate_core::actions::BoneKeys::new(5, Channel::new(0.0)));
         skeleton.actions.push(good);
         skeleton
             .actions

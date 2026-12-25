@@ -29,7 +29,7 @@ Fanimate is a free, open-source 2D character animation app for Windows, macOS an
 - **Animate:** timeline and graph editor, easing, a camera, frame-by-frame layers with onion skin, the X-sheet, switch layers and lip sync.
 - **Add text:** animated text, text on a path, and SRT and WebVTT captions.
 - **Composite:** masks, clipping and blend modes.
-- **Bring your files:** Moho and Animate projects, Photoshop, OpenRaster, SVG, pictures and sound.
+- **Bring your files:** Moho and Animate projects, Photoshop, OpenRaster, SVG, pictures, sound and video.
 - **Export:** video, GIF, APNG and picture sequences, plus SVG, Lottie, sprite sheets, a runtime format for games and OpenTimelineIO.
 - **Automate:** a scripting API with Python and Node clients, and plugins.
 - **Ask the Assistant (optional):** it edits your project through the agent you already have (Claude Code, Codex, Antigravity, OpenCode or Grok), a key or a local model. Every change can be undone, and one switch turns all AI features off.

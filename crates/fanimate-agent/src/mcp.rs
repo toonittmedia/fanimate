@@ -45,13 +45,31 @@ pub trait Backend {
 pub struct Server<B: Backend> {
     backend: B,
     tools: Vec<Tool>,
+    guide: String,
 }
 
 impl<B: Backend> Server<B> {
+    /// For any program: the calls only the window answers are left out.
     pub fn new(backend: B) -> Self {
+        let mut server = Self::for_assistant(backend);
+        server.tools.retain(|t| !tools::is_window_call(t.name));
+        server.guide = GUIDE
+            .split_inclusive('\n')
+            .filter(|line| {
+                !tools::tools()
+                    .iter()
+                    .any(|t| tools::is_window_call(t.name) && line.contains(&format!("`{}`", t.name)))
+            })
+            .collect();
+        server
+    }
+
+    /// For an agent the Assistant runs, on its private link: every tool.
+    pub fn for_assistant(backend: B) -> Self {
         Self {
             backend,
             tools: tools::tools(),
+            guide: GUIDE.to_owned(),
         }
     }
 
@@ -105,7 +123,7 @@ impl<B: Backend> Server<B> {
                     "protocolVersion": version,
                     "capabilities": {"tools": {"listChanged": false}},
                     "serverInfo": {"name": "fanimate", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": GUIDE,
+                    "instructions": self.guide,
                 }))
             }
             "ping" => Ok(json!({})),
@@ -127,7 +145,7 @@ impl<B: Backend> Server<B> {
         let Some(name) = params.get("name").and_then(Value::as_str) else {
             return Err((-32602, "tools/call needs the tool's \"name\"".into()));
         };
-        if !tools::is_tool_name(name) {
+        if !self.tools.iter().any(|t| t.name == name) {
             return Err((-32602, format!("there is no tool called \"{name}\"")));
         }
         let arguments = match params.get("arguments") {
@@ -251,10 +269,52 @@ mod tests {
         let mut s = Server::new(Fake::default());
         let a = ask(&mut s, json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}));
         let list = a["result"]["tools"].as_array().unwrap();
-        assert_eq!(list.len(), tools::tools().len());
+        let offered = tools::tools()
+            .iter()
+            .filter(|t| !tools::is_window_call(t.name))
+            .count();
+        assert_eq!(list.len(), offered);
         let add = list.iter().find(|t| t["name"] == "add_layer").unwrap();
         assert_eq!(add["inputSchema"]["type"], "object");
         assert!(!list.iter().any(|t| t["name"] == "save"));
+    }
+
+    #[test]
+    fn other_programs_are_not_offered_what_only_the_window_answers() {
+        let mut s = Server::new(Fake::default());
+        let a = ask(&mut s, json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}));
+        let list = a["result"]["tools"].as_array().unwrap();
+        assert!(list.iter().any(|t| t["name"] == "render_frame"));
+        for name in [
+            "place_picture",
+            "inspect_attachment",
+            "list_assets",
+            "look_assets",
+            "place_asset",
+            "search_artwork",
+        ] {
+            assert!(!list.iter().any(|t| t["name"] == name), "{name} is offered");
+            let a = ask(
+                &mut s,
+                json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": name}}),
+            );
+            assert_eq!(a["error"]["code"], -32602, "{name}");
+        }
+        assert!(s.backend().calls.is_empty());
+        let init = json!({"jsonrpc": "2.0", "id": 5, "method": "initialize"});
+        let a = ask(&mut s, init.clone());
+        let guide = a["result"]["instructions"].as_str().unwrap();
+        assert!(!guide.contains("`place_asset`") && !guide.contains("`inspect_attachment`"));
+
+        // the Assistant's own agents get them all
+        let mut s = Server::for_assistant(Fake::default());
+        let a = ask(&mut s, json!({"jsonrpc": "2.0", "id": 6, "method": "tools/list"}));
+        assert_eq!(
+            a["result"]["tools"].as_array().unwrap().len(),
+            tools::tools().len()
+        );
+        let a = ask(&mut s, init);
+        assert_eq!(a["result"]["instructions"], GUIDE);
     }
 
     #[test]

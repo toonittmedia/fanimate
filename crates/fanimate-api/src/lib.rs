@@ -19,13 +19,17 @@
 
 use std::fmt;
 
+pub mod guides;
 pub mod permissions;
 pub mod rpc;
 
 pub use permissions::{MAX_MANIFEST_BYTES, Manifest, Permission, Permissions};
 
+use fanimate_core::autorig::View;
+use fanimate_core::bones::{MAX_STRETCH, MIN_STRETCH};
+use fanimate_core::measure;
 use fanimate_core::{Blend, Composite, Layer, LayerId, LayerKind, MaskRole, Provenance, Skeleton};
-use fanimate_editor::{Editor, TxError};
+use fanimate_editor::{BoneRef, Editor, TxError};
 use serde::{Deserialize, Serialize};
 
 /// The API's own version, not Fanimate's. `0.x` is unstable; the freeze at
@@ -38,6 +42,9 @@ pub const MAX_IMPORT_BYTES: usize = 256 * 1024 * 1024;
 
 /// The longest layer name the API accepts, in characters.
 pub const MAX_NAME_CHARS: usize = 200;
+
+/// The longest stretch of frames `measure_motion` checks in one call.
+pub const MAX_MEASURED_FRAMES: i32 = 600;
 
 /// Why a call failed. The strings from [`ErrorCode::as_str`] are part of the
 /// API: scripts match on them.
@@ -94,6 +101,31 @@ impl ApiError {
     }
 }
 
+fn invalid(message: String) -> ApiError {
+    ApiError::new(ErrorCode::InvalidArgument, message)
+}
+
+/// Whether the right of the screen is meant.
+fn right_side(side: Option<&str>) -> Result<Option<bool>, ApiError> {
+    match side {
+        None => Ok(None),
+        Some("right") => Ok(Some(true)),
+        Some("left") => Ok(Some(false)),
+        Some(other) => Err(invalid(format!(
+            "a side is \"left\" or \"right\", not \"{other}\""
+        ))),
+    }
+}
+
+fn check_frame(frame: i32) -> Result<i32, ApiError> {
+    if (0..=MAX_FRAME).contains(&frame) {
+        return Ok(frame);
+    }
+    Err(invalid(format!(
+        "a frame is from 0 (the rest pose) to {MAX_FRAME}"
+    )))
+}
+
 /// A name as the API takes it: trimmed, not empty, not too long.
 fn check_name<'n>(name: &'n str, what: &str) -> Result<&'n str, ApiError> {
     let name = name.trim();
@@ -137,22 +169,61 @@ pub struct DocumentInfo {
     pub api_version: &'static str,
 }
 
+/// A sound layer's timing.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AudioInfo {
+    pub id: u32,
+    /// The frame the sound starts on.
+    pub start: i32,
+    pub volume: f32,
+    /// How long the sound is; none when its file cannot be read.
+    pub seconds: Option<f32>,
+}
+
+/// A video layer's clip and timing.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct VideoInfo {
+    pub id: u32,
+    /// Where the file was when it was imported.
+    pub source: String,
+    /// Size in document units.
+    pub width: f32,
+    pub height: f32,
+    /// The file's picture size in pixels, and its frame rate.
+    pub pixels: [u32; 2],
+    pub fps: f32,
+    /// The whole clip's length, and the part shown, in seconds.
+    pub duration: f32,
+    pub trim_in: f32,
+    pub trim_out: f32,
+    /// The first and last project frames that show it.
+    pub start: i32,
+    pub last: i32,
+    pub sound: bool,
+    pub volume: f32,
+}
+
 /// One layer, wherever it sits in the tree.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LayerInfo {
     pub id: u32,
     pub name: String,
     /// The layer's type in the file format: `"vector"`, `"group"`, `"bone"`,
-    /// `"image"`, `"frames"`, `"switch"` or `"audio"`.
+    /// `"image"`, `"frames"`, `"switch"`, `"audio"`, `"text"` or `"video"`.
     pub kind: &'static str,
     /// The group, bone layer or switch layer holding it; `null` at the top.
     pub parent: Option<u32>,
     pub visible: bool,
     pub locked: bool,
+    /// False for a reference layer that exports and renders leave out.
+    pub render: bool,
     /// Layers directly inside it.
     pub children: usize,
     /// What made its content, when a tool rather than the artist did.
     pub provenance: Option<Provenance>,
+    /// Where a picture found online came from, with its licence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credit: Option<fanimate_core::Credit>,
     /// How it is mixed with the others: `blend` (`"normal"`, `"multiply"`,
     /// `"screen"`, `"add"`), `mask` (`"none"`, `"add"`, `"subtract"`),
     /// `unmasked`, `clip` and `flatten`. Settings that are off are left out, and
@@ -173,6 +244,34 @@ pub struct CompositeChange {
     pub flatten: Option<bool>,
 }
 
+/// Where a bone layer's bones are over a range of frames, and what is wrong
+/// with the movement. Positions are canvas pixels, y down, without the camera.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MotionReport {
+    /// The first and last frame checked.
+    pub first: i32,
+    pub last: i32,
+    /// The canvas y the feet stand on; `null` for a rig without legs.
+    pub ground: Option<f32>,
+    /// What is wrong, one sentence each with frame numbers. Empty when the
+    /// checks found nothing.
+    pub faults: Vec<String>,
+    /// What was not checked, and why.
+    pub notes: Vec<String>,
+    /// The frames the positions below are for.
+    pub frames: Vec<i32>,
+    pub bones: Vec<BoneTrack>,
+}
+
+/// One bone's joint and tip, as `[x, y]`, on each of the report's frames.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BoneTrack {
+    pub id: u32,
+    pub name: String,
+    pub joint: Vec<[f32; 2]>,
+    pub tip: Vec<[f32; 2]>,
+}
+
 /// One bone of a bone layer. Bones are named by `id`, which never changes,
 /// not by their place in the list, which does when a bone is reparented.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -181,7 +280,27 @@ pub struct BoneInfo {
     pub name: String,
     /// The parent bone's id; `null` for a root bone.
     pub parent: Option<u32>,
+    /// The length the bone is built with.
     pub length: f32,
+    /// What the length is multiplied by on the frame asked for (1 when the
+    /// bone does not stretch).
+    pub stretch: f32,
+    /// Where the joint is on the frame asked for, in the bone layer's space.
+    pub x: f32,
+    pub y: f32,
+    /// Where the bone's far end is.
+    pub tip_x: f32,
+    pub tip_y: f32,
+    /// The angle from its parent in the rest pose, degrees (what
+    /// [`Api::set_bone_angle`] takes).
+    pub rest_degrees: f32,
+    /// The angle from its parent on the frame asked for.
+    pub degrees: f32,
+    /// The lowest and highest angle from its parent the bone may turn to,
+    /// degrees; `null` when it may turn any way.
+    pub limits: Option<[f32; 2]>,
+    /// Dragging a bone further down the chain leaves a pinned bone still.
+    pub pinned: bool,
 }
 
 /// The font families a text layer can name.
@@ -258,6 +377,7 @@ pub struct TransformKey {
 
 /// One key for [`Api::set_bone_keys`].
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BoneKey {
     pub bone: u32,
     /// The angle relative to the bone's parent.
@@ -269,6 +389,7 @@ pub struct BoneKey {
 
 /// A path for [`Api::add_path`].
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PathSpec {
     /// SVG path data.
     pub d: String,
@@ -282,7 +403,7 @@ pub struct PathSpec {
 
 /// A shape to draw on a vector layer: its box, and how it looks.
 #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ShapeSpec {
     /// `"rectangle"` or `"ellipse"`.
     pub kind: String,
@@ -301,9 +422,63 @@ pub struct ShapeSpec {
     pub stroke_width: Option<f32>,
 }
 
+/// One shape of a vector layer, as [`Api::shapes`] lists it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ShapeInfo {
+    /// Its place in the layer, back to front.
+    pub index: usize,
+    pub name: String,
+    /// The box of its outline in the layer's space.
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Its colours on the playhead frame, `null` for none.
+    pub fill: Option<String>,
+    pub stroke: Option<String>,
+    pub stroke_width: Option<f32>,
+}
+
+/// What [`Api::set_shape`] changes. A field left out is left as it is.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShapeChange {
+    pub name: Option<String>,
+    /// A colour like `#RRGGBB`, or `"none"`.
+    pub fill: Option<String>,
+    pub stroke: Option<String>,
+    pub stroke_width: Option<f32>,
+    /// The box the outline is moved and stretched into.
+    pub x: Option<f32>,
+    pub y: Option<f32>,
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    /// A new outline as SVG path data, in place of the old one.
+    pub path: Option<String>,
+}
+
+/// Where [`Api::reach`] got to.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ReachInfo {
+    /// The bone's tip on the canvas, in pixels.
+    pub x: f32,
+    pub y: f32,
+    /// How far that is from the point asked for, in pixels.
+    pub off: f32,
+    /// The bones that were keyed, the bone itself first.
+    pub bones: Vec<BoneTurn>,
+}
+
+/// One bone's angle from its parent after [`Api::reach`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BoneTurn {
+    pub bone: u32,
+    pub degrees: f32,
+}
+
 /// A gradient for [`Api::set_gradient`].
 #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct GradientSpec {
     /// `"linear"` or `"radial"`.
     pub kind: String,
@@ -321,6 +496,7 @@ pub struct GradientSpec {
 
 /// One colour of a [`GradientSpec`].
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GradientStopSpec {
     /// From 0, the start (or centre), to 1, the end (or edge).
     pub at: f32,
@@ -409,8 +585,8 @@ fn axis_of(axis: &str) -> Result<fanimate_core::actions::ControllerAxis, ApiErro
 /// The most bones a bone layer takes through the API.
 pub const MAX_BONES: usize = 2_000;
 
-/// How a spring behaves; a field left out takes the default (stiffness 120,
-/// damping 8, inertia 1).
+/// How a spring behaves; a field left out takes the preset's value, or the
+/// default (stiffness 120, damping 8, inertia 1, movement 1) without one.
 #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
 #[serde(default)]
 pub struct SpringSettings {
@@ -424,6 +600,36 @@ pub struct SpringSettings {
     pub gravity: Option<f32>,
     /// How hard a steady wind blows bones to the right, -200 to 200 (negative blows left).
     pub wind: Option<f32>,
+    /// How much the travel of a bone's joint throws it (bouncing, walking), 0 to 10.
+    pub movement: Option<f32>,
+    /// `hair`, `tail`, `cloth` or `ear`.
+    pub preset: Option<String>,
+    /// Bake a swing that loops.
+    pub cycle: Option<bool>,
+    /// The bones stop at this height on the canvas (document y, downwards).
+    pub floor: Option<f32>,
+    /// Body parts the bones stay out of: `{"bone": id, "radius": number}`.
+    pub colliders: Option<Vec<fanimate_core::physics::Collider>>,
+}
+
+/// A swing that was baked on a bone layer.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SpringInfo {
+    /// The ids of the bones that carry it.
+    pub bones: Vec<u32>,
+    pub start: i32,
+    pub end: i32,
+    pub cycle: bool,
+    pub floor: Option<f32>,
+    pub colliders: Vec<fanimate_core::physics::Collider>,
+    pub stiffness: f32,
+    pub damping: f32,
+    pub inertia: f32,
+    pub movement: f32,
+    pub gravity: f32,
+    pub wind: f32,
+    /// The motion it was baked from has changed since: bake it again.
+    pub out_of_date: bool,
 }
 
 /// What importing captions made.
@@ -452,7 +658,7 @@ pub struct AnimatorInfo {
 /// Changes to a text layer's look. A field left out is left as it is; the
 /// numbers must be numbers (they are refused otherwise, not held in range).
 #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct TextStyle {
     pub family: Option<String>,
     pub size: Option<f32>,
@@ -464,6 +670,8 @@ pub struct TextStyle {
     /// `false` turns wrapping off (a missing value cannot say so in JSON: `null`
     /// and left out are the same thing).
     pub wrap: Option<bool>,
+    /// The colour of the letters, `#RRGGBB` or `#RRGGBBAA`.
+    pub color: Option<String>,
 }
 /// A colour of the project and how many paints show it (see [`Api::palette`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -506,6 +714,73 @@ pub struct AutoRigged {
     pub bound: usize,
     /// Names of layers that said no body part and were left where they were.
     pub left_out: Vec<String>,
+    /// How the character was read: `front` or `side`.
+    pub view: &'static str,
+    /// For a side view, the way it faces: `left` or `right`.
+    pub facing: Option<&'static str>,
+    /// What had to be assumed, as sentences.
+    pub notes: Vec<String>,
+}
+
+/// The camera on one frame.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CameraInfo {
+    /// How far the middle of the picture is from the middle of the canvas.
+    pub x: f32,
+    pub y: f32,
+    /// 1 sees the whole canvas, 2 half of it.
+    pub zoom: f32,
+    /// Degrees, positive clockwise.
+    pub roll: f32,
+    /// Frames with a camera key.
+    pub keys: Vec<i32>,
+}
+
+/// One camera key: a value left out keeps what the camera has there.
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CameraKeySpec {
+    pub frame: i32,
+    pub x: Option<f32>,
+    pub y: Option<f32>,
+    pub zoom: Option<f32>,
+    pub roll: Option<f32>,
+    pub interp: Option<serde_json::Value>,
+}
+
+/// From `frame` on, the switch layer shows the child named `show`.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchKeySpec {
+    pub frame: i32,
+    pub show: String,
+}
+
+/// A mouth shape (Rhubarb's A to H and X) starting `time` seconds into the line.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CueSpec {
+    pub time: f32,
+    pub shape: String,
+}
+
+/// A saved style of the project.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StyleInfo {
+    pub name: String,
+    pub line: String,
+    pub width: f32,
+    pub fill: Option<String>,
+    pub outline: bool,
+}
+
+/// What a ready-made movement keyed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MovementInfo {
+    pub first: i32,
+    pub last: i32,
+    /// What could not be done and why.
+    pub notes: Vec<String>,
 }
 
 /// A handle on an editor that scripts act through.
@@ -558,6 +833,105 @@ impl<'a> Api<'a> {
         out
     }
 
+    pub fn video(&self, id: u32) -> Result<VideoInfo, ApiError> {
+        self.require(id)?;
+        let Some(LayerKind::Video(v)) = self.editor.doc.find(LayerId(id)).map(|l| &l.kind) else {
+            return Err(invalid(format!("layer {id} is not a video layer")));
+        };
+        Ok(VideoInfo {
+            id,
+            source: v.source.clone(),
+            width: v.width,
+            height: v.height,
+            pixels: v.pixels,
+            fps: v.source_fps,
+            duration: v.duration,
+            trim_in: v.trim_in,
+            trim_out: v.trim_out,
+            start: v.start,
+            last: v.last_frame(self.editor.doc.fps),
+            sound: v.sound,
+            volume: v.volume,
+        })
+    }
+
+    /// A sound layer's start frame, volume and length.
+    pub fn audio(&self, id: u32) -> Result<AudioInfo, ApiError> {
+        self.require(id)?;
+        let Some(LayerKind::Audio(a)) = self.editor.doc.find(LayerId(id)).map(|l| &l.kind) else {
+            return Err(invalid(format!("layer {id} is not a sound layer")));
+        };
+        let seconds = self
+            .editor
+            .doc
+            .media
+            .get(&a.media)
+            .and_then(|f| fanimate_editor::sound_info(&f.bytes).ok())
+            .map(|i| i.seconds);
+        Ok(AudioInfo {
+            id,
+            start: a.start,
+            volume: a.volume,
+            seconds,
+        })
+    }
+
+    /// Move a sound layer to a start frame or change its volume (0 to 2):
+    /// what is left out stays.
+    pub fn set_audio(
+        &mut self,
+        id: u32,
+        start: Option<i32>,
+        volume: Option<f32>,
+    ) -> Result<AudioInfo, ApiError> {
+        let now = self.audio(id)?;
+        if volume.is_some_and(|v| !v.is_finite()) {
+            return Err(invalid("volume is a number".into()));
+        }
+        self.edit("Change sound", |ed| {
+            ed.checkpoint("Change sound");
+            ed.set_audio(
+                LayerId(id),
+                start.unwrap_or(now.start),
+                volume.unwrap_or(now.volume),
+            );
+            Ok(())
+        })?;
+        self.audio(id)
+    }
+
+    /// Move, trim or turn up a video layer: what is left out stays. The trim
+    /// is in seconds of the clip and is kept inside it.
+    pub fn set_video(
+        &mut self,
+        id: u32,
+        start: Option<i32>,
+        trim_in: Option<f32>,
+        trim_out: Option<f32>,
+        volume: Option<f32>,
+    ) -> Result<VideoInfo, ApiError> {
+        let now = self.video(id)?;
+        if [trim_in, trim_out, volume]
+            .iter()
+            .flatten()
+            .any(|v| !v.is_finite())
+        {
+            return Err(invalid("trim_in, trim_out and volume are numbers".into()));
+        }
+        self.edit("Change video", |ed| {
+            ed.checkpoint("Change video");
+            ed.set_video(
+                LayerId(id),
+                start.unwrap_or(now.start),
+                trim_in.unwrap_or(now.trim_in),
+                trim_out.unwrap_or(now.trim_out),
+                volume.unwrap_or(now.volume),
+            );
+            Ok(())
+        })?;
+        self.video(id)
+    }
+
     pub fn layer(&self, id: u32) -> Result<LayerInfo, ApiError> {
         self.layers()
             .into_iter()
@@ -566,19 +940,116 @@ impl<'a> Api<'a> {
     }
 
     /// The bones of a bone layer, parents before children, each named by its
-    /// id. Fails with `not_found` if the layer is not a bone layer.
+    /// id, as posed on the playhead frame. Fails with `not_found` if the
+    /// layer is not a bone layer.
     pub fn bones(&self, layer: u32) -> Result<Vec<BoneInfo>, ApiError> {
+        self.bones_at(layer, None)
+    }
+
+    /// [`bones`](Self::bones) on a given frame (the playhead when left out).
+    pub fn bones_at(&self, layer: u32, frame: Option<i32>) -> Result<Vec<BoneInfo>, ApiError> {
+        let at = match frame {
+            Some(frame) => check_frame(frame)? as f32,
+            None => self.editor.frame,
+        };
         let skeleton = self.skeleton(layer)?;
+        let (mut angles, mut poses) = (Vec::new(), Vec::new());
+        skeleton.angles(at, &mut angles);
+        skeleton.pose_from_at(&angles, at, &mut poses);
         Ok(skeleton
             .bones
             .iter()
-            .map(|b| BoneInfo {
-                id: b.id,
-                name: b.name.clone(),
-                parent: b.parent.and_then(|p| skeleton.bones.get(p)).map(|p| p.id),
-                length: b.length,
+            .enumerate()
+            .map(|(i, b)| {
+                let joint = poses[i].translation;
+                let tip = skeleton.tip_at(&poses, i, at);
+                BoneInfo {
+                    id: b.id,
+                    name: b.name.clone(),
+                    parent: b.parent.and_then(|p| skeleton.bones.get(p)).map(|p| p.id),
+                    length: b.length,
+                    stretch: b.stretch_at(at),
+                    x: joint.x,
+                    y: joint.y,
+                    tip_x: tip.x,
+                    tip_y: tip.y,
+                    rest_degrees: b.angle.base.to_degrees(),
+                    degrees: angles[i].to_degrees(),
+                    limits: b.limits.map(|l| l.map(f32::to_degrees)),
+                    pinned: b.pinned,
+                }
             })
             .collect())
+    }
+
+    /// Where every joint and tip of a bone layer is over a range of frames,
+    /// in canvas pixels, and what is wrong with the movement. Every frame is
+    /// checked; `step` only thins the positions given back.
+    pub fn measure_motion(
+        &self,
+        layer: u32,
+        start: Option<i32>,
+        end: Option<i32>,
+        step: Option<u32>,
+        bones: Option<Vec<u32>>,
+        ground: Option<f32>,
+    ) -> Result<MotionReport, ApiError> {
+        let skeleton = self.skeleton(layer)?;
+        let doc = &self.editor.doc;
+        let first = check_frame(start.unwrap_or(doc.start))?;
+        let last = check_frame(end.unwrap_or_else(|| doc.end.max(first)))?;
+        if last < first || last - first >= MAX_MEASURED_FRAMES {
+            return Err(invalid(format!(
+                "end comes after start, with at most {MAX_MEASURED_FRAMES} frames between them"
+            )));
+        }
+        if ground.is_some_and(|g| !g.is_finite()) {
+            return Err(invalid("ground is a height on the canvas, in pixels".into()));
+        }
+        let wanted: Vec<usize> = match bones {
+            None => (0..skeleton.bones.len()).collect(),
+            Some(ids) => ids
+                .iter()
+                .map(|&id| skeleton.index_of(id).ok_or_else(|| ApiError::no_bone(layer, id)))
+                .collect::<Result<_, _>>()?,
+        };
+        // at most 24 frames of positions unless the caller asks for more
+        let count = (last - first + 1) as u32;
+        let step = step.unwrap_or_else(|| count.div_ceil(24)).max(1);
+        let mut frames: Vec<i32> = (first..=last).step_by(step as usize).collect();
+        if frames.last() != Some(&last) {
+            frames.push(last);
+        }
+        let mut tracks: Vec<BoneTrack> = wanted
+            .iter()
+            .map(|&i| BoneTrack {
+                id: skeleton.bones[i].id,
+                name: skeleton.bones[i].name.clone(),
+                joint: Vec::new(),
+                tip: Vec::new(),
+            })
+            .collect();
+        let tenth = |v: f32| (v * 10.0).round() / 10.0;
+        for &frame in &frames {
+            let points = measure::bone_points(doc, LayerId(layer), frame as f32)
+                .ok_or_else(|| ApiError::no_layer(layer))?;
+            for (track, &i) in tracks.iter_mut().zip(&wanted) {
+                let (joint, tip) = points[i];
+                track.joint.push([tenth(joint.x), tenth(joint.y)]);
+                track.tip.push([tenth(tip.x), tenth(tip.y)]);
+            }
+        }
+        let checked = measure::check(doc, LayerId(layer), first..=last, ground)
+            .ok_or_else(|| ApiError::no_layer(layer))?;
+        Ok(MotionReport {
+            first,
+            last,
+            ground: checked.ground.map(tenth),
+            faults: checked.faults,
+            notes: checked.notes,
+            frames,
+            bones: tracks,
+        })
     }
 
     /// The font families a text layer can use: the shipped ones and the ones
@@ -666,6 +1137,23 @@ impl<'a> Api<'a> {
         })
     }
 
+    /// Leave a layer out of renders and exports (`render` false), or put it
+    /// back. It stays on the canvas either way.
+    pub fn set_layer_render(&mut self, id: u32, render: bool) -> Result<(), ApiError> {
+        self.require(id)?;
+        self.edit(
+            if render {
+                "Render layer"
+            } else {
+                "Do not render layer"
+            },
+            |ed| {
+                ed.set_render(LayerId(id), render);
+                Ok(())
+            },
+        )
+    }
+
     /// Record what made a layer's content, or clear the record with `None`.
     /// The tools that generate layers call this so the file says so.
     pub fn set_layer_provenance(&mut self, id: u32, provenance: Option<Provenance>) -> Result<(), ApiError> {
@@ -726,8 +1214,10 @@ impl<'a> Api<'a> {
                 "the text style needs numbers",
             ));
         }
+        let fill = colour(style.color.as_deref(), "text colour")?;
         self.edit("Change text", |ed| {
             ed.edit_text(LayerId(layer), "Change text", |l| {
+                l.fill = fill.unwrap_or(l.fill);
                 if let Some(family) = style.family {
                     l.family = family;
                 }
@@ -1575,8 +2065,22 @@ impl<'a> Api<'a> {
     /// Auto-rig: build a skeleton for vector `layers` (all in one list) from
     /// their names and places, bind each to the bone of its part, and put
     /// them in a new bone layer. A layer named like no body part stays where
-    /// it is. The new layer is marked with the `auto-rig` tool.
-    pub fn auto_rig(&mut self, layers: Vec<u32>) -> Result<AutoRigged, ApiError> {
+    /// it is. The new layer is marked with the `auto-rig` tool. `view` is
+    /// `front` or `side`; left out, it is worked out from the layers (a side
+    /// view names its limbs near and far, or stacks them). The layers are
+    /// given in any order: the order they are stacked in is what counts.
+    pub fn auto_rig(&mut self, layers: Vec<u32>, view: Option<&str>) -> Result<AutoRigged, ApiError> {
+        let view = match view {
+            None => None,
+            Some("front") => Some(View::Front),
+            Some("side") => Some(View::Side),
+            Some(other) => {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("the view is \"front\" or \"side\", not \"{other}\""),
+                ));
+            }
+        };
         for id in &layers {
             if self.editor.doc.find(LayerId(*id)).is_none() {
                 return Err(ApiError::no_layer(*id));
@@ -1584,12 +2088,15 @@ impl<'a> Api<'a> {
         }
         let ids: Vec<LayerId> = layers.into_iter().map(LayerId).collect();
         self.edit("Auto-rig", |ed| {
-            ed.auto_rig(&ids)
+            ed.auto_rig_as(&ids, view)
                 .map(|s| AutoRigged {
                     layer: s.layer.0,
                     bones: s.bones,
                     bound: s.bound,
                     left_out: s.unbound,
+                    view: s.view.name(),
+                    facing: (s.view == View::Side).then_some(if s.faces_left { "left" } else { "right" }),
+                    notes: s.notes,
                 })
                 .map_err(|e| ApiError::new(ErrorCode::InvalidArgument, e))
         })
@@ -1695,6 +2202,63 @@ impl<'a> Api<'a> {
         })
     }
 
+    /// Put a bone's joint at `x`, `y` (in the parent's space, the layer's for
+    /// a root) and make it `length` long. A value left out stays as it is.
+    /// Without a `frame`, or on frame 0, this changes how the bone is built;
+    /// on a later frame it keys the movement and the stretch.
+    pub fn set_bone_shape(
+        &mut self,
+        layer: u32,
+        bone: u32,
+        x: Option<f32>,
+        y: Option<f32>,
+        length: Option<f32>,
+        frame: Option<i32>,
+    ) -> Result<(), ApiError> {
+        let frame = frame.map(check_frame).transpose()?.unwrap_or(0);
+        let fits = |v: Option<f32>| v.is_none_or(|v| v.is_finite() && v.abs() < 1.0e6);
+        if !(fits(x) && fits(y) && fits(length)) || length.is_some_and(|l| l < 0.0) {
+            return Err(ApiError::new(
+                ErrorCode::InvalidArgument,
+                "a bone needs a position and a length that are numbers, the length not negative",
+            ));
+        }
+        let index = self
+            .skeleton(layer)?
+            .index_of(bone)
+            .ok_or_else(|| ApiError::no_bone(layer, bone))?;
+        self.edit("Transform bone", |ed| {
+            let keying = ed.keying();
+            if let Some(LayerKind::Bone { skeleton, .. }) =
+                ed.doc.find_mut(LayerId(layer)).map(|l| &mut l.kind)
+            {
+                let b = &mut skeleton.bones[index];
+                let at = frame as f32;
+                let mut place = b.origin + b.shift_at(at);
+                place.x = x.unwrap_or(place.x);
+                place.y = y.unwrap_or(place.y);
+                if frame <= keying.base {
+                    b.origin = place - b.shift_at(at);
+                    if let Some(length) = length {
+                        b.length = length / b.stretch_at(at);
+                    }
+                } else {
+                    if x.is_some() || y.is_some() {
+                        b.shift.write(frame, place - b.origin, keying);
+                    }
+                    // a bone built with no length has nothing to stretch
+                    if let Some(length) = length
+                        && b.length >= 1e-4
+                    {
+                        let by = (length / b.length).clamp(MIN_STRETCH, MAX_STRETCH);
+                        b.stretch.write(frame, by, keying);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Set many bone angles in one call, one undo step: a whole walk, or a
     /// pose of every bone. If one is wrong, none is set. Returns how many
     /// were set.
@@ -1738,8 +2302,8 @@ impl<'a> Api<'a> {
         })
     }
 
-    /// Make bones follow their keys on a spring, thrown about by the bones
-    /// above them, and write the swing as keys on every frame from `start` to
+    /// Make bones follow their keys on a spring, thrown about by the turning
+    /// and travel of what carries them, and write the swing as keys on every frame from `start` to
     /// `end` (the whole animation when left out), replacing their keys there.
     /// Bones are named by id; order does not matter. Returns how many keys
     /// were written.
@@ -1752,32 +2316,133 @@ impl<'a> Api<'a> {
         end: Option<i32>,
     ) -> Result<usize, ApiError> {
         self.skeleton(layer)?;
-        let params = fanimate_core::physics::SpringParams {
-            stiffness: settings
-                .stiffness
-                .unwrap_or(fanimate_core::physics::SpringParams::default().stiffness),
-            damping: settings
-                .damping
-                .unwrap_or(fanimate_core::physics::SpringParams::default().damping),
-            inertia: settings
-                .inertia
-                .unwrap_or(fanimate_core::physics::SpringParams::default().inertia),
-            gravity: settings.gravity.unwrap_or(0.0),
-            wind: settings.wind.unwrap_or(0.0),
+        let base = match &settings.preset {
+            Some(name) => fanimate_core::physics::SpringPreset::from_name(name)
+                .ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("a preset is hair, tail, cloth or ear, not \"{name}\""),
+                    )
+                })?
+                .params(),
+            None => fanimate_core::physics::SpringParams::default(),
         };
-        if !params.is_sound() {
+        let setup = fanimate_core::physics::SpringSetup {
+            params: fanimate_core::physics::SpringParams {
+                stiffness: settings.stiffness.unwrap_or(base.stiffness),
+                damping: settings.damping.unwrap_or(base.damping),
+                inertia: settings.inertia.unwrap_or(base.inertia),
+                movement: settings.movement.unwrap_or(base.movement),
+                gravity: settings.gravity.unwrap_or(base.gravity),
+                wind: settings.wind.unwrap_or(base.wind),
+            },
+            cycle: settings.cycle.unwrap_or(false),
+            floor: settings.floor,
+            colliders: settings.colliders.unwrap_or_default(),
+        };
+        if !setup.is_sound() {
             return Err(ApiError::new(
                 ErrorCode::InvalidArgument,
-                "the stiffness is 0 to 10000, the damping 0 to 1000, the inertia 0 to 10, the gravity 0 to 200 and the wind -200 to 200",
+                "the stiffness is 0 to 10000, the damping 0 to 1000, the inertia and movement 0 to 10, the gravity 0 to 200, the wind -200 to 200, and there are at most 32 colliders with a radius of 0 or more",
             ));
+        }
+        for c in &setup.colliders {
+            if self.skeleton(layer)?.index_of(c.bone).is_none() {
+                return Err(ApiError::no_bone(layer, c.bone));
+            }
         }
         let (first, last) = (
             start.unwrap_or(self.editor.doc.start),
             end.unwrap_or(self.editor.doc.end),
         );
         self.edit("Bake spring motion", |ed| {
-            ed.bake_spring(LayerId(layer), bones, params, first, last)
+            ed.bake_spring_with(LayerId(layer), bones, &setup, first, last)
+                .map(|report| report.keys)
                 .map_err(|e| ApiError::new(ErrorCode::InvalidArgument, e))
+        })
+    }
+
+    /// The swings baked on a bone layer, and whether each is out of date.
+    pub fn springs(&self, layer: u32) -> Result<Vec<SpringInfo>, ApiError> {
+        Ok(self
+            .skeleton(layer)?
+            .springs
+            .iter()
+            .map(|r| SpringInfo {
+                bones: r.bones.iter().map(|b| b.bone).collect(),
+                start: r.start,
+                end: r.end,
+                cycle: r.cycle,
+                floor: r.floor,
+                colliders: r.colliders.clone(),
+                stiffness: r.settings.stiffness,
+                damping: r.settings.damping,
+                inertia: r.settings.inertia,
+                movement: r.settings.movement,
+                gravity: r.settings.gravity,
+                wind: r.settings.wind,
+                out_of_date: self.editor.swing_out_of_date(LayerId(layer), r),
+            })
+            .collect())
+    }
+
+    /// Take the baked swing off bones named by id: the keys they had before
+    /// the bake come back. Returns how many bones changed.
+    pub fn remove_spring(&mut self, layer: u32, bones: &[u32]) -> Result<usize, ApiError> {
+        self.skeleton(layer)?;
+        self.edit("Remove spring motion", |ed| {
+            ed.remove_spring(LayerId(layer), bones)
+                .map_err(|e| ApiError::new(ErrorCode::InvalidArgument, e))
+        })
+    }
+
+    /// Hold a bone between two angles from its parent, in degrees, or free it
+    /// by leaving both out. Posing, IK and springs keep inside them.
+    pub fn set_bone_limits(
+        &mut self,
+        layer: u32,
+        bone: u32,
+        min: Option<f32>,
+        max: Option<f32>,
+    ) -> Result<(), ApiError> {
+        let limits = match (min, max) {
+            (None, None) => None,
+            (Some(lo), Some(hi)) if (-360.0..=360.0).contains(&lo) && (lo..=360.0).contains(&hi) => {
+                Some([lo.to_radians(), hi.to_radians()])
+            }
+            _ => {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidArgument,
+                    "give both min and max, from -360 to 360 with min not above max, or neither",
+                ));
+            }
+        };
+        self.change_bone(layer, bone, "Change bone limits", |b| b.limits = limits)
+    }
+
+    /// Pin a bone so that dragging the bones below it leaves it still.
+    pub fn set_bone_pinned(&mut self, layer: u32, bone: u32, pinned: bool) -> Result<(), ApiError> {
+        self.change_bone(layer, bone, "Pin bone", |b| b.pinned = pinned)
+    }
+
+    fn change_bone(
+        &mut self,
+        layer: u32,
+        bone: u32,
+        label: &str,
+        change: impl FnOnce(&mut fanimate_core::Bone),
+    ) -> Result<(), ApiError> {
+        let index = self
+            .skeleton(layer)?
+            .index_of(bone)
+            .ok_or_else(|| ApiError::no_bone(layer, bone))?;
+        self.edit(label, |ed| {
+            if let Some(LayerKind::Bone { skeleton, .. }) =
+                ed.doc.find_mut(LayerId(layer)).map(|l| &mut l.kind)
+            {
+                change(&mut skeleton.bones[index]);
+            }
+            Ok(())
         })
     }
 
@@ -2084,19 +2749,23 @@ impl<'a> Api<'a> {
                     ApiError::new(
                         ErrorCode::InvalidArgument,
                         format!(
-                            "\"{other}\" is not a property: use position, rotation, scale, opacity, order or bone:<id>"
+                            "\"{other}\" is not a property: use position, rotation, scale, opacity, order, bone:<id>, bonemove:<id> or bonestretch:<id>"
                         ),
                     )
                 };
-                let id: u32 = other
-                    .strip_prefix("bone:")
-                    .and_then(|n| n.parse().ok())
-                    .ok_or_else(bad)?;
+                let (kind, id) = other.split_once(':').ok_or_else(bad)?;
+                let channel: fn(usize) -> ChannelId = match kind {
+                    "bone" => ChannelId::Bone,
+                    "bonemove" => ChannelId::BoneMove,
+                    "bonestretch" => ChannelId::BoneStretch,
+                    _ => return Err(bad()),
+                };
+                let id: u32 = id.parse().map_err(|_| bad())?;
                 let index = self
                     .skeleton(layer)?
                     .index_of(id)
                     .ok_or_else(|| ApiError::no_bone(layer, id))?;
-                ChannelId::Bone(index)
+                channel(index)
             }
         })
     }
@@ -2111,6 +2780,10 @@ impl<'a> Api<'a> {
             ChannelId::Opacity => "opacity".to_owned(),
             ChannelId::Order => "order".to_owned(),
             ChannelId::Bone(i) => format!("bone:{}", self.skeleton(layer).ok()?.bones.get(i)?.id),
+            ChannelId::BoneMove(i) => format!("bonemove:{}", self.skeleton(layer).ok()?.bones.get(i)?.id),
+            ChannelId::BoneStretch(i) => {
+                format!("bonestretch:{}", self.skeleton(layer).ok()?.bones.get(i)?.id)
+            }
             _ => return None,
         })
     }
@@ -2376,6 +3049,716 @@ impl<'a> Api<'a> {
     }
 
     // ------------------------------------------------------------------
+    // The camera, switch layers, lip sync, styles, keys
+
+    /// The camera on a frame (the rest pose when left out), and where it has keys.
+    pub fn camera(&self, frame: Option<i32>) -> Result<CameraInfo, ApiError> {
+        let at = check_frame(frame.unwrap_or(0))? as f32;
+        let camera = &self.editor.doc.camera;
+        let position = camera.position.sample(at);
+        Ok(CameraInfo {
+            x: position.x,
+            y: position.y,
+            zoom: camera.zoom.sample(at),
+            roll: camera.roll.sample(at).to_degrees(),
+            keys: camera.key_frames(),
+        })
+    }
+
+    /// Key the camera; one undo step.
+    pub fn set_camera_keys(&mut self, keys: Vec<CameraKeySpec>) -> Result<usize, ApiError> {
+        check_key_count(keys.len())?;
+        let mut ready = Vec::with_capacity(keys.len());
+        for key in keys {
+            ready.push(fanimate_editor::CameraKey {
+                frame: check_frame(key.frame)?,
+                x: key.x,
+                y: key.y,
+                zoom: key.zoom,
+                roll: key.roll.map(f32::to_radians),
+                interp: key.interp.map(parse_interpolation).transpose()?,
+            });
+        }
+        self.edit("Camera keys", |ed| {
+            ed.set_camera_keys(&ready).map_err(invalid)?;
+            Ok(ready.len())
+        })
+    }
+
+    /// Key which child a switch layer shows from each frame on.
+    pub fn set_switch_keys(&mut self, layer: u32, keys: Vec<SwitchKeySpec>) -> Result<usize, ApiError> {
+        self.require(layer)?;
+        check_key_count(keys.len())?;
+        let mut ready = Vec::with_capacity(keys.len());
+        for key in keys {
+            ready.push((check_frame(key.frame)?, key.show));
+        }
+        self.edit("Switch layer", |ed| {
+            ed.set_switch_keys(LayerId(layer), &ready).map_err(invalid)?;
+            Ok(ready.len())
+        })
+    }
+
+    /// Key a switch layer of mouth shapes: from `cues` when given, else from
+    /// how loud the sound layer `audio` is (the app's Lip Sync with Rhubarb
+    /// reads the sounds themselves and is better). Starts on frame `start`
+    /// (the sound's own start when left out). Returns how many cues named a
+    /// mouth the switch does not have.
+    pub fn lip_sync(
+        &mut self,
+        layer: u32,
+        audio: Option<u32>,
+        cues: Option<Vec<CueSpec>>,
+        start: Option<i32>,
+    ) -> Result<usize, ApiError> {
+        self.require(layer)?;
+        let (cues, from) = match (cues, audio) {
+            (Some(cues), _) => {
+                check_key_count(cues.len())?;
+                if cues.iter().any(|c| !(0.0..=3600.0).contains(&c.time)) {
+                    return Err(invalid("a cue's time is 0 to 3600 seconds".into()));
+                }
+                let mut cues: Vec<_> = cues
+                    .into_iter()
+                    .map(|c| fanimate_editor::MouthCue {
+                        start: c.time,
+                        value: c.shape,
+                    })
+                    .collect();
+                cues.sort_by(|a, b| a.start.total_cmp(&b.start));
+                let from = audio.and_then(|a| match &self.editor.doc.find(LayerId(a))?.kind {
+                    LayerKind::Audio(sound) => Some(sound.start),
+                    _ => None,
+                });
+                (cues, from.unwrap_or(1))
+            }
+            (None, Some(audio)) => {
+                self.require(audio)?;
+                self.editor.loudness_cues(LayerId(audio)).map_err(invalid)?
+            }
+            (None, None) => return Err(invalid("lip sync needs \"cues\" or \"audio\"".into())),
+        };
+        let start = check_frame(start.unwrap_or(from))?;
+        self.edit("Lip sync", |ed| {
+            ed.apply_lip_sync(LayerId(layer), &cues, start).map_err(invalid)
+        })
+    }
+
+    /// The styles saved with the project.
+    pub fn styles(&self) -> Vec<StyleInfo> {
+        self.editor
+            .doc
+            .styles
+            .iter()
+            .map(|s| StyleInfo {
+                name: s.name.clone(),
+                line: s.line.to_hex(),
+                width: s.width,
+                fill: s.fill.map(|c| c.to_hex()),
+                outline: s.outline,
+            })
+            .collect()
+    }
+
+    /// Give a vector layer's shapes (or one of them) a saved style by name.
+    /// Returns how many changed.
+    pub fn apply_style(&mut self, layer: u32, style: &str, index: Option<usize>) -> Result<usize, ApiError> {
+        self.require_vector(layer)?;
+        let preset = self
+            .editor
+            .doc
+            .styles
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(style))
+            .cloned()
+            .ok_or_else(|| ApiError::new(ErrorCode::NotFound, format!("there is no style \"{style}\"")))?;
+        self.edit("Apply style", |ed| {
+            ed.apply_style(LayerId(layer), index, &preset).map_err(invalid)
+        })
+    }
+
+    /// Delete the keys on `frames` of a layer (the camera when `layer` is left
+    /// out), in one property or all of them. Returns how many keys went.
+    pub fn delete_keys(
+        &mut self,
+        layer: Option<u32>,
+        channel: Option<&str>,
+        frames: Vec<i32>,
+    ) -> Result<usize, ApiError> {
+        use fanimate_core::ChannelId;
+        check_key_count(frames.len())?;
+        let channel = match (layer, channel) {
+            (_, None) => None,
+            (Some(layer), Some(name)) => {
+                self.require(layer)?;
+                Some(self.channel_of(layer, name)?)
+            }
+            (None, Some("position")) => Some(ChannelId::CameraPosition),
+            (None, Some("zoom")) => Some(ChannelId::CameraZoom),
+            (None, Some("roll")) => Some(ChannelId::CameraRoll),
+            (None, Some(other)) => {
+                return Err(invalid(format!(
+                    "the camera has position, zoom and roll, not \"{other}\""
+                )));
+            }
+        };
+        if let Some(layer) = layer {
+            self.require(layer)?;
+        }
+        self.edit("Delete keyframes", |ed| {
+            ed.delete_keys(layer.map(LayerId), channel, &frames)
+                .map_err(invalid)
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Posing, rigging and editing what is there
+
+    /// A guide on how to do something in Fanimate, or the list of guides
+    /// when no topic is named.
+    pub fn guide(&self, topic: Option<&str>) -> Result<String, ApiError> {
+        let Some(topic) = topic else {
+            let names: Vec<&str> = guides::TOPICS.iter().map(|(name, _)| *name).collect();
+            return Ok(format!("The guides: {}.", names.join(", ")));
+        };
+        guides::TOPICS
+            .iter()
+            .find(|(name, _)| *name == topic)
+            .map(|(_, text)| (*text).to_owned())
+            .ok_or_else(|| invalid(format!("there is no guide \"{topic}\"")))
+    }
+
+    /// The shapes of a vector layer, back to front.
+    pub fn shapes(&self, layer: u32) -> Result<Vec<ShapeInfo>, ApiError> {
+        self.require_vector(layer)?;
+        let at = self.editor.frame;
+        let Some(LayerKind::Vector { shapes }) = self.editor.doc.find(LayerId(layer)).map(|l| &l.kind) else {
+            return Ok(Vec::new());
+        };
+        Ok(shapes
+            .iter()
+            .enumerate()
+            .map(|(index, s)| {
+                let style = s.style_at(at);
+                let (min, max) = s
+                    .path_at(at)
+                    .tight_box()
+                    .map_or_else(Default::default, |b| (b.min, b.max));
+                ShapeInfo {
+                    index,
+                    name: s.name.clone(),
+                    x: min.x,
+                    y: min.y,
+                    width: max.x - min.x,
+                    height: max.y - min.y,
+                    fill: style.fill.map(|c| c.to_hex()),
+                    stroke: style.stroke.map(|s| s.color.to_hex()),
+                    stroke_width: style.stroke.map(|s| s.width),
+                }
+            })
+            .collect())
+    }
+
+    /// Draw several rectangles and ellipses in one undo step. If one is
+    /// wrong, none is drawn. Returns their indices.
+    pub fn add_shapes(&mut self, layer: u32, shapes: Vec<ShapeSpec>) -> Result<Vec<usize>, ApiError> {
+        check_key_count(shapes.len()).map_err(|_| invalid(format!("a call draws 1 to {MAX_KEYS} shapes")))?;
+        self.require_vector(layer)?;
+        let stamp = self.stamp.clone();
+        self.editor
+            .transaction("Add shapes", |ed| {
+                let mut api = Api { editor: ed, stamp };
+                shapes.into_iter().map(|s| api.add_shape(layer, s)).collect()
+            })
+            .map_err(|e| match e {
+                TxError::Playing => ApiError::new(ErrorCode::Playing, fanimate_editor::PAUSE_TO_EDIT),
+                TxError::Failed(e) => e,
+            })
+    }
+
+    /// Change a shape that is already drawn. Colours follow the keying rule
+    /// on `frame` (0 when left out); the rest is the same on every frame.
+    pub fn set_shape(
+        &mut self,
+        layer: u32,
+        index: usize,
+        change: ShapeChange,
+        frame: Option<i32>,
+    ) -> Result<(), ApiError> {
+        self.require_vector(layer)?;
+        self.check_unlocked(layer)?;
+        let frame = frame.map(check_frame).transpose()?.unwrap_or(0);
+        let paint = |value: &Option<String>, what: &str| match value.as_deref() {
+            None => Ok(None),
+            Some("none") => Ok(Some(None)),
+            Some(hex) => colour(Some(hex), what).map(Some),
+        };
+        let fill = paint(&change.fill, "fill")?;
+        let stroke = paint(&change.stroke, "stroke")?;
+        let numbers = [
+            change.x,
+            change.y,
+            change.width,
+            change.height,
+            change.stroke_width,
+        ];
+        if numbers
+            .iter()
+            .flatten()
+            .any(|n| !n.is_finite() || n.abs() > 1.0e6)
+            || [change.width, change.height].iter().flatten().any(|n| *n <= 0.0)
+            || change.stroke_width.is_some_and(|w| w < 0.0)
+        {
+            return Err(invalid(
+                "a shape needs numbers, a positive width and height, and a stroke width that is not negative"
+                    .into(),
+            ));
+        }
+        let name = match &change.name {
+            Some(name) => Some(check_name(name, "a shape")?.to_owned()),
+            None => None,
+        };
+        let outline = change
+            .path
+            .as_deref()
+            .map(fanimate_editor::path_from_svg)
+            .transpose()
+            .map_err(|e| ApiError::new(ErrorCode::InvalidArgument, e))?;
+        self.edit("Change shape", |ed| {
+            let keying = ed.keying();
+            let Some(LayerKind::Vector { shapes }) = ed.doc.find_mut(LayerId(layer)).map(|l| &mut l.kind)
+            else {
+                return Err(ApiError::no_layer(layer));
+            };
+            let shape = shapes
+                .get_mut(index)
+                .ok_or_else(|| invalid(format!("there is no shape {index} on layer {layer}")))?;
+            if let Some(name) = name {
+                shape.name = name;
+            }
+            if let Some(path) = outline {
+                if !shape.path_keys.is_empty() || shape.skin.is_some() {
+                    return Err(invalid(
+                        "that shape has point keys or is bound point by point: remove it and draw another"
+                            .into(),
+                    ));
+                }
+                shape.recut(path);
+                shape.widths = None;
+                shape.hidden_edge_flags.clear();
+            }
+            if change.x.is_some() || change.y.is_some() || change.width.is_some() || change.height.is_some() {
+                let old = shape
+                    .path
+                    .tight_box()
+                    .ok_or_else(|| invalid("that shape has no outline".into()))?;
+                let size = old.max - old.min;
+                // a flat side cannot be stretched
+                let scale = |to: Option<f32>, was: f32| to.filter(|_| was > 1e-4).map_or(1.0, |to| to / was);
+                let by = fanimate_core::Vec2::new(scale(change.width, size.x), scale(change.height, size.y));
+                let min =
+                    fanimate_core::Vec2::new(change.x.unwrap_or(old.min.x), change.y.unwrap_or(old.min.y));
+                let width = shape.style.stroke.map(|s| s.width);
+                shape.transform(
+                    fanimate_core::Affine2::from_translation(min)
+                        * fanimate_core::Affine2::from_scale(by)
+                        * fanimate_core::Affine2::from_translation(-old.min),
+                );
+                // resizing a box leaves its outline as thick as it was
+                if let (Some(stroke), Some(width)) = (&mut shape.style.stroke, width) {
+                    stroke.width = width;
+                }
+            }
+            match fill {
+                Some(None) => {
+                    shape.style.fill = None;
+                    shape.fill_keys.clear();
+                }
+                Some(Some(color)) if shape.gradient().is_some() || shape.style.fill.is_none() => {
+                    shape.set_gradient(None);
+                    shape.fill_keys.clear();
+                    shape.style.fill = Some(color);
+                }
+                Some(Some(color)) => shape.set_fill_at(frame, color, keying),
+                None => {}
+            }
+            match stroke {
+                Some(None) => {
+                    shape.style.stroke = None;
+                    shape.stroke_keys.clear();
+                }
+                Some(Some(color)) if shape.style.stroke.is_none() => {
+                    let width = change.stroke_width.unwrap_or(4.0);
+                    shape.style.stroke = Some(fanimate_core::Stroke { color, width });
+                }
+                Some(Some(color)) => shape.set_stroke_color_at(frame, color, keying),
+                None => {}
+            }
+            if let (Some(width), Some(stroke)) = (change.stroke_width, &mut shape.style.stroke) {
+                stroke.width = width;
+            }
+            Ok(())
+        })
+    }
+
+    /// Delete shapes of a vector layer. The shapes after them move down.
+    /// Returns how many went.
+    pub fn remove_shapes(&mut self, layer: u32, shapes: Vec<usize>) -> Result<usize, ApiError> {
+        self.require_vector(layer)?;
+        self.check_unlocked(layer)?;
+        let chosen: std::collections::BTreeSet<usize> = shapes.into_iter().collect();
+        let count = match self.editor.doc.find(LayerId(layer)).map(|l| &l.kind) {
+            Some(LayerKind::Vector { shapes }) => shapes.len(),
+            _ => 0,
+        };
+        if chosen.is_empty() || chosen.iter().any(|&i| i >= count) {
+            return Err(invalid(format!(
+                "layer {layer} has shapes 0 to {count}, not counting {count}"
+            )));
+        }
+        let indices: Vec<usize> = chosen.into_iter().collect();
+        self.edit("Delete shapes", |ed| {
+            ed.delete_layer_shapes(LayerId(layer), &indices);
+            Ok(indices.len())
+        })
+    }
+
+    /// Delete a bone. Its children join its parent and artwork bound to it
+    /// is let go.
+    pub fn remove_bone(&mut self, layer: u32, bone: u32) -> Result<(), ApiError> {
+        let index = self
+            .skeleton(layer)?
+            .index_of(bone)
+            .ok_or_else(|| ApiError::no_bone(layer, bone))?;
+        self.check_unlocked(layer)?;
+        self.edit("Delete bone", |ed| {
+            ed.delete_bone(BoneRef {
+                layer: LayerId(layer),
+                bone: index,
+            });
+            Ok(())
+        })
+    }
+
+    /// Hang a bone from another, or make it a root without `parent`. It stays
+    /// where it is. Returns whether it changed.
+    pub fn set_bone_parent(&mut self, layer: u32, bone: u32, parent: Option<u32>) -> Result<bool, ApiError> {
+        let skeleton = self.skeleton(layer)?;
+        let find = |id: u32| skeleton.index_of(id).ok_or_else(|| ApiError::no_bone(layer, id));
+        let index = find(bone)?;
+        let parent = parent.map(find).transpose()?;
+        if skeleton.bones[index].parent == parent {
+            return Ok(false);
+        }
+        let b = BoneRef {
+            layer: LayerId(layer),
+            bone: index,
+        };
+        if parent.is_some_and(|p| !self.editor.parent_choices(b).contains(&p)) {
+            return Err(invalid(
+                "a bone cannot hang from itself or from a bone below it".into(),
+            ));
+        }
+        self.check_unlocked(layer)?;
+        self.edit("Reparent bone", |ed| Ok(ed.set_bone_parent(b, parent)))
+    }
+
+    /// Put the point a layer turns and scales about, in the layer's own
+    /// space, leaving the artwork where it is. Returns whether it stays put
+    /// on every frame (not when the rotation or scale is animated).
+    pub fn set_layer_pivot(&mut self, id: u32, x: f32, y: f32) -> Result<bool, ApiError> {
+        self.require(id)?;
+        self.check_unlocked(id)?;
+        if !(x.is_finite() && y.is_finite() && x.abs() < 1.0e6 && y.abs() < 1.0e6) {
+            return Err(invalid("a pivot is a point".into()));
+        }
+        self.edit("Move pivot", |ed| {
+            Ok(ed.set_layer_pivot(LayerId(id), fanimate_core::Vec2::new(x, y)))
+        })
+    }
+
+    /// What a property does after its last key: `"off"` holds it, `"absolute"`
+    /// repeats the keys, `"relative"` repeats them adding the change each time
+    /// round. The camera's without `layer`. Returns whether it changed.
+    pub fn set_loop(&mut self, layer: Option<u32>, channel: &str, mode: &str) -> Result<bool, ApiError> {
+        use fanimate_core::{ChannelId, LoopMode};
+        let mode = match mode {
+            "off" => LoopMode::Off,
+            "absolute" => LoopMode::Absolute,
+            "relative" => LoopMode::Relative,
+            other => {
+                return Err(invalid(format!(
+                    "a loop is off, absolute or relative, not \"{other}\""
+                )));
+            }
+        };
+        let id = match layer {
+            Some(layer) => {
+                self.require(layer)?;
+                self.check_unlocked(layer)?;
+                self.channel_of(layer, channel)?
+            }
+            None => match channel {
+                "position" => ChannelId::CameraPosition,
+                "zoom" => ChannelId::CameraZoom,
+                "roll" => ChannelId::CameraRoll,
+                other => {
+                    return Err(invalid(format!(
+                        "the camera has position, zoom and roll, not \"{other}\""
+                    )));
+                }
+            },
+        };
+        // a property with no keys has nothing to repeat
+        let keyed = match layer {
+            Some(layer) => self
+                .curves(layer)?
+                .iter()
+                .any(|c| c.channel == channel && !c.keys.is_empty()),
+            None => {
+                let camera = &self.editor.doc.camera;
+                !match id {
+                    ChannelId::CameraPosition => camera.position.keys.is_empty(),
+                    ChannelId::CameraZoom => camera.zoom.keys.is_empty(),
+                    _ => camera.roll.keys.is_empty(),
+                }
+            }
+        };
+        let layer = layer.map(LayerId);
+        if !keyed || !self.editor.can_loop(layer, id) {
+            return Err(invalid(format!("\"{channel}\" has no keys to repeat")));
+        }
+        self.edit("Loop", |ed| Ok(ed.set_channel_loop(layer, id, mode)))
+    }
+
+    /// Put a bone's tip at a canvas point (the camera aside) on `frame` (0
+    /// when left out), turning it and the bones above it up to a pinned or
+    /// branching bone. A shin's tip is the ankle, a forearm's the wrist.
+    pub fn reach(
+        &mut self,
+        layer: u32,
+        bone: u32,
+        x: f32,
+        y: f32,
+        frame: Option<i32>,
+    ) -> Result<ReachInfo, ApiError> {
+        let index = self
+            .skeleton(layer)?
+            .index_of(bone)
+            .ok_or_else(|| ApiError::no_bone(layer, bone))?;
+        self.check_unlocked(layer)?;
+        let frame = frame.map(check_frame).transpose()?.unwrap_or(0);
+        if !(x.is_finite() && y.is_finite() && x.abs() < 1.0e6 && y.abs() < 1.0e6) {
+            return Err(invalid("x and y are a point on the canvas".into()));
+        }
+        let world = fanimate_core::physics::layer_world(&self.editor.doc, LayerId(layer), frame as f32);
+        if world.matrix2.determinant().abs() < 1e-8 {
+            return Err(invalid("the rig is scaled to nothing on that frame".into()));
+        }
+        let wanted = fanimate_core::Vec2::new(x, y);
+        let target = world.inverse().transform_point2(wanted);
+        self.edit("Reach", |ed| {
+            let b = BoneRef {
+                layer: LayerId(layer),
+                bone: index,
+            };
+            let (tip, turned) = ed
+                .reach_bone(b, target, frame)
+                .ok_or_else(|| ApiError::no_layer(layer))?;
+            let tip = world.transform_point2(tip);
+            let skeleton = ed
+                .skeleton(LayerId(layer))
+                .ok_or_else(|| ApiError::no_layer(layer))?;
+            let tenth = |v: f32| (v * 10.0).round() / 10.0;
+            Ok(ReachInfo {
+                x: tenth(tip.x),
+                y: tenth(tip.y),
+                off: tenth(tip.distance(wanted)),
+                bones: turned
+                    .iter()
+                    .map(|&(i, angle)| BoneTurn {
+                        bone: skeleton.bones[i].id,
+                        degrees: tenth(angle.to_degrees()),
+                    })
+                    .collect(),
+            })
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Ready-made movements: ordinary keys, one undo step each
+
+    /// Walk a rig, finding its bones by name. See `Editor::walk`.
+    pub fn walk(
+        &mut self,
+        layer: Option<u32>,
+        start: Option<i32>,
+        end: Option<i32>,
+        cycle: Option<u32>,
+        stride: Option<f32>,
+        in_place: bool,
+    ) -> Result<MovementInfo, ApiError> {
+        let settings = fanimate_editor::WalkSettings {
+            start: start.map(check_frame).transpose()?,
+            end: end.map(check_frame).transpose()?,
+            cycle,
+            stride,
+            in_place,
+        };
+        self.movement(layer, "Walk", |ed, target| ed.walk(target, settings))
+    }
+
+    /// Run a rig, finding its bones by name. See `Editor::run_cycle`.
+    pub fn run_cycle(
+        &mut self,
+        layer: Option<u32>,
+        start: Option<i32>,
+        end: Option<i32>,
+        cycle: Option<u32>,
+        stride: Option<f32>,
+        in_place: bool,
+    ) -> Result<MovementInfo, ApiError> {
+        let settings = fanimate_editor::RunSettings {
+            start: start.map(check_frame).transpose()?,
+            end: end.map(check_frame).transpose()?,
+            cycle,
+            stride,
+            in_place,
+        };
+        self.movement(layer, "Run", |ed, target| ed.run_cycle(target, settings))
+    }
+
+    /// Jump on the spot; `height` is a part of the leg's length.
+    pub fn jump(
+        &mut self,
+        layer: Option<u32>,
+        start: Option<i32>,
+        height: Option<f32>,
+    ) -> Result<MovementInfo, ApiError> {
+        let start = start.map(check_frame).transpose()?;
+        self.movement(layer, "Jump", |ed, target| ed.jump(target, start, height))
+    }
+
+    /// Breathing and shifting weight; `breath` is seconds for one breath.
+    pub fn idle(
+        &mut self,
+        layer: Option<u32>,
+        start: Option<i32>,
+        end: Option<i32>,
+        breath: Option<f32>,
+    ) -> Result<MovementInfo, ApiError> {
+        let start = start.map(check_frame).transpose()?;
+        let end = end.map(check_frame).transpose()?;
+        self.movement(layer, "Idle", |ed, target| ed.idle(target, start, end, breath))
+    }
+
+    /// A hand gesture for a speaking character: `side` is `"left"` or
+    /// `"right"` of the screen.
+    pub fn talk_gesture(
+        &mut self,
+        layer: Option<u32>,
+        start: Option<i32>,
+        beats: Option<u32>,
+        side: Option<&str>,
+    ) -> Result<MovementInfo, ApiError> {
+        let right = right_side(side)?;
+        let start = start.map(check_frame).transpose()?;
+        self.movement(layer, "Talk gesture", |ed, target| {
+            ed.talk_gesture(target, start, beats, right)
+        })
+    }
+
+    /// Wave with one arm: `side` is `"left"` or `"right"` of the screen.
+    pub fn wave(
+        &mut self,
+        layer: Option<u32>,
+        start: Option<i32>,
+        swings: Option<u32>,
+        side: Option<&str>,
+    ) -> Result<MovementInfo, ApiError> {
+        let right = right_side(side)?;
+        let start = start.map(check_frame).transpose()?;
+        self.movement(layer, "Wave", |ed, target| ed.wave(target, start, swings, right))
+    }
+
+    /// Blink about every `every` seconds: eye layers, or a switch with a
+    /// child named "closed".
+    pub fn blink(
+        &mut self,
+        layer: Option<u32>,
+        start: Option<i32>,
+        end: Option<i32>,
+        every: Option<f32>,
+    ) -> Result<MovementInfo, ApiError> {
+        let start = start.map(check_frame).transpose()?;
+        let end = end.map(check_frame).transpose()?;
+        self.movement(layer, "Blink", |ed, target| ed.blink(target, start, end, every))
+    }
+
+    /// Hop a layer where it is, with squash and stretch.
+    pub fn bounce(
+        &mut self,
+        layer: u32,
+        start: Option<i32>,
+        height: Option<f32>,
+        bounces: Option<u32>,
+    ) -> Result<MovementInfo, ApiError> {
+        let start = start.map(check_frame).transpose()?;
+        self.movement(Some(layer), "Bounce", |ed, _| {
+            ed.bounce(LayerId(layer), start, height, bounces)
+        })
+    }
+
+    /// A camera move: `"push_in"`, `"pull_out"`, `"pan_left"`, `"pan_right"`
+    /// or `"frame_layer"` (with `layer`).
+    pub fn camera_move(
+        &mut self,
+        kind: &str,
+        layer: Option<u32>,
+        start: Option<i32>,
+        end: Option<i32>,
+    ) -> Result<MovementInfo, ApiError> {
+        use fanimate_editor::CameraMove;
+        let kind = match kind {
+            "push_in" => CameraMove::PushIn,
+            "pull_out" => CameraMove::PullOut,
+            "pan_left" => CameraMove::PanLeft,
+            "pan_right" => CameraMove::PanRight,
+            "frame_layer" => CameraMove::FrameLayer,
+            other => {
+                return Err(invalid(format!(
+                    "a move is push_in, pull_out, pan_left, pan_right or frame_layer, not \"{other}\""
+                )));
+            }
+        };
+        let start = start.map(check_frame).transpose()?;
+        let end = end.map(check_frame).transpose()?;
+        self.movement(layer, "Camera move", |ed, target| {
+            ed.camera_move(kind, target, start, end)
+        })
+    }
+
+    fn movement(
+        &mut self,
+        layer: Option<u32>,
+        label: &str,
+        run: impl FnOnce(&mut Editor, Option<LayerId>) -> Result<fanimate_editor::PresetReport, String>,
+    ) -> Result<MovementInfo, ApiError> {
+        if let Some(layer) = layer {
+            self.require(layer)?;
+        }
+        self.edit(label, |ed| {
+            run(ed, layer.map(LayerId))
+                .map(|r| MovementInfo {
+                    first: r.first,
+                    last: r.last,
+                    notes: r.notes,
+                })
+                .map_err(invalid)
+        })
+    }
+
+    // ------------------------------------------------------------------
 
     fn skeleton(&self, layer: u32) -> Result<&Skeleton, ApiError> {
         match self.editor.doc.find(LayerId(layer)).map(|l| &l.kind) {
@@ -2449,8 +3832,10 @@ fn collect(layer: &Layer, parent: Option<u32>, out: &mut Vec<LayerInfo>) {
         parent,
         visible: layer.visible,
         locked: layer.locked,
+        render: !layer.no_render,
         children: children.len(),
         provenance: layer.provenance.clone(),
+        credit: layer.credit.clone(),
         composite: layer.composite,
     });
     for child in children {

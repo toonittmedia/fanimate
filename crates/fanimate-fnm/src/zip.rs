@@ -206,6 +206,11 @@ impl<'a> Archive<'a> {
 
 /// CRC-32 (the ZIP and PNG one) of `data`.
 pub fn crc32(data: &[u8]) -> u32 {
+    !crc32_add(!0, data)
+}
+
+/// Carry an unfinished CRC-32 (starting at `!0`, inverted at the end) over `data`.
+fn crc32_add(crc: u32, data: &[u8]) -> u32 {
     static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(|| {
         let mut t = [0u32; 256];
@@ -222,7 +227,7 @@ pub fn crc32(data: &[u8]) -> u32 {
         }
         t
     });
-    !data.iter().fold(!0u32, |c, b| {
+    data.iter().fold(crc, |c, b| {
         table[((c ^ u32::from(*b)) & 0xff) as usize] ^ (c >> 8)
     })
 }
@@ -291,6 +296,139 @@ pub fn write(files: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Writes an archive to a file a piece at a time, so entries too big to hold in
+/// memory (video) can go in one. Entries are stored, not deflated: video is
+/// compressed already. Sizes are limited to 4 GiB.
+pub struct Stream<W: std::io::Write + std::io::Seek> {
+    out: W,
+    central: Vec<u8>,
+    count: u16,
+    date: u16,
+}
+
+/// The entry being written: where its header is, and what has gone into it.
+struct Open {
+    header: u64,
+    crc: u32,
+    size: u64,
+}
+
+impl<W: std::io::Write + std::io::Seek> Stream<W> {
+    /// `day` is `YYYY-MM-DD`, shown as each entry's date; anything else is 1980.
+    pub fn new(out: W, day: &str) -> Self {
+        let mut parts = day.split('-').map(|p| p.parse::<u16>().unwrap_or(0));
+        let (y, m, d) = (
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+        );
+        let date = if (1980..=2107).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
+            ((y - 1980) << 9) | (m << 5) | d
+        } else {
+            DOS_DATE
+        };
+        Self {
+            out,
+            central: Vec::new(),
+            count: 0,
+            date,
+        }
+    }
+
+    /// Add `name`, its contents read from `from` in pieces. `step` is told the
+    /// size of each piece and stops the writing by returning `false`, which is
+    /// an error of kind [`std::io::ErrorKind::Interrupted`].
+    pub fn add(
+        &mut self,
+        name: &str,
+        from: &mut dyn std::io::Read,
+        step: &mut dyn FnMut(u64) -> bool,
+    ) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind, SeekFrom};
+        let too_big = || Error::other("too large for a zip file (over 4 GB)");
+        let name_len = u16::try_from(name.len()).map_err(|_| Error::other("a file name is too long"))?;
+        let mut entry = Open {
+            header: self.out.stream_position()?,
+            crc: !0,
+            size: 0,
+        };
+        let offset = u32::try_from(entry.header).map_err(|_| too_big())?;
+        // the CRC and sizes are filled in once the contents are through
+        self.local_header(0, 0, name_len)?;
+        self.out.write_all(name.as_bytes())?;
+        let mut buf = vec![0u8; 1 << 18];
+        loop {
+            let n = match from.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            entry.crc = crc32_add(entry.crc, &buf[..n]);
+            entry.size += n as u64;
+            self.out.write_all(&buf[..n])?;
+            if !step(n as u64) {
+                return Err(Error::new(ErrorKind::Interrupted, "cancelled"));
+            }
+        }
+        let size = u32::try_from(entry.size).map_err(|_| too_big())?;
+        let crc = !entry.crc;
+        let end = self.out.stream_position()?;
+        self.out.seek(SeekFrom::Start(entry.header))?;
+        self.local_header(crc, size, name_len)?;
+        self.out.seek(SeekFrom::Start(end))?;
+
+        let c = &mut self.central;
+        c.extend_from_slice(CENTRAL);
+        for v in [20u16, 20, UTF8_NAMES, 0, 0, self.date] {
+            c.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [crc, size, size] {
+            c.extend_from_slice(&v.to_le_bytes());
+        }
+        c.extend_from_slice(&name_len.to_le_bytes());
+        c.extend_from_slice(&[0; 2 + 2 + 2 + 2 + 4]);
+        c.extend_from_slice(&offset.to_le_bytes());
+        c.extend_from_slice(name.as_bytes());
+        self.count = self
+            .count
+            .checked_add(1)
+            .ok_or_else(|| Error::other("too many files"))?;
+        Ok(())
+    }
+
+    fn local_header(&mut self, crc: u32, size: u32, name_len: u16) -> std::io::Result<()> {
+        let mut h = Vec::with_capacity(30);
+        h.extend_from_slice(LOCAL);
+        for v in [20u16, UTF8_NAMES, 0, 0, self.date] {
+            h.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [crc, size, size] {
+            h.extend_from_slice(&v.to_le_bytes());
+        }
+        h.extend_from_slice(&name_len.to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes());
+        self.out.write_all(&h)
+    }
+
+    /// Write the directory and hand the file back.
+    pub fn finish(mut self) -> std::io::Result<W> {
+        let too_big = |_| std::io::Error::other("too large for a zip file (over 4 GB)");
+        let at = u32::try_from(self.out.stream_position()?).map_err(too_big)?;
+        let len = u32::try_from(self.central.len()).map_err(too_big)?;
+        self.out.write_all(&self.central)?;
+        self.out.write_all(END)?;
+        self.out.write_all(&[0; 4])?;
+        self.out.write_all(&self.count.to_le_bytes())?;
+        self.out.write_all(&self.count.to_le_bytes())?;
+        self.out.write_all(&len.to_le_bytes())?;
+        self.out.write_all(&at.to_le_bytes())?;
+        self.out.write_all(&0u16.to_le_bytes())?;
+        self.out.flush()?;
+        Ok(self.out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +437,22 @@ mod tests {
     fn crc32_matches_the_standard_check_value() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32(b""), 0);
+    }
+
+    #[test]
+    fn a_streamed_archive_reads_back_and_can_be_stopped() {
+        let big: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+        let mut zip = Stream::new(std::io::Cursor::new(Vec::new()), "2026-12-25");
+        zip.add("a/big.bin", &mut big.as_slice(), &mut |_| true).unwrap();
+        zip.add("a/é.txt", &mut &b"hi"[..], &mut |_| true).unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let back = Archive::read(&bytes).unwrap();
+        assert_eq!(back.get_checked("a/big.bin").unwrap().unwrap(), big);
+        assert_eq!(back.get_checked("a/é.txt").unwrap().unwrap(), b"hi");
+
+        let mut zip = Stream::new(std::io::Cursor::new(Vec::new()), "");
+        let stopped = zip.add("x", &mut big.as_slice(), &mut |_| false).unwrap_err();
+        assert_eq!(stopped.kind(), std::io::ErrorKind::Interrupted);
     }
 
     #[test]

@@ -28,6 +28,8 @@ title-maker/
 }
 ```
 
+A plugin can ask for `read`, `edit` and `save`. The names `files` and `network` are for calls the window answers only for its Assistant, so a manifest that lists them still loads, is granted nothing for them and nobody is asked about them.
+
 The entry is started by what its extension says: `.py` by Python 3 (`$FANIMATE_PYTHON`, else `python`, `py -3` or `python3`), `.js`, `.mjs` and `.cjs` by Node (`$FANIMATE_NODE`, else `node`), `.ts` and `.mts` by Node 22.6 or later (which strips the types), and anything else is run as a program of its own. The entry must be a file inside the plugin's folder.
 
 ## Commands a plugin declares

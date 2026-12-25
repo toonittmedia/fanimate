@@ -1,6 +1,22 @@
-# Video import: design note
+# Video import
 
-Status: **design only, no code.** Asked for during the 0.2.3 UX pass; audio import (MP3, OGG, FLAC, AAC and M4A, converted to WAV) shipped there, video did not. Phase 1 does not include video layers, so this records the open questions for when it is scheduled.
+Status: **built, 2026-12-25, in 0.7.1.** The format is in [the spec](../spec/fnm.md#type-video). The sections after this one are the design note written before the work, kept for its reasoning.
+
+## What was decided
+
+- The project names the original file and stores no footage. Export draws from the original at full quality; a missing or changed file stops it and asks to relink.
+- The working copy is a cache in the user folder (`video-cache`, at most 3 GB): pictures as indexed JPEG at up to 960 px and 60 frames a second, sound as WAV. It is never part of a project.
+- The user's own FFmpeg decodes. Fanimate ships none.
+- Format version 7 with the required feature `video@1`.
+- Clips up to 10 minutes. Start, trim and volume are on the layer.
+
+## Open
+
+- No script or assistant call imports a video, because reading a file from disk needs a new permission. `video` and `set_video` read and retime one already placed.
+- Lip sync from a video's own sound.
+- A Moho video's timing offset, loop and reverse, and videos inside Animate drawings, are not brought in by the importer.
+- The browser player and vector exports leave video out and say so.
+- Chroma key and mattes.
 
 ## What users want
 

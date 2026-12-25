@@ -11,8 +11,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use fanimate_core::eval::Evaluator;
-use fanimate_core::{Document, samples};
-use fanimate_render::{Gpu, Mesh, Offscreen, Tessellator, render_to_rgba};
+use fanimate_core::{Document, LayerKind, samples};
+use fanimate_render::{Gpu, Mesh, Offscreen, Tessellator};
 
 const USAGE: &str = "\
 usage:
@@ -40,6 +40,11 @@ usage:
                       [--padding N] [--max-width N] [--no-trim]
                       (a sprite sheet for games: the frames of the clips packed into one PNG, and
                        <sheet>.json beside it, a TexturePacker JSON-hash atlas with a clips list)
+  fanimate-cli package <project.fnm> -o <folder|name.zip> [--fonts] [--without-missing] [--replace]
+                      (a copy to send to another animator: the project and every video it uses, in a new
+                       folder or a zip, with no folder paths inside. --fonts also copies the installed
+                       fonts, whose licences may not allow sharing them. A missing video stops it unless
+                       --without-missing. --replace overwrites a zip; a folder is never overwritten)
   fanimate-cli formats [--ffmpeg PATH]
   fanimate-cli script [<project.fnm>] [--save <out.fnm>] [--permissions read,edit,save | --plugin <plugin.json>]
                       (the scripting API over stdin and stdout: one JSON request per line,
@@ -91,6 +96,7 @@ fn main() -> ExitCode {
         Some("render") => render(&args[1..]),
         Some("export") => export(&args[1..]),
         Some("sheet") => sheet(&args[1..]),
+        Some("package") => package(&args[1..]),
         Some("formats") => formats(&args[1..]),
         Some("bench") => bench(&args[1..]),
         Some("script") => script_cmd(&args[1..]),
@@ -140,12 +146,13 @@ fn mcp_cmd(args: &[String]) -> CmdResult {
     let stdin = std::io::stdin().lock();
     let stdout = std::io::stdout().lock();
     if a.has("--app") {
-        mcp::serve(mcp::app(), stdin, stdout)
+        mcp::serve(mcp::server(mcp::app(), a.has("--assistant")), stdin, stdout)
     } else {
         let project = a.positional.first().map(String::as_str);
         let save_to = a.get::<String>("--save")?.or_else(|| project.map(str::to_owned));
         let editor = script::open(project)?;
-        mcp::serve(mcp::Local::new(editor, save_to, permissions), stdin, stdout)
+        let local = mcp::Local::new(editor, save_to, permissions);
+        mcp::serve(mcp::server(local, false), stdin, stdout)
     }
     .map_err(|e| e.to_string())?;
     Ok(ExitCode::SUCCESS)
@@ -348,7 +355,9 @@ fn render(args: &[String]) -> CmdResult {
         for note in &im.notes {
             eprintln!("import: {note}");
         }
-        im.doc
+        let mut doc = im.doc;
+        read_videos(&mut doc, path.as_ref());
+        doc
     } else {
         let (doc, report) = fanimate_fnm::load(path).map_err(|e| e.to_string())?;
         if !report.is_clean() {
@@ -370,7 +379,9 @@ fn render(args: &[String]) -> CmdResult {
 
     let started = Instant::now();
     let gpu = Gpu::headless().map_err(|e| e.to_string())?;
-    let pixels = render_to_rgba(&gpu, &doc, frame as f32, width, height).map_err(|e| e.to_string())?;
+    let project = Some(Path::new(path));
+    let pixels =
+        fanimate_export::video::originals::render_to_rgba(&gpu, &doc, frame as f32, width, height, project)?;
     image::save_buffer(&out, &pixels, width, height, image::ExtendedColorType::Rgba8)
         .map_err(|e| format!("{}: {e}", out.display()))?;
     let info = gpu.adapter.get_info();
@@ -384,6 +395,23 @@ fn render(args: &[String]) -> CmdResult {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Read the files of the videos an import placed, as the app does.
+fn read_videos(doc: &mut Document, project: &Path) {
+    let mut videos = 0;
+    doc.walk(|l| videos += usize::from(matches!(l.kind, LayerKind::Video(_))));
+    if videos == 0 {
+        return;
+    }
+    let Some(ffmpeg) = fanimate_export::ffmpeg::find(None) else {
+        eprintln!("import: videos were placed but not read: FFmpeg was not found");
+        return;
+    };
+    let unread = fanimate_export::video::read_unread(doc, &ffmpeg, Some(project));
+    if unread > 0 {
+        eprintln!("import: {unread} of {videos} videos could not be read; relink them in Fanimate");
+    }
+}
+
 /// Convert a Moho or Animate project to a Fanimate project, listing what
 /// did not come through exactly.
 fn import(args: &[String]) -> CmdResult {
@@ -393,6 +421,7 @@ fn import(args: &[String]) -> CmdResult {
     };
     let out: PathBuf = a.get::<String>("-o")?.ok_or("import needs -o <out.fnm>")?.into();
     let mut im = fanimate_import::import(path.as_ref())?;
+    read_videos(&mut im.doc, path.as_ref());
     let report = fanimate_fnm::repair(&mut im.doc);
     if !report.is_clean() {
         eprint!("{report}");
@@ -780,10 +809,11 @@ fn export(args: &[String]) -> CmdResult {
                 .ok_or("unknown output type; give --format (see `fanimate-cli formats`)")?
         }
     };
-    let (doc, report) = fanimate_fnm::load(path).map_err(|e| e.to_string())?;
+    let (mut doc, report) = fanimate_fnm::load(path).map_err(|e| e.to_string())?;
     if !report.is_clean() {
         eprint!("{report}");
     }
+    fanimate_export::video::originals::locate_sources(&mut doc, Some(Path::new(path)));
     let (width, height) = output_size(&doc, a.get("--width")?, a.get("--height")?);
     let settings = Settings {
         format,
@@ -810,6 +840,57 @@ fn export(args: &[String]) -> CmdResult {
         out.display(),
         started.elapsed().as_secs_f64()
     );
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Write a copy of a project that another computer can open.
+fn package(args: &[String]) -> CmdResult {
+    use fanimate_export::package::{Options, Plan, write};
+    let a = Args::parse(args, &["-o"])?;
+    let [path] = a.positional.as_slice() else {
+        return Err(USAGE.into());
+    };
+    if let Some((unknown, _)) = a
+        .flags
+        .iter()
+        .find(|(f, _)| !["-o", "--fonts", "--without-missing", "--replace"].contains(&f.as_str()))
+    {
+        return Err(format!("unknown option {unknown}"));
+    }
+    let out: PathBuf = a.get::<String>("-o")?.ok_or("package needs -o <out>")?.into();
+    let project = std::path::absolute(path).map_err(|e| format!("{path}: {e}"))?;
+    let (doc, report) = fanimate_fnm::load(&project).map_err(|e| e.to_string())?;
+    if !report.is_clean() {
+        eprint!("{report}");
+    }
+    let plan = Plan::new(&doc, Some(&project));
+    let options = Options {
+        zip: out.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")),
+        replace: a.has("--replace"),
+        fonts: a.has("--fonts"),
+        without_missing: a.has("--without-missing"),
+    };
+    let mut last = Instant::now();
+    let done = write(&doc, Some(&project), &plan, &out, options, &mut |at, total| {
+        if last.elapsed() > Duration::from_secs(1) {
+            eprintln!("{} of {} MB", at >> 20, total >> 20);
+            last = Instant::now();
+        }
+        true
+    })
+    .map_err(|e| e.to_string())?;
+    println!("packaged {} video(s) in {}", done.videos, done.path.display());
+    for name in &done.left_out {
+        println!("  missing, not included: {name}");
+    }
+    for font in &plan.fonts {
+        let how = match (font.installed, options.fonts) {
+            (true, true) => "file copied; check that its licence allows sharing it",
+            (true, false) => "not copied",
+            (false, _) => "not installed on this computer",
+        };
+        println!("  font needed: {} ({how})", font.family);
+    }
     Ok(ExitCode::SUCCESS)
 }
 

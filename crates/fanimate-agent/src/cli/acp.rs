@@ -10,8 +10,8 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::{
-    AgentKind, Answer, Ask, Attachment, Event, Heard, Launch, Mode, Model, SERVER, StepState, Talk, at,
-    explain, guide, short,
+    AgentKind, Answer, Ask, Attachment, Event, Heard, Launch, Listing, Mode, Model, SERVER, StepState, Talk,
+    at, explain, guide, short,
 };
 
 const INITIALIZE: u64 = 1;
@@ -97,7 +97,7 @@ impl Acp {
             "mcpServers": [{
                 "name": SERVER,
                 "command": launch.tools,
-                "args": ["mcp", "--app"],
+                "args": ["mcp", "--app", "--assistant"],
                 "env": [{"name": "FANIMATE_HOST_FILE", "value": launch.link}],
             }],
         });
@@ -183,8 +183,15 @@ impl Acp {
                 })
             })
             .collect();
+        // what is current before anything is set is the default of a new conversation
+        let current = model
+            .and_then(|o| o["currentValue"].as_str())
+            .or_else(|| result["models"]["currentModelId"].as_str())
+            .filter(|id| models.iter().any(|m| m.id == *id))
+            .filter(|_| self.launch.model.is_none() && self.launch.resume.is_none())
+            .map(str::to_owned);
         if !models.is_empty() {
-            heard.events.push(Event::Models(models));
+            heard.events.push(Event::Models(Listing { models, current }));
         }
         if let Some(prompt) = self.waiting.take() {
             let turn = self.start_turn(prompt);
@@ -650,6 +657,27 @@ mod tests {
         assert_eq!(heard.events[0], Event::Session("S".into()));
         let (a, heard) = open(Mode::Auto, &["default", "auto"]);
         assert!(a.reviewed && heard.send[1]["params"]["value"] == "auto");
+    }
+
+    #[test]
+    fn the_current_model_is_the_default_only_when_none_was_chosen() {
+        let session = json!({"id":2,"result":{"sessionId":"S","configOptions":[
+            {"id":"model","currentValue":"slow","options":[
+                {"value":"fast","name":"Fast"},{"value":"slow","name":"Slow"}]}]}});
+        for (chosen, current) in [(None, Some("slow")), (Some("fast"), None)] {
+            let mut launch = test_launch(Mode::Ask);
+            launch.folder = std::env::temp_dir().canonicalize().unwrap();
+            launch.model = chosen.map(str::to_owned);
+            let mut a = Acp::new(AgentKind::Antigravity, &launch);
+            a.open();
+            a.hear(&json!({"id":1,"result":{}}));
+            let heard = a.hear(&session);
+            let listed = heard.events.iter().find_map(|e| match e {
+                Event::Models(list) => Some(list.current.as_deref()),
+                _ => None,
+            });
+            assert_eq!(listed, Some(current), "{chosen:?}");
+        }
     }
 
     #[test]

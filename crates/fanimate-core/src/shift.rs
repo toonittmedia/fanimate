@@ -52,6 +52,8 @@ fn action(a: &mut RigAction, by: Frame) {
     a.length = a.length.saturating_add(by);
     for bone in &mut a.bones {
         bone.angle.shift(by);
+        bone.shift.shift(by);
+        bone.stretch.shift(by);
     }
     for keys in &mut a.shapes {
         keys.path_keys.shift(by);
@@ -76,9 +78,18 @@ fn layers(list: &mut [Layer], by: Frame) {
             LayerKind::Bone { skeleton, children } => {
                 for bone in &mut skeleton.bones {
                     bone.angle.shift(by);
+                    bone.shift.shift(by);
+                    bone.stretch.shift(by);
                 }
                 for act in &mut skeleton.actions {
                     action(act, by);
+                }
+                for record in &mut skeleton.springs {
+                    record.start = record.start.saturating_add(by);
+                    record.end = record.end.saturating_add(by);
+                    for bone in &mut record.bones {
+                        bone.source.shift(by);
+                    }
                 }
                 for c in &mut skeleton.controllers {
                     c.x.shift(by);
@@ -93,6 +104,7 @@ fn layers(list: &mut [Layer], by: Frame) {
             }
             LayerKind::Audio(audio) => audio.start = audio.start.saturating_add(by),
             LayerKind::Image(_) => {}
+            LayerKind::Video(video) => video.start = video.start.saturating_add(by),
             LayerKind::Text(text) => {
                 text.path_offset.shift(by);
                 for a in &mut text.animators {
@@ -130,8 +142,10 @@ impl Document {
         self.camera.zoom.shift(delta);
         self.camera.roll.shift(delta);
         if let Some(edit) = &mut self.action_edit {
-            for channel in &mut edit.bones {
-                channel.shift(delta);
+            for bone in &mut edit.bones {
+                bone.angle.shift(delta);
+                bone.shift.shift(delta);
+                bone.stretch.shift(delta);
             }
             for keys in &mut edit.shapes {
                 keys.path_keys.shift(delta);
@@ -195,10 +209,10 @@ mod tests {
         let bone = skeleton.add("b", None, Vec2::ZERO, 10.0, 0.0);
         skeleton.key_angle(bone, 10, 0.5, Interpolation::Linear);
         let mut act = RigAction::new("wave", Some(bone), 20);
-        act.bones.push(BoneKeys {
+        act.bones.push(BoneKeys::new(
             bone,
-            angle: Channel::new(0.0).with_key(10, 1.0, Interpolation::Linear),
-        });
+            Channel::new(0.0).with_key(10, 1.0, Interpolation::Linear),
+        ));
         act.shapes.push(ShapeKeys {
             layer: art_id,
             shape: 0,

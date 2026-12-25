@@ -1,6 +1,7 @@
 //! The project's sound: decoding WAV files and mixing audio layers, for
 //! playback in the app and for video export.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use fanimate_core::{Document, Frame, Layer, LayerKind};
@@ -58,35 +59,76 @@ pub fn decode(bytes: &[u8]) -> Option<Decoded> {
     })
 }
 
-/// An audio layer that can be heard: shown, inside shown layers.
+/// A sound that can be heard: an audio layer, or a video layer with sound,
+/// shown and inside shown layers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Voice {
+    /// The media file's name, or for a video its fingerprint.
     pub media: String,
+    /// Whether this is a video's sound, which is not in the project.
+    pub video: bool,
     /// The frame the sound starts on.
     pub start: Frame,
     pub volume: f32,
+    /// Seconds into the sound where it starts, and how long it is heard.
+    pub offset: f64,
+    pub length: f64,
 }
 
-/// The audible audio layers of `doc`, bottom of the stack first.
+impl Voice {
+    /// The sample of `sound` heard `t` seconds after the voice starts.
+    pub fn at(&self, sound: &Decoded, t: f64) -> (f32, f32) {
+        if t < 0.0 || t >= self.length {
+            return (0.0, 0.0);
+        }
+        sound.at(self.offset + t)
+    }
+}
+
+/// The layers of `doc` an export hears, bottom of the stack first.
 pub fn voices(doc: &Document) -> Vec<Voice> {
-    fn walk(layers: &[Layer], out: &mut Vec<Voice>) {
-        for l in layers.iter().filter(|l| l.visible) {
+    collect_voices(doc, false)
+}
+
+/// The layers playback in the editor hears: those of [`voices`], and the ones
+/// marked Do not render.
+pub fn audible(doc: &Document) -> Vec<Voice> {
+    collect_voices(doc, true)
+}
+
+fn collect_voices(doc: &Document, unrendered: bool) -> Vec<Voice> {
+    fn walk(layers: &[Layer], unrendered: bool, out: &mut Vec<Voice>) {
+        for l in layers
+            .iter()
+            .filter(|l| l.visible && (unrendered || !l.no_render))
+        {
             match &l.kind {
                 LayerKind::Audio(a) => out.push(Voice {
                     media: a.media.clone(),
+                    video: false,
                     start: a.start,
                     volume: a.volume,
+                    offset: 0.0,
+                    length: f64::INFINITY,
+                }),
+                LayerKind::Video(v) if v.sound => out.push(Voice {
+                    media: v.fingerprint.clone(),
+                    video: true,
+                    start: v.start,
+                    volume: v.volume,
+                    offset: f64::from(v.trim_in),
+                    length: f64::from(v.shown_seconds()),
                 }),
                 kind => {
                     if let Some(children) = kind.children() {
-                        walk(children, out);
+                        walk(children, unrendered, out);
                     }
                 }
             }
         }
     }
     let mut out = Vec::new();
-    walk(&doc.layers, &mut out);
+    walk(&doc.layers, unrendered, &mut out);
     out
 }
 
@@ -95,12 +137,32 @@ pub fn voices(doc: &Document) -> Vec<Voice> {
 /// a sound is placed by its distance from `start`, so the first exported
 /// frame is time zero whatever it is numbered.
 pub fn mix(doc: &Document, start: Frame, end: Frame, rate: u32) -> Option<Vec<f32>> {
+    mix_with(doc, start, end, rate, &HashMap::new())
+}
+
+/// [`mix`], with the sound of the video layers, by fingerprint.
+pub fn mix_with(
+    doc: &Document,
+    start: Frame,
+    end: Frame,
+    rate: u32,
+    clips: &HashMap<String, Decoded>,
+) -> Option<Vec<f32>> {
     let fps = doc.fps.max(1.0) as f64;
-    let sounds: Vec<(Decoded, f64, f32)> = voices(doc)
-        .into_iter()
+    let mut files: HashMap<String, Decoded> = HashMap::new();
+    let all = voices(doc);
+    for v in all.iter().filter(|v| !v.video) {
+        if !files.contains_key(&v.media)
+            && let Some(d) = doc.media.get(&v.media).and_then(|f| decode(&f.bytes))
+        {
+            files.insert(v.media.clone(), d);
+        }
+    }
+    let sounds: Vec<(&Decoded, f64, &Voice)> = all
+        .iter()
         .filter_map(|v| {
-            let d = decode(&doc.media.get(&v.media)?.bytes)?;
-            Some((d, v.start as f64 / fps, v.volume))
+            let d = if v.video { clips } else { &files }.get(&v.media)?;
+            Some((d, v.start as f64 / fps, v))
         })
         .collect();
     if sounds.is_empty() {
@@ -113,10 +175,10 @@ pub fn mix(doc: &Document, start: Frame, end: Frame, rate: u32) -> Option<Vec<f3
     for i in 0..n {
         let t = from + i as f64 / rate as f64;
         let (mut l, mut r) = (0.0f32, 0.0f32);
-        for (d, offset, volume) in &sounds {
-            let (a, b) = d.at(t - offset);
-            l += a * volume;
-            r += b * volume;
+        for (d, offset, voice) in &sounds {
+            let (a, b) = voice.at(d, t - offset);
+            l += a * voice.volume;
+            r += b * voice.volume;
         }
         out.push(l.clamp(-1.0, 1.0));
         out.push(r.clamp(-1.0, 1.0));
@@ -186,6 +248,15 @@ pub(crate) mod tests {
         assert_eq!(d.at(-1.0), (0.0, 0.0));
         assert_eq!(d.at(10.0), (0.0, 0.0));
         assert!(decode(b"nope").is_none());
+    }
+
+    #[test]
+    fn a_scratch_track_is_heard_in_the_editor_and_not_exported() {
+        let mut doc = with_sound(5);
+        doc.layers[0].no_render = true;
+        assert!(voices(&doc).is_empty());
+        assert!(mix(&doc, 0, 19, 100).is_none());
+        assert_eq!(audible(&doc).len(), 1);
     }
 
     #[test]

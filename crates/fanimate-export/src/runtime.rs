@@ -170,7 +170,7 @@ pub fn bake_with(doc: &Document, range: Option<(i32, i32)>, tolerance: f32) -> R
         }
         for item in &items {
             if item.image.is_some() {
-                report.add("pictures left out");
+                report.add(crate::video::left_out(item));
                 continue;
             }
             let style = item.shape.style;
@@ -784,8 +784,39 @@ mod tests {
     /// must match the evaluator's, point for point.
     #[test]
     fn a_rigged_walk_cycle_plays_exactly_as_the_evaluator_draws_it() {
-        let doc = samples::walk_cycle();
-        let (bytes, report, _) = fnmr(&doc, None).unwrap();
+        plays_as_drawn(&samples::walk_cycle());
+    }
+
+    /// Bones that move and stretch over time are baked like any other motion.
+    #[test]
+    fn moving_and_stretching_bones_play_as_the_evaluator_draws_them() {
+        use fanimate_core::{Interpolation, LayerKind, Vec2};
+        fn move_bones(layer: &mut fanimate_core::Layer, moved: &mut usize) {
+            if let LayerKind::Bone { skeleton, .. } = &mut layer.kind {
+                for bone in &mut skeleton.bones {
+                    bone.shift.set_key(1, Vec2::ZERO, Interpolation::Linear);
+                    bone.shift
+                        .set_key(12, Vec2::new(9.0, -6.0), Interpolation::Linear);
+                    bone.stretch.set_key(1, 1.0, Interpolation::Linear);
+                    bone.stretch.set_key(12, 1.4, Interpolation::Linear);
+                    *moved += 1;
+                }
+            }
+            for child in layer.kind.children_mut().into_iter().flatten() {
+                move_bones(child, moved);
+            }
+        }
+        let mut doc = samples::walk_cycle();
+        let mut moved = 0;
+        for layer in &mut doc.layers {
+            move_bones(layer, &mut moved);
+        }
+        assert!(moved > 0);
+        plays_as_drawn(&doc);
+    }
+
+    fn plays_as_drawn(doc: &Document) {
+        let (bytes, report, _) = fnmr(doc, None).unwrap();
         assert!(report.is_empty(), "{:?}", report.lines());
         let player = Player::open(&bytes).unwrap();
         let mut evaluator = Evaluator::for_render();
@@ -793,8 +824,8 @@ mod tests {
         let step = ((doc.end - doc.start) / 24).max(1) as usize;
         let mut worst = 0.0f32;
         for frame in (doc.start..=doc.end).step_by(step) {
-            evaluator.evaluate_into(&doc, frame as f32, &mut items);
-            let camera = camera_at(&doc, frame as f32).unwrap_or(Affine2::IDENTITY);
+            evaluator.evaluate_into(doc, frame as f32, &mut items);
+            let camera = camera_at(doc, frame as f32).unwrap_or(Affine2::IDENTITY);
             let drawn = player.sample(frame as f32);
             // the player also draws the background first
             let bg = usize::from(doc.background.a > 0.0);

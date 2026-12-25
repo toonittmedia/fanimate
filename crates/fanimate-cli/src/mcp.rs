@@ -8,6 +8,8 @@
 //!   (`fanimate_agent::link`), so the agent works on the project open in the
 //!   window, with the user watching and Ctrl+Z available. The tools can be
 //!   listed with Fanimate closed; a call then says how to turn the link on.
+//!   The app adds `--assistant` for the agents it runs itself, which are also
+//!   offered the calls about the conversation and the person's folders.
 //! - Otherwise an editor in this process works on a project file (or a new
 //!   one), saving after each change to `--save` (the file itself by default),
 //!   for agents running on a server with no window.
@@ -72,9 +74,22 @@ impl Backend for Local {
     }
 }
 
+/// The server for `backend`. `assistant` is set by the app for the agents it
+/// runs; only they are offered the calls the window answers.
+pub fn server<B: Backend>(backend: B, assistant: bool) -> Server<B> {
+    if assistant {
+        Server::for_assistant(backend)
+    } else {
+        Server::new(backend)
+    }
+}
+
 /// Serve MCP on `input` and `out` until the input ends.
-pub fn serve<B: Backend>(backend: B, mut input: impl BufRead, mut out: impl Write) -> std::io::Result<()> {
-    let mut server = Server::new(backend);
+pub fn serve<B: Backend>(
+    mut server: Server<B>,
+    mut input: impl BufRead,
+    mut out: impl Write,
+) -> std::io::Result<()> {
     let mut buffer = Vec::new();
     loop {
         buffer.clear();
@@ -113,7 +128,7 @@ mod tests {
 
     fn run(backend: impl Backend, input: &str) -> Vec<Value> {
         let mut out = Vec::new();
-        serve(backend, input.as_bytes(), &mut out).unwrap();
+        serve(server(backend, false), input.as_bytes(), &mut out).unwrap();
         String::from_utf8(out)
             .unwrap()
             .lines()

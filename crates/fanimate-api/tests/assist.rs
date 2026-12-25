@@ -163,6 +163,8 @@ fn auto_rig_over_json_rpc_makes_a_bone_layer_and_names_what_it_left() {
         "{answer}"
     );
     assert_eq!(result["left_out"], json!(["background"]));
+    assert_eq!(result["view"], "front");
+    assert_eq!(result["facing"], json!(null));
     // the rig is a bone layer, marked as made by the tool
     let rig = ed
         .doc
@@ -179,6 +181,38 @@ fn auto_rig_over_json_rpc_makes_a_bone_layer_and_names_what_it_left() {
         "{refused}"
     );
     assert!(!other.dirty);
+}
+
+#[test]
+fn auto_rig_takes_a_view_and_says_which_it_used() {
+    let mut ed = editor();
+    let rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        Shape::new(
+            "r",
+            Path::rect(Vec2::new(x0, y0), Vec2::new(x1 - x0, y1 - y0), 0.0),
+            Style::fill(Color::BLACK),
+        )
+    };
+    let torso = add_vector(&mut ed, "torso", vec![rect(360.0, 280.0, 440.0, 470.0)]);
+    let near = add_vector(&mut ed, "thigh near", vec![rect(380.0, 440.0, 420.0, 560.0)]);
+    let wrong = call(
+        &mut ed,
+        "auto_rig",
+        json!({"layers": [torso, near], "view": "top"}),
+    );
+    assert_eq!(wrong["error"]["data"]["code"], "invalid_argument", "{wrong}");
+    assert!(!ed.dirty);
+    let answer = call(
+        &mut ed,
+        "auto_rig",
+        json!({"layers": [torso, near], "view": "side"}),
+    );
+    let result = &answer["result"];
+    assert_eq!(
+        (result["view"].as_str(), result["facing"].as_str()),
+        (Some("side"), Some("right")),
+        "{answer}"
+    );
 }
 
 #[test]

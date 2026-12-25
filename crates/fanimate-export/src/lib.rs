@@ -25,8 +25,10 @@ pub mod ffmpeg;
 mod gradient;
 pub mod job;
 pub mod lottie;
+mod motion_view;
 pub mod ora;
 pub mod otio;
+pub mod package;
 pub mod queue;
 pub mod report;
 pub mod run;
@@ -37,7 +39,23 @@ pub mod snapshot;
 pub mod sound;
 pub mod svg;
 pub mod svg_animated;
+pub mod video;
 mod yuv;
+
+/// Held by every test that makes a GPU device, so they take turns. Devices
+/// made side by side ran out of GPU memory when the computer was busy, and
+/// have crashed Windows' software renderer (the one CI runners use). `None`
+/// (and the test skips cleanly) where no adapter exists.
+#[cfg(test)]
+pub(crate) fn gpu_turn() -> Option<std::sync::MutexGuard<'static, ()>> {
+    static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let turn = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    if fanimate_render::Gpu::headless().is_err() {
+        eprintln!("no GPU adapter; skipping");
+        return None;
+    }
+    Some(turn)
+}
 
 pub use job::{Format, Settings, Writer};
 pub use queue::{Entry, Job, Queue, State, Status};

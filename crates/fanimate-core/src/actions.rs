@@ -23,7 +23,7 @@ use glam::Vec2;
 use serde::{Deserialize, Serialize};
 
 use crate::anim::{Channel, Frame, Key};
-use crate::bones::Skeleton;
+use crate::bones::{Skeleton, no_shift, no_stretch};
 use crate::path::{Path, PathCmd};
 use crate::scene::{Document, Layer, LayerId, LayerKind};
 
@@ -165,6 +165,36 @@ pub struct RigAction {
 pub struct BoneKeys {
     pub bone: usize,
     pub angle: Channel<f32>,
+    /// See `Bone::shift` and `Bone::stretch`; `bone-motion@1`.
+    #[serde(default = "no_shift", skip_serializing_if = "is_still_shift")]
+    pub shift: Channel<Vec2>,
+    #[serde(default = "no_stretch", skip_serializing_if = "is_still_stretch")]
+    pub stretch: Channel<f32>,
+}
+
+fn is_still_shift(c: &Channel<Vec2>) -> bool {
+    *c == no_shift()
+}
+
+fn is_still_stretch(c: &Channel<f32>) -> bool {
+    *c == no_stretch()
+}
+
+impl BoneKeys {
+    /// Keys that turn a bone and leave its place and length alone.
+    pub fn new(bone: usize, angle: Channel<f32>) -> Self {
+        Self {
+            bone,
+            angle,
+            shift: no_shift(),
+            stretch: no_stretch(),
+        }
+    }
+
+    /// Whether these keys move or stretch the bone.
+    pub fn moves(&self) -> bool {
+        !self.shift.keys.is_empty() || !self.stretch.keys.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -188,7 +218,11 @@ impl RigAction {
     }
 
     fn bone(&self, bone: usize) -> Option<&Channel<f32>> {
-        self.bones.iter().find(|b| b.bone == bone).map(|b| &b.angle)
+        self.keys_of(bone).map(|b| &b.angle)
+    }
+
+    fn keys_of(&self, bone: usize) -> Option<&BoneKeys> {
+        self.bones.iter().find(|b| b.bone == bone)
     }
 
     /// For a Smart Bone action, the frame of the action that the driver at
@@ -238,6 +272,17 @@ impl RigAction {
     /// frame 0.
     pub fn bone_offset(&self, bone: usize, f: f32) -> f32 {
         self.bone(bone).map_or(0.0, |ch| ch.sample(f) - ch.sample(0.0))
+    }
+
+    /// How much the action moves and stretches `bone` at action frame `f`,
+    /// from its frame 0.
+    pub fn bone_motion(&self, bone: usize, f: f32) -> (Vec2, f32) {
+        self.keys_of(bone).map_or((Vec2::ZERO, 0.0), |b| {
+            (
+                b.shift.sample(f) - b.shift.sample(0.0),
+                b.stretch.sample(f) - b.stretch.sample(0.0),
+            )
+        })
     }
 
     /// The point keys the action holds for a shape.
@@ -315,8 +360,8 @@ pub struct ActionEdit {
     /// The bone layer.
     pub layer: LayerId,
     pub action: usize,
-    /// The timeline's bone angle channels, one per bone.
-    pub bones: Vec<Channel<f32>>,
+    /// The timeline's bone channels, one per bone.
+    pub bones: Vec<BoneKeys>,
     /// The timeline's point keys of every shape inside the bone layer.
     pub shapes: Vec<ShapeKeys>,
 }
@@ -350,8 +395,16 @@ impl Document {
             .iter_mut()
             .enumerate()
             .map(|(i, b)| {
-                let replacement = act.bone(i).cloned().unwrap_or_else(|| Channel::new(b.angle.base));
-                std::mem::replace(&mut b.angle, replacement)
+                let replacement = act
+                    .keys_of(i)
+                    .cloned()
+                    .unwrap_or_else(|| BoneKeys::new(i, Channel::new(b.angle.base)));
+                BoneKeys {
+                    bone: i,
+                    angle: std::mem::replace(&mut b.angle, replacement.angle),
+                    shift: std::mem::replace(&mut b.shift, replacement.shift),
+                    stretch: std::mem::replace(&mut b.stretch, replacement.stretch),
+                }
             })
             .collect();
         let mut shapes = Vec::new();
@@ -391,15 +444,17 @@ impl Document {
                 .bones
                 .get(i)
                 .cloned()
-                .unwrap_or_else(|| Channel::new(b.angle.base));
-            let mut action_channel = std::mem::replace(&mut b.angle, main);
-            if action_channel.is_animated() {
+                .unwrap_or_else(|| BoneKeys::new(i, Channel::new(b.angle.base)));
+            let mut action = BoneKeys {
+                bone: i,
+                angle: std::mem::replace(&mut b.angle, main.angle),
+                shift: std::mem::replace(&mut b.shift, main.shift),
+                stretch: std::mem::replace(&mut b.stretch, main.stretch),
+            };
+            if action.angle.is_animated() || action.moves() {
                 // the rest pose is the timeline's
-                action_channel.base = b.angle.base;
-                bone_keys.push(BoneKeys {
-                    bone: i,
-                    angle: action_channel,
-                });
+                action.angle.base = b.angle.base;
+                bone_keys.push(action);
             }
         }
         let mut shape_keys = Vec::new();
@@ -442,6 +497,7 @@ fn for_each_shape(layers: &mut [Layer], f: &mut impl FnMut(LayerId, usize, &mut 
             | LayerKind::Image(_)
             | LayerKind::Frames { .. }
             | LayerKind::Audio(_)
+            | LayerKind::Video(_)
             | LayerKind::Text(_) => {}
         }
     }
@@ -472,18 +528,18 @@ mod tests {
         let art = doc.new_layer("face", LayerKind::vector(vec![mouth.clone()]));
         let art_id = art.id;
         let mut act = RigAction::new("turn", Some(head), 10);
-        act.bones.push(BoneKeys {
-            bone: head,
-            angle: Channel::new(0.0)
+        act.bones.push(BoneKeys::new(
+            head,
+            Channel::new(0.0)
                 .with_key(0, 0.0, Interpolation::Linear)
                 .with_key(10, FRAC_PI_2, Interpolation::Linear),
-        });
-        act.bones.push(BoneKeys {
-            bone: jaw,
-            angle: Channel::new(0.0)
+        ));
+        act.bones.push(BoneKeys::new(
+            jaw,
+            Channel::new(0.0)
                 .with_key(0, 0.0, Interpolation::Linear)
                 .with_key(10, 1.0, Interpolation::Linear),
-        });
+        ));
         let mut open = mouth.path.clone();
         open.move_points(&[1].into_iter().collect(), Vec2::new(0.0, 20.0));
         act.shapes.push(ShapeKeys {
@@ -577,10 +633,7 @@ mod tests {
     #[test]
     fn renumbering_drops_actions_whose_driver_went() {
         let mut act = RigAction::new("a", Some(1), 5);
-        act.bones.push(BoneKeys {
-            bone: 0,
-            angle: Channel::new(0.0),
-        });
+        act.bones.push(BoneKeys::new(0, Channel::new(0.0)));
         assert!(act.renumber(&[None, Some(0)]));
         assert_eq!(act.driver, Some(0));
         assert!(act.bones.is_empty());

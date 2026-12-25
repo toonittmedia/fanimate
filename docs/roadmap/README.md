@@ -23,7 +23,7 @@ Milestones are numbered across phases: M0 to M6 in Phase 1, M7 to M15 in Phase 2
 |---|---|
 | [release-1.0.md](release-1.0.md) | The road to 1.0: why Gate 1 moved, the closed alpha, the showcase of films and examples, the handmade templates, the criteria and the path to the launch |
 | [ux-pass.md](ux-pass.md) | The interface passes (0.2.x and 0.3.0): decisions, what was built, what was left open |
-| [video-import.md](video-import.md) | Design note for video layers; no code. Phase 2 picks it up |
+| [video-import.md](video-import.md) | Video layers: what was built and decided, and what is open |
 
 ## How the phases depend on each other
 

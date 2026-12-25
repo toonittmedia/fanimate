@@ -146,6 +146,14 @@ fn plan(scopes: &[Scope], pieces: &[Piece]) -> Vec<Vec<Event>> {
     events
 }
 
+/// Whether `scope` is a mask that starts out covering everything.
+fn full_mask(scopes: &[Scope], scope: ScopeId) -> bool {
+    matches!(
+        scopes.get(scope as usize).map(|s| s.kind),
+        Some(ScopeKind::Mask { full: true })
+    )
+}
+
 fn blend_state(blend: Blend) -> wgpu::BlendState {
     use wgpu::BlendFactor as F;
     let component = |src, dst| wgpu::BlendComponent {
@@ -393,6 +401,8 @@ impl Renderer {
         let mut masks: Vec<(ScopeId, usize)> = Vec::new();
         let clear = match dest {
             Dest::Root => Some(frame.clear),
+            // a mask that only takes away starts by letting everything through
+            Dest::Slot(_) if full_mask(frame.composition.scopes, scope) => Some(Color::WHITE),
             Dest::Slot(_) => Some(Color::TRANSPARENT),
         };
         for event in events {
@@ -404,9 +414,14 @@ impl Renderer {
                     self.run_scope(device, queue, encoder, frame, child, Dest::Slot(slot));
                     match frame.composition.scopes[child as usize].kind {
                         ScopeKind::Layer { opacity, blend, mask } => {
-                            // a mask that nothing was drawn into lets nothing through
+                            // a mask that nothing was drawn into lets nothing through,
+                            // unless it only takes away: then it holds nothing back
                             let held = match mask {
-                                Some(m) => masks.iter().find(|(id, _)| *id == m).map(|(_, s)| Some(*s)),
+                                Some(m) => masks
+                                    .iter()
+                                    .find(|(id, _)| *id == m)
+                                    .map(|(_, s)| Some(*s))
+                                    .or_else(|| full_mask(frame.composition.scopes, m).then_some(None)),
                                 None => Some(None),
                             };
                             if let Some(mask_slot) = held {
@@ -416,7 +431,7 @@ impl Renderer {
                             }
                             self.release(slot);
                         }
-                        ScopeKind::Mask => masks.push((child, slot)),
+                        ScopeKind::Mask { .. } => masks.push((child, slot)),
                         ScopeKind::Root => self.release(slot),
                     }
                 }
@@ -668,9 +683,13 @@ impl Renderer {
             let until = runs.get(next).map_or(end, |r| r.first).min(end);
             let group = match current.and_then(|r| r.media.as_deref()) {
                 None => &self.white,
-                Some(name) => match media.get(name) {
-                    Some(_) => self.textures.get(name).map_or(&self.missing, |t| &t.1),
-                    None => &self.missing,
+                // a video layer's picture, else one from the project
+                Some(name) => match self.videos.get(name) {
+                    Some(v) => &v.group,
+                    None => match media.get(name) {
+                        Some(_) => self.textures.get(name).map_or(&self.missing, |t| &t.group),
+                        None => &self.missing,
+                    },
                 },
             };
             if until > at {
@@ -765,7 +784,7 @@ mod tests {
             Scope::ROOT,
             scope(ROOT_SCOPE, layer()),
             scope(1, layer()),
-            scope(ROOT_SCOPE, ScopeKind::Mask),
+            scope(ROOT_SCOPE, ScopeKind::Mask { full: false }),
         ];
         // only the innermost scope has a piece, and an empty piece counts for nothing
         let pieces = [piece(2, 0, 4), piece(3, 4, 4)];

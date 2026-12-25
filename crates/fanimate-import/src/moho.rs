@@ -26,9 +26,10 @@ use std::sync::Arc;
 
 use fanimate_core::anim::{Animatable, Key};
 use fanimate_core::bones::{Skin, auto_weights};
+use fanimate_core::video::{MAX_CLIP_FPS, MAX_CLIP_SECONDS, MAX_VIDEO_SIZE, unread_fingerprint};
 use fanimate_core::{
     Bone, Channel, Color, Document, Image, Interpolation, Layer, LayerKind, MediaFile, Path, Shape, Skeleton,
-    Stroke, Style, Vec2,
+    Stroke, Style, Vec2, Video,
 };
 use serde_json::Value;
 
@@ -52,6 +53,18 @@ const IMAGE_MISSING: Kind = (
     "pictures not found beside the project",
 );
 const MASK: Kind = ("mask left out", "masks left out");
+const MOVIE_BONE: Kind = (
+    "video that followed a bone left where it was",
+    "videos that followed a bone left where they were",
+);
+const MOVIE_PLAY: Kind = (
+    "video that loops or plays backwards plays once, forwards",
+    "videos that loop or play backwards play once, forwards",
+);
+const MOVIE_OFFSET: Kind = (
+    "video timing offset left out: it starts on frame 1",
+    "video timing offsets left out: they start on frame 1",
+);
 const OTHER_LAYER: Kind = (
     "layer of a kind Fanimate lacks left out",
     "layers of kinds Fanimate lacks left out",
@@ -146,6 +159,16 @@ impl Rig {
             .ok()
             .and_then(|i| self.index.get(i).copied().flatten())
     }
+}
+
+/// The movie an image layer holds, by the name of its file.
+fn movie_path(l: &Value) -> Option<&str> {
+    let path = l
+        .get("image_path")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .or_else(|| l.get("image_fileref")?.get("path")?.as_str())?;
+    crate::is_movie(path).then_some(path)
 }
 
 fn f(v: &Value) -> Option<f32> {
@@ -338,7 +361,10 @@ impl<'a> Reader<'a> {
                 LayerKind::Switch { children, switch }
             }
             "ImageLayer" => {
-                let (kind, size) = self.image(l, rig)?;
+                let (kind, size) = match movie_path(l) {
+                    Some(path) => self.movie(l, path),
+                    None => self.image(l, rig)?,
+                };
                 picture = Some(size);
                 kind
             }
@@ -361,6 +387,8 @@ impl<'a> Reader<'a> {
         // picture starts at the layer's own origin, so the layer moves
         let centring = picture.map_or(Vec2::ZERO, |size| content - size / 2.0);
         self.transform(l, &mut layer, origin + shift + centring);
+        // and Moho turns and sizes a picture about that origin
+        layer.transform.pivot = picture.map(|size| size / 2.0 + origin);
         self.effects(l, &mut layer);
         for a in l.get("actions").and_then(Value::as_array).into_iter().flatten() {
             let name = a.get("name").and_then(Value::as_str).unwrap_or_default();
@@ -514,6 +542,53 @@ impl<'a> Reader<'a> {
             skeleton.bones.push(bone);
         }
         Rig { skeleton, index }
+    }
+
+    /// An image layer that holds a movie, and its size. The file is not
+    /// opened here: the clip waits to be read, at the place and size the
+    /// project gives, for the project's whole length.
+    fn movie(&mut self, l: &'a Value, path: &str) -> (LayerKind, Vec2) {
+        let units = |k: &str, d: f32| {
+            l.get(k)
+                .and_then(f)
+                .filter(|v| *v > 0.0)
+                .map_or(d, |v| (v * self.scale).min(MAX_VIDEO_SIZE))
+        };
+        let size = Vec2::new(units("width", 320.0), units("height", 180.0));
+        let length = (self.doc.frame_count() as f32 / self.doc.fps).clamp(0.04, MAX_CLIP_SECONDS);
+        let fps = l.get("interpreted_fps").and_then(f).unwrap_or(self.doc.fps);
+        let flag = |k: &str| l.get(k).and_then(Value::as_bool) == Some(true);
+        if flag("movie_looping") || flag("reverse_movie") {
+            self.notes.add(MOVIE_PLAY);
+        }
+        if l.get("timing_offset").and_then(f).unwrap_or(0.0) != 0.0 {
+            self.notes.add(MOVIE_OFFSET);
+        }
+        if l.get("parent_bone")
+            .and_then(Value::as_i64)
+            .is_some_and(|b| b >= 0)
+        {
+            self.notes.add(MOVIE_BONE);
+        }
+        let volume = l.get("audio_level").map(rest).and_then(f).unwrap_or(1.0);
+        let video = Video {
+            source: path.to_owned(),
+            fingerprint: unread_fingerprint(path),
+            width: size.x,
+            height: size.y,
+            pixels: [size.x, size.y].map(|v| (v.round() as u32).clamp(2, 32_768)),
+            source_fps: fps.clamp(1.0, MAX_CLIP_FPS),
+            duration: length,
+            start: self.doc.start,
+            trim_in: 0.0,
+            trim_out: length,
+            sound: l
+                .get("audio_path")
+                .and_then(Value::as_str)
+                .is_some_and(|p| !p.is_empty()),
+            volume: volume.clamp(0.0, 2.0),
+        };
+        (LayerKind::Video(video), size)
     }
 
     /// An image layer's picture, and its size.
@@ -844,6 +919,7 @@ fn build_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fanimate_core::video::is_unread;
 
     fn animated(vals: &[(i64, Value)]) -> Value {
         serde_json::json!({
@@ -1003,6 +1079,43 @@ mod tests {
         let zip = crate::zip::write(&[("Project.mohoproj", json.as_bytes()), ("preview.jpg", b"")]).unwrap();
         let im = import("Zipped", &zip, &|_| None).unwrap();
         assert_eq!(im.doc.layers.len(), 1);
+    }
+
+    #[test]
+    fn a_movie_in_an_image_layer_is_a_video_waiting_to_be_read() {
+        let v = serde_json::json!({
+            "project_data": {"width": 1280, "height": 720, "fps": 24, "start_frame": 1, "end_frame": 240},
+            "layers": [{"type": "ImageLayer", "name": "Plate", "image_path": "take.MP4",
+                "audio_path": "take.MP4", "width": 1.6, "height": 2.844445, "interpreted_fps": 30.0,
+                "transforms": {"scale": {"type": "Vec3", "when": [0], "val": [{"x": 0.5, "y": 0.5, "z": 0.5}]}}}]});
+        let im = read(&v);
+        assert!(im.notes.is_empty(), "{:?}", im.notes);
+        let layer = &im.doc.layers[0];
+        let LayerKind::Video(video) = &layer.kind else {
+            panic!("not a video");
+        };
+        assert!(is_unread(&video.fingerprint) && video.sound);
+        assert_eq!((video.width.round(), video.height.round()), (576.0, 1024.0));
+        assert_eq!((video.start, video.trim_out), (1, 10.0));
+        // half size, and still in the middle of the canvas
+        let middle = layer
+            .transform
+            .sample(1.0)
+            .to_affine()
+            .transform_point2(Vec2::new(video.width, video.height) / 2.0);
+        assert!(middle.distance(Vec2::new(640.0, 360.0)) < 0.01, "{middle}");
+    }
+
+    #[test]
+    fn a_damaged_movie_layer_still_imports_within_range() {
+        let v = serde_json::json!({"project_data": {"width": 100, "height": 100, "end_frame": 2000000000},
+            "layers": [{"type": "ImageLayer", "image_fileref": {"path": "a.mov"}, "width": -4,
+                "height": "tall", "interpreted_fps": 1e30, "audio_level": 7, "movie_looping": true,
+                "timing_offset": 3, "parent_bone": 0}]});
+        let mut im = read(&v);
+        let report = fanimate_fnm::repair(&mut im.doc);
+        assert_eq!(report.repaired_count(), 0, "{report}");
+        assert_eq!(im.notes.len(), 3, "{:?}", im.notes);
     }
 
     #[test]

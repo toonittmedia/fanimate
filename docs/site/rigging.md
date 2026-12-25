@@ -15,11 +15,11 @@ Bones let you pose a character instead of redrawing it. Rig it once, then animat
 - **W** lets you paint how strongly each bone pulls on the artwork.
 - Pictures bend with bones too.
 
-Short on time? **Edit › Assist › Auto-Rig Character** builds bones from your layer names: name layers like "head", "torso", "arm L", "leg R", and it does the rest.
+Short on time? **Edit › Assist › Auto-Rig Character** builds bones from your layer names: name layers like "head", "torso", "arm L", "leg R", and it does the rest. For a character drawn side on, call them "thigh near", "shin far", "foot near" and so on.
 
 ## Pose it
 
-**Manipulate Bones** drags a hand and the arm follows (hold **Alt** to move one bone only). Every pose you make on a frame is saved as a key.
+**Manipulate Bones** drags a hand and the arm follows (hold **Alt** to move one bone only). It stops at a pinned bone, or at a bone that others branch from, so the body stays put. To change one bone, use **Transform Bone**: drag it to turn it, its joint to move it, or its tip to stretch it. On frame 0 that changes the rig; on a later frame it animates it. Every pose you make on a frame is saved as a key.
 
 ## Save time with actions
 

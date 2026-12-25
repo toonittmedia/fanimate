@@ -39,9 +39,11 @@ pub fn looked(method: &str, params: &Value, name_of: &dyn Fn(u32) -> Option<Stri
         .and_then(|id| u32::try_from(id).ok())
         .and_then(name_of);
     let what = match method {
+        "styles" => "the saved styles",
         "document" => "the project's settings",
         "layers" => "the layers",
         "bones" => "the bones",
+        "measure_motion" => "the movement",
         "fonts" => "the fonts",
         "curves" | "keys" => "the keys",
         "actions" => "the actions",
@@ -202,6 +204,16 @@ pub fn step(
         },
         "set_document" => ("Changed the project settings".to_owned(), None),
         "bake_spring" => (format!("Baked spring motion{}", on(target)), target),
+        "remove_spring" => (format!("Removed spring motion{}", on(target)), target),
+        "set_shape" => (format!("Changed a shape{}", on(target)), target),
+        "remove_shapes" => (format!("Deleted shapes{}", on(target)), target),
+        "remove_bone" => (format!("Deleted a bone{}", on(target)), target),
+        "set_bone_parent" => (format!("Changed what a bone hangs from{}", on(target)), target),
+        "set_layer_pivot" => (format!("Moved a pivot{}", on(target)), target),
+        "set_loop" => (format!("Changed looping{}", on(target)), target),
+        "reach" => (format!("Posed a limb{}{}", on(target), at(frame)), target),
+        "set_bone_limits" => (format!("Changed a bone's angle limits{}", on(target)), target),
+        "set_bone_pinned" => (format!("Pinned or unpinned a bone{}", on(target)), target),
         "bake_expression" => (format!("Baked an expression into keys{}", on(target)), target),
         "undo" => ("Undid a step".to_owned(), None),
         "redo" => ("Redid a step".to_owned(), None),

@@ -6,14 +6,17 @@
 //! the same conversation. It reaches the project only through a private link
 //! (`host.rs`), and is refused once the person has pressed Stop.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use fanimate_agent::cli::{self, AgentKind, Answer, Ask, Event, Launch, Mode, Program, Session, StepState};
+use fanimate_agent::cli::{
+    self, AgentKind, Answer, Ask, Event, Launch, Listing, Mode, Program, Session, StepState,
+};
 
-use super::{Assistant, Entry, Message, host};
+use super::{Assistant, Entry, Message, Picture, host};
 use crate::app::Shell;
 use serde::{Deserialize, Serialize};
 
@@ -41,7 +44,7 @@ pub struct StepRow {
     pub state: StepState,
     pub kind: StepKind,
     /// What it saw.
-    pub picture: Option<egui::TextureHandle>,
+    pub picture: Option<Picture>,
 }
 
 /// The line over an answer: how long it took, and whether its rows show.
@@ -132,6 +135,128 @@ impl Installed {
                 ctx.request_repaint();
             });
         self.search = started.is_ok().then_some(rx);
+    }
+}
+
+/// How long an agent gets to say which models it has.
+const LIST_WITHIN: Duration = Duration::from_secs(45);
+
+/// Where reading an agent's model list stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListState {
+    Loading,
+    Loaded,
+    Failed,
+}
+
+/// What one agent answered, or nothing when it could not.
+type ListReply = (AgentKind, Option<Listing>);
+
+/// The model lists, asked for once a run so the menu can name the model
+/// before the first message.
+pub struct ModelLists {
+    state: HashMap<AgentKind, ListState>,
+    done: (Sender<ListReply>, Receiver<ListReply>),
+}
+
+impl Default for ModelLists {
+    fn default() -> Self {
+        Self {
+            state: HashMap::new(),
+            done: mpsc::channel(),
+        }
+    }
+}
+
+impl ModelLists {
+    pub fn state(&self, kind: AgentKind) -> Option<ListState> {
+        self.state.get(&kind).copied()
+    }
+
+    /// Ask again for the ones that could not be read.
+    pub fn retry(&mut self) {
+        self.state.retain(|_, state| *state != ListState::Failed);
+    }
+
+    /// Ask on a thread, unless this agent was asked already.
+    fn ask(&mut self, kind: AgentKind, ask: impl FnOnce() -> Option<Listing> + Send + 'static) {
+        if self.state.contains_key(&kind) {
+            return;
+        }
+        let done = self.done.0.clone();
+        let started = std::thread::Builder::new()
+            .name("fanimate-agent-models".into())
+            .spawn(move || {
+                let _ = done.send((kind, ask()));
+            });
+        let state = if started.is_ok() {
+            ListState::Loading
+        } else {
+            ListState::Failed
+        };
+        self.state.insert(kind, state);
+    }
+
+    /// The lists that have arrived.
+    fn take(&mut self) -> Vec<(AgentKind, Listing)> {
+        let mut lists = Vec::new();
+        while let Ok((kind, list)) = self.done.1.try_recv() {
+            let list = list.filter(|list| !list.models.is_empty());
+            let state = if list.is_some() {
+                ListState::Loaded
+            } else {
+                ListState::Failed
+            };
+            self.state.insert(kind, state);
+            lists.extend(list.map(|list| (kind, list)));
+        }
+        lists
+    }
+}
+
+/// Read the model list of every agent that is installed and allowed. An agent
+/// the person has not allowed is not started.
+pub fn load_models(ctx: &egui::Context, shell: &mut Shell) {
+    if !shell.policy().network_allowed() || super::unavailable(shell).is_some() {
+        return;
+    }
+    let wanted: Vec<(AgentKind, Program)> = shell
+        .assistant
+        .installed
+        .found
+        .iter()
+        .filter(|(kind, _)| shell.ai.agent_allowed(*kind) && shell.assistant.lists.state(*kind).is_none())
+        .cloned()
+        .collect();
+    let Some(base) = crate::data::dir().map(|dir| dir.join("assistant")) else {
+        return;
+    };
+    for (kind, program) in wanted {
+        let launch = Launch {
+            program,
+            folder: base.join("work"),
+            // its own, so it never rewrites what a running agent is reading
+            files: base.join("models"),
+            tools: super::cli_path().unwrap_or_else(|| "fanimate-cli".into()),
+            // no link is written here: listing models cannot reach a project
+            link: base.join("models").join("no-link.json"),
+            model: None,
+            mode: Mode::Ask,
+            resume: None,
+        };
+        let repaint = ctx.clone();
+        shell.assistant.lists.ask(kind, move || {
+            let list = cli::list_models(kind, &launch, LIST_WITHIN);
+            repaint.request_repaint();
+            list
+        });
+    }
+}
+
+/// Keep the lists that arrived. Called once a frame.
+pub fn take_models(shell: &mut Shell) {
+    for (kind, list) in shell.assistant.lists.take() {
+        shell.ai.learn_models(kind, list);
     }
 }
 
@@ -273,7 +398,7 @@ impl Assistant {
     }
 
     /// The picture it asked for is drawn, or could not be.
-    pub(super) fn show_look(&mut self, id: &str, picture: Option<egui::TextureHandle>) {
+    pub(super) fn show_look(&mut self, id: &str, picture: Option<Picture>) {
         for entry in &mut self.entries {
             if let Entry::Step(step) = entry
                 && step.id == id
@@ -623,8 +748,8 @@ pub fn poll(ctx: &egui::Context, shell: &mut Shell) {
     let events: Vec<Event> = agent.session.events.try_iter().collect();
     let mut over = false;
     for event in events {
-        if let Event::Models(models) = event {
-            shell.ai.learn_models(kind, models);
+        if let Event::Models(list) = event {
+            shell.ai.learn_models(kind, list);
         } else {
             over |= shell.assistant.hear(kind, event);
         }
@@ -715,6 +840,38 @@ mod tests {
         a.end_work();
         assert!(a.elapsed().is_none());
         assert!(matches!(&a.entries[0], Entry::Work(w) if w.took.is_some() && !w.open));
+    }
+
+    #[test]
+    fn a_model_list_that_cannot_be_read_is_marked_and_can_be_asked_again() {
+        let wait = |lists: &mut ModelLists| {
+            for _ in 0..500 {
+                let got = lists.take();
+                if lists.state(AgentKind::Codex) != Some(ListState::Loading) {
+                    return got;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("no answer");
+        };
+        let mut lists = ModelLists::default();
+        assert_eq!(lists.state(AgentKind::Codex), None);
+        lists.ask(AgentKind::Codex, || None);
+        lists.ask(AgentKind::Codex, || panic!("asked once"));
+        assert!(wait(&mut lists).is_empty());
+        assert_eq!(lists.state(AgentKind::Codex), Some(ListState::Failed));
+        lists.retry();
+        lists.ask(AgentKind::Codex, || {
+            Some(Listing {
+                models: vec![cli::Model {
+                    id: "a".into(),
+                    name: "A".into(),
+                }],
+                current: Some("a".into()),
+            })
+        });
+        assert_eq!(wait(&mut lists).len(), 1);
+        assert_eq!(lists.state(AgentKind::Codex), Some(ListState::Loaded));
     }
 
     #[test]

@@ -82,14 +82,10 @@ impl Editor {
         let mut act = RigAction::new(name, driver, length);
         if let Some(d) = driver {
             let rest = skeleton.bones[d].angle.base;
-            act.bones.push(fanimate_core::actions::BoneKeys {
-                bone: d,
-                angle: fanimate_core::Channel::new(rest).with_key(
-                    0,
-                    rest,
-                    fanimate_core::Interpolation::Linear,
-                ),
-            });
+            act.bones.push(fanimate_core::actions::BoneKeys::new(
+                d,
+                fanimate_core::Channel::new(rest).with_key(0, rest, fanimate_core::Interpolation::Linear),
+            ));
         }
         skeleton.actions.push(act);
         let index = skeleton.actions.len() - 1;
@@ -178,6 +174,13 @@ impl Editor {
                 if let Some(bone) = skeleton.bones.get_mut(b.bone) {
                     for k in &b.angle.keys {
                         bone.angle.set_key(at.saturating_add(k.frame), k.value, k.interp);
+                    }
+                    for k in &b.shift.keys {
+                        bone.shift.set_key(at.saturating_add(k.frame), k.value, k.interp);
+                    }
+                    for k in &b.stretch.keys {
+                        bone.stretch
+                            .set_key(at.saturating_add(k.frame), k.value, k.interp);
                     }
                 }
             }
@@ -342,6 +345,40 @@ mod tests {
         ed.run(Action::DeleteAction(0));
         assert!(ed.rig_actions(rig).is_empty());
         ed.rename_action(0, "x");
+    }
+
+    #[test]
+    fn a_smart_bone_action_can_move_a_bone_and_its_keys_copy_and_paste() {
+        let (mut ed, rig, _) = rig();
+        let head = BoneRef { layer: rig, bone: 0 };
+        ed.select_bone(Some(head));
+        ed.run(Action::NewSmartBoneAction);
+        // inside the action: turn the driver and stretch it on frame 24
+        ed.go_to(24);
+        ed.set_bone_angle_now(head, 1.0);
+        let built = ed.bone_length(head).unwrap();
+        ed.set_bone_length(head, built * 2.0);
+        ed.run(Action::FinishAction);
+        assert!(!ed.bone(head).unwrap().moves(), "the timeline has no keys of it");
+        assert!(fanimate_fnm::required_features(&ed.doc).contains(&"bone-motion@1".to_owned()));
+        assert!(fanimate_fnm::validate(&ed.doc).is_clean());
+
+        // timeline keys copy from one frame to another
+        ed.selection = vec![rig];
+        ed.go_to(5);
+        ed.set_bone_origin(head, ed.bone_place(head).unwrap() + Vec2::new(4.0, 0.0));
+        ed.select_all_keys();
+        assert!(ed.copy_keys());
+        ed.go_to(20);
+        assert!(ed.paste_keys());
+        let shift = &ed.bone(head).unwrap().shift;
+        assert_eq!(
+            shift.keys.iter().map(|k| k.frame).collect::<Vec<_>>(),
+            [0, 5, 20, 25]
+        );
+        assert_eq!(shift.keys[3].value, Vec2::new(4.0, 0.0));
+        ed.run(Action::Undo);
+        assert_eq!(ed.bone(head).unwrap().shift.keys.len(), 2);
     }
 
     #[test]

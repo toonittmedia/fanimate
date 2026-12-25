@@ -23,10 +23,11 @@ Moho 12 and later save a project as JSON (`.mohoproj`), usually inside a ZIP arc
 | Flexible binding (no binding) | Smooth binding with automatic weights |
 | Switch layers | Switch layers with their keys |
 | Image layers | Image layers, when the picture is beside the project or in an `images` folder there |
+| Image layers holding a video | Video layers at the same place and size, from frame 1, with their sound and volume |
 | Layer position, rotation, scale, flip, origin, opacity, visibility | The same; the origin becomes the pivot |
 | Interpolation | Smooth, linear and step. Ease, Bézier and similar become smooth; noisy becomes linear |
 
-Left out, and listed after the import: actions and Smart Bones (their poses are not in the project's main data), bones that move or stretch (they keep their rest place and length), bones that change parent, bone targets, masks, blend modes, cycle keys (held), animated visibility, text, sound, particle settings and 3D layers.
+Left out, and listed after the import: actions and Smart Bones (their poses are not in the project's main data), bones that move or stretch (they keep their rest place and length), bones that change parent, bone targets, masks, blend modes, cycle keys (held), animated visibility, text, sound, particle settings, 3D layers, and a video's timing offset, loop, reverse and bone.
 
 ## Adobe Animate (`.fla`, `.xfl`)
 
@@ -46,8 +47,13 @@ Since Flash CS5 a project is a folder of XML files (XFL); a `.fla` is that folde
 | Symbols inside drawings | Flattened into the drawing at their first frame |
 | Bitmaps | Image layers, from the library's original PNG or JPEG |
 | Alpha colour effect | Opacity |
+| Video instances | Video layers on their frames, at their place and size |
 
-Left out, and listed after the import: text (convert to shapes first), gradients and bitmap fills (shown as solid colours), dashed and other styled lines (drawn solid), masks (the masked layers show unmasked), tint and brightness effects, filters, blend modes, skew, shape tweens and newer motion tweens (held at their keyframes), sounds, scripts, scenes after the first, and pictures stored only in Animate's own format.
+Left out, and listed after the import: text (convert to shapes first), gradients and bitmap fills (shown as solid colours), dashed and other styled lines (drawn solid), masks (the masked layers show unmasked), tint and brightness effects, filters, blend modes, skew, shape tweens and newer motion tweens (held at their keyframes), sounds, scripts, scenes after the first, pictures stored only in Animate's own format, videos inside drawings and tweens on videos.
+
+## Videos in imported projects
+
+A Fanimate project refers to a video file and never holds it. The import looks for the file beside the project, under the name the project gives. A video found only inside a zipped `.moho` or `.fla` is copied into a "<project name> videos" folder next to it, and nothing already there is written over. A video that is not found keeps its place and size: select it and use **Relink Video** in Properties. Animate's own converted copy of a video (the `bin` folder) is not read. Reading the videos needs [FFmpeg](install.md#more-video-formats-with-ffmpeg).
 
 ## Measuring against the test corpus
 

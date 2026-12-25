@@ -7,8 +7,8 @@
 use serde_json::{Value, json};
 
 use super::{
-    AgentKind, Answer, Ask, Attachment, Event, Heard, Launch, Mode, Model, SERVER, StepState, Talk, at,
-    explain, guide, short,
+    AgentKind, Answer, Ask, Attachment, Event, Heard, Launch, Listing, Mode, Model, SERVER, StepState, Talk,
+    at, explain, guide, short,
 };
 
 const INITIALIZE: u64 = 1;
@@ -31,6 +31,10 @@ pub struct Codex {
     said: bool,
     stopping: bool,
     last_error: String,
+    models: Vec<Model>,
+    /// The model the list calls the default, and the one a new conversation got.
+    default: Option<String>,
+    used: Option<String>,
 }
 
 impl Codex {
@@ -46,6 +50,9 @@ impl Codex {
             said: false,
             stopping: false,
             last_error: String::new(),
+            models: Vec::new(),
+            default: None,
+            used: None,
         }
     }
 
@@ -75,7 +82,7 @@ impl Codex {
             "developerInstructions": guide(),
             "config": {"mcp_servers": {SERVER: {
                 "command": launch.tools,
-                "args": ["mcp", "--app"],
+                "args": ["mcp", "--app", "--assistant"],
                 "env": {"FANIMATE_HOST_FILE": launch.link},
                 "default_tools_approval_mode": "approve",
             }}},
@@ -105,20 +112,28 @@ impl Codex {
                 ],
                 events: Vec::new(),
             },
-            (MODELS, None) => Heard::event(Event::Models(
-                result["data"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|m| m["hidden"] != true)
+            (MODELS, None) => {
+                let shown = || {
+                    result["data"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|m| m["hidden"] != true)
+                };
+                self.models = shown()
                     .filter_map(|m| {
                         Some(Model {
                             id: m["id"].as_str()?.to_owned(),
                             name: m["displayName"].as_str()?.to_owned(),
                         })
                     })
-                    .collect(),
-            )),
+                    .collect();
+                self.default = shown()
+                    .find(|m| m["isDefault"] == true)
+                    .and_then(|m| m["id"].as_str())
+                    .map(str::to_owned);
+                Heard::event(self.listing())
+            }
             (THREAD, None) => {
                 let thread = at(result, "/thread/id").to_owned();
                 self.thread = Some(thread.clone());
@@ -126,10 +141,16 @@ impl Codex {
                     .waiting
                     .take()
                     .map_or_else(Vec::new, |input| self.start_turn(input));
-                Heard {
-                    send,
-                    events: vec![Event::Session(thread)],
+                let mut events = vec![Event::Session(thread)];
+                // a new conversation with no model chosen says which one is the default
+                if self.launch.model.is_none() && self.launch.resume.is_none() {
+                    self.used = Some(at(result, "/model").to_owned()).filter(|m| !m.is_empty());
+                    self.used = self.used.take().or_else(|| self.default.clone());
+                    if !self.models.is_empty() {
+                        events.push(self.listing());
+                    }
                 }
+                Heard { send, events }
             }
             (MODELS, Some(_)) => Heard::default(),
             (INITIALIZE | THREAD, Some(why)) => {
@@ -141,6 +162,23 @@ impl Codex {
             }
             _ => Heard::default(),
         }
+    }
+
+    /// The models, with the default once a conversation has said it.
+    fn listing(&self) -> Event {
+        let mut models = self.models.clone();
+        if let Some(used) = &self.used
+            && !models.iter().any(|m| m.id == *used)
+        {
+            models.push(Model {
+                id: used.clone(),
+                name: used.clone(),
+            });
+        }
+        Event::Models(Listing {
+            models,
+            current: self.used.clone(),
+        })
     }
 
     /// Something it began or finished.
@@ -389,6 +427,26 @@ mod tests {
         assert_eq!(heard.events, [Event::Session("T".into())]);
         assert_eq!(heard.send[0]["method"], "turn/start");
         assert_eq!(heard.send[0]["params"]["input"][0]["text"], "Hello");
+    }
+
+    #[test]
+    fn the_default_model_is_the_one_a_new_conversation_gets() {
+        let (mut c, _) = open(Mode::Ask);
+        let models = json!({"id": 2, "result": {"data": [
+            {"id": "a", "displayName": "A", "isDefault": true},
+            {"id": "b", "displayName": "B"},
+            {"id": "c", "displayName": "C", "hidden": true},
+        ]}});
+        let current = |heard: Heard| {
+            heard.events.into_iter().find_map(|e| match e {
+                Event::Models(list) => Some((list.models.len(), list.current)),
+                _ => None,
+            })
+        };
+        assert_eq!(current(c.hear(&models)), Some((2, None)));
+        // the person's own configuration may name another than the list's default
+        let start = c.hear(&json!({"id": 3, "result": {"thread": {"id": "T"}, "model": "b"}}));
+        assert_eq!(current(start), Some((2, Some("b".into()))));
     }
 
     #[test]

@@ -16,6 +16,7 @@ use fanimate_render::{Gpu, Offscreen};
 use crate::ffmpeg::{self, Ffmpeg};
 use crate::job::{Format, Settings, Writer};
 use crate::sound;
+use crate::video::originals::Originals;
 
 /// The sound's sample rate in exported video.
 pub(crate) const SOUND_RATE: u32 = 48_000;
@@ -29,6 +30,8 @@ pub enum ExportError {
     NoFfmpeg(Format),
     #[error("the FFmpeg chosen (version {version}) cannot make {}; try a full build of FFmpeg", .format.label())]
     FfmpegLacks { format: Format, version: String },
+    #[error("{0}")]
+    Source(String),
     #[error("the export was cancelled")]
     Cancelled,
     #[error("{} already exists; choose another name or tick Overwrite existing file", .0.display())]
@@ -124,17 +127,26 @@ pub fn export(
         None
     };
     let route = route(s.format, system, ffmpeg.as_ref())?;
+    // placed video comes from its own files, all of which must be there
+    // before anything is rendered
+    let clips =
+        Originals::open(doc, s.start, s.end, s.ffmpeg.as_deref(), None).map_err(ExportError::Source)?;
     let gpu = Gpu::headless().map_err(|e| ExportError::Render(e.to_string()))?;
     let mut frames = Frames {
         gpu: &gpu,
         target: Offscreen::new(&gpu, s.width, s.height),
         doc,
+        clips,
         start: s.start,
     };
     let total = s.frame_count();
     let mut temps = Temps::default();
     let sound = if s.format.has_sound() {
-        sound::mix(doc, s.start, s.end, SOUND_RATE)
+        let videos = match &frames.clips {
+            Some(c) => c.sounds(doc).map_err(ExportError::Source)?,
+            None => Default::default(),
+        };
+        sound::mix_with(doc, s.start, s.end, SOUND_RATE, &videos)
     } else {
         None
     };
@@ -184,14 +196,21 @@ pub(crate) struct Frames<'a> {
     gpu: &'a Gpu,
     pub(crate) target: Offscreen,
     doc: &'a Document,
+    /// The video layers' files, when the frames show any.
+    clips: Option<Originals>,
     pub(crate) start: i32,
 }
 
 impl Frames<'_> {
     /// Frame `i` of the export, as RGBA pixels.
     pub(crate) fn get(&mut self, i: u32) -> Result<Vec<u8>> {
-        self.target
-            .draw(self.gpu, self.doc, (self.start + i as i32) as f32);
+        let frame = self.start + i as i32;
+        if let Some(clips) = &mut self.clips {
+            clips
+                .feed(self.gpu, &mut self.target, self.doc, frame)
+                .map_err(ExportError::Source)?;
+        }
+        self.target.draw(self.gpu, self.doc, frame as f32);
         self.target
             .read_rgba(self.gpu)
             .map_err(|e| ExportError::Render(e.to_string()))
@@ -470,22 +489,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Held by each GPU test, so they take turns: creating devices on
-    /// several threads at once has crashed Windows' software renderer (the
-    /// one CI runners use) with an access violation.
-    static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// The GPU, for one test at a time; `None` (and the test skips cleanly)
-    /// where no adapter exists.
-    fn gpu() -> Option<std::sync::MutexGuard<'static, ()>> {
-        let turn = GPU.lock().unwrap_or_else(|e| e.into_inner());
-        if Gpu::headless().is_err() {
-            eprintln!("no GPU adapter; skipping");
-            return None;
-        }
-        Some(turn)
-    }
-
     fn small(format: Format, frames: i32) -> Settings {
         Settings {
             format,
@@ -500,7 +503,9 @@ mod tests {
 
     #[test]
     fn png_sequences_number_their_frames() {
-        let Some(_turn) = gpu() else { return };
+        let Some(_turn) = crate::gpu_turn() else {
+            return;
+        };
         let dir = temp_dir("png");
         let mut seen = Vec::new();
         export(
@@ -527,7 +532,9 @@ mod tests {
 
     #[test]
     fn gifs_loop_their_frames() {
-        let Some(_turn) = gpu() else { return };
+        let Some(_turn) = crate::gpu_turn() else {
+            return;
+        };
         let dir = temp_dir("gif");
         let out = dir.join("hello.gif");
         export(&samples::hello(), &small(Format::Gif, 4), &out, &mut |_, _| true).unwrap();
@@ -541,7 +548,9 @@ mod tests {
 
     #[test]
     fn cancelling_leaves_nothing_behind_and_keeps_the_old_file() {
-        let Some(_turn) = gpu() else { return };
+        let Some(_turn) = crate::gpu_turn() else {
+            return;
+        };
         let dir = temp_dir("cancel");
         let out = dir.join("hello.gif");
         std::fs::write(&out, b"the previous export").unwrap();
@@ -561,7 +570,9 @@ mod tests {
 
     #[test]
     fn built_in_formats_write_their_files() {
-        let Some(_turn) = gpu() else { return };
+        let Some(_turn) = crate::gpu_turn() else {
+            return;
+        };
         let dir = temp_dir("built-in");
         let doc = sound::tests::with_sound(0);
         for (format, magic) in [
@@ -607,7 +618,9 @@ mod tests {
 
     #[test]
     fn mp4_is_written_by_the_system_encoder_where_there_is_one() {
-        let Some(_turn) = gpu() else { return };
+        let Some(_turn) = crate::gpu_turn() else {
+            return;
+        };
         if !fanimate_oscodec::h264_available() {
             eprintln!("no system H.264 encoder; skipping");
             return;
@@ -655,7 +668,9 @@ mod tests {
 
     #[test]
     fn ffmpeg_formats_are_written_by_the_users_ffmpeg() {
-        let Some(_turn) = gpu() else { return };
+        let Some(_turn) = crate::gpu_turn() else {
+            return;
+        };
         let Some(found) = ffmpeg::find(None).and_then(|p| Ffmpeg::probe(&p).ok()) else {
             eprintln!("no ffmpeg; skipping");
             return;

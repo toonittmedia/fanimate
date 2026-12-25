@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use fanimate_agent::cli::{AgentKind, Mode, Model};
+use fanimate_agent::cli::{AgentKind, Listing, Mode};
 use serde::{Deserialize, Serialize};
 
 /// What answers in the panel.
@@ -60,8 +60,8 @@ impl ProviderKind {
 
     pub fn default_model(self) -> &'static str {
         match self {
-            Self::Anthropic => "claude-sonnet-5-5",
-            Self::OpenRouter => "anthropic/claude-sonnet-5-5",
+            Self::Anthropic => "claude-sonnet-5-6",
+            Self::OpenRouter => "anthropic/claude-sonnet-5.6",
             Self::Custom => "",
         }
     }
@@ -70,18 +70,35 @@ impl ProviderKind {
     pub fn suggestions(self) -> &'static [&'static str] {
         match self {
             Self::Anthropic => &[
-                "claude-sonnet-5-5",
-                "claude-opus-5-5",
+                "claude-sonnet-5-6",
+                "claude-opus-5-6",
                 "claude-haiku-5-5",
-                "claude-fable-5-1",
+                "claude-fable-5-2",
             ],
             Self::OpenRouter => &[
-                "anthropic/claude-sonnet-5-5",
-                "anthropic/claude-opus-5-5",
-                "anthropic/claude-haiku-5-5",
+                "anthropic/claude-sonnet-5.6",
+                "anthropic/claude-opus-5.6",
+                "anthropic/claude-haiku-5.5",
             ],
             Self::Custom => &[],
         }
+    }
+}
+
+/// The plain name of a model Fanimate offers by id (`suggestions`) or offered
+/// before, as saved settings may still hold one. OpenRouter writes the version
+/// with a dot.
+fn offered_name(id: &str) -> Option<&'static str> {
+    let id = id.strip_prefix("anthropic/").unwrap_or(id).replace('.', "-");
+    match id.as_str() {
+        "claude-sonnet-5-6" => Some("Sonnet 5.6"),
+        "claude-opus-5-6" => Some("Opus 5.6"),
+        "claude-fable-5-2" => Some("Fable 5.2"),
+        "claude-sonnet-5-5" => Some("Sonnet 5.5"),
+        "claude-opus-5-5" => Some("Opus 5.5"),
+        "claude-haiku-5-5" => Some("Haiku 5.5"),
+        "claude-fable-5-1" => Some("Fable 5.1"),
+        _ => None,
     }
 }
 
@@ -97,6 +114,8 @@ pub struct AiSettings {
     /// The models each agent last said it has, id and name, to choose from
     /// before it is started.
     pub known_models: BTreeMap<String, Vec<(String, String)>>,
+    /// The model each agent last said it uses when none is chosen.
+    pub default_models: BTreeMap<String, String>,
     pub provider: ProviderKind,
     pub anthropic_model: String,
     pub openrouter_model: String,
@@ -113,6 +132,10 @@ pub struct AiSettings {
     /// Let other programs (Claude Code, Codex, Antigravity) work on the open
     /// project through `fanimate-cli mcp --app`.
     pub programs: bool,
+    /// Folders the Assistant may list and read, chosen by the person.
+    pub asset_folders: Vec<std::path::PathBuf>,
+    /// The person allowed searching Openverse for artwork.
+    pub artwork_allowed: bool,
 }
 
 impl Default for AiSettings {
@@ -122,6 +145,7 @@ impl Default for AiSettings {
             mode: Mode::Ask,
             agent_models: BTreeMap::new(),
             known_models: BTreeMap::new(),
+            default_models: BTreeMap::new(),
             provider: ProviderKind::Anthropic,
             anthropic_model: ProviderKind::Anthropic.default_model().to_owned(),
             openrouter_model: ProviderKind::OpenRouter.default_model().to_owned(),
@@ -131,6 +155,8 @@ impl Default for AiSettings {
             allowed: Vec::new(),
             off: false,
             programs: false,
+            asset_folders: Vec::new(),
+            artwork_allowed: false,
         }
     }
 }
@@ -166,22 +192,51 @@ impl AiSettings {
         self.agent_models.get(kind.id()).map(String::as_str)
     }
 
-    /// The name of the model chosen for an agent.
-    pub fn agent_model_name(&self, kind: AgentKind) -> &str {
-        let Some(id) = self.agent_model(kind) else {
-            return "Default model";
-        };
-        self.known_models
-            .get(kind.id())
-            .and_then(|known| known.iter().find(|(known, _)| known == id))
-            .map_or(id, |(_, name)| name)
+    /// The id of the model an agent uses when none is chosen, if it has said.
+    pub fn default_model(&self, kind: AgentKind) -> Option<&str> {
+        self.default_models.get(kind.id()).map(String::as_str)
     }
 
-    pub fn learn_models(&mut self, kind: AgentKind, models: Vec<Model>) {
-        self.known_models.insert(
-            kind.id().to_owned(),
-            models.into_iter().map(|m| (m.id, m.name)).collect(),
-        );
+    /// The name of the model that will answer for an agent: the chosen one,
+    /// else its own default. `None` while the agent has not said which that is.
+    pub fn agent_model_name(&self, kind: AgentKind) -> Option<&str> {
+        let id = self.agent_model(kind).or_else(|| self.default_model(kind))?;
+        let named = self
+            .known_models
+            .get(kind.id())
+            .and_then(|known| known.iter().find(|(known, name)| known == id && name != id));
+        Some(named.map_or_else(|| offered_name(id).unwrap_or(id), |(_, name)| name))
+    }
+
+    /// What a model is called on screen: its name where one is known, from
+    /// Fanimate's own list or from an agent that listed it, else the id.
+    pub fn model_name<'a>(&'a self, id: &'a str) -> &'a str {
+        let listed = || {
+            let mut known = self.known_models.values().flatten();
+            known.find(|(known, name)| known == id && name != id)
+        };
+        offered_name(id)
+            .or_else(|| listed().map(|(_, name)| name.as_str()))
+            .unwrap_or(id)
+    }
+
+    pub fn learn_models(&mut self, kind: AgentKind, list: Listing) {
+        if list.models.is_empty() {
+            return;
+        }
+        let key = kind.id().to_owned();
+        if let Some(current) = list.current {
+            self.default_models.insert(key.clone(), current);
+        }
+        // an agent can give a model it did not list by its id alone
+        let named = list.models.into_iter().map(|m| {
+            let name = match offered_name(&m.id) {
+                Some(plain) if m.name == m.id => plain.to_owned(),
+                _ => m.name,
+            };
+            (m.id, name)
+        });
+        self.known_models.insert(key, named.collect());
     }
 
     pub fn agent_allowed(&self, kind: AgentKind) -> bool {
@@ -314,12 +369,12 @@ mod tests {
     #[test]
     fn each_provider_has_its_own_model() {
         let mut ai = AiSettings::default();
-        assert_eq!(ai.model(), "claude-sonnet-5-5");
+        assert_eq!(ai.model(), "claude-sonnet-5-6");
         ai.provider = ProviderKind::OpenRouter;
-        assert_eq!(ai.model(), "anthropic/claude-sonnet-5-5");
+        assert_eq!(ai.model(), "anthropic/claude-sonnet-5.6");
         *ai.model_mut() = "x/y".into();
         ai.provider = ProviderKind::Anthropic;
-        assert_eq!(ai.model(), "claude-sonnet-5-5");
+        assert_eq!(ai.model(), "claude-sonnet-5-6");
     }
 
     #[test]
@@ -349,17 +404,72 @@ mod tests {
     }
 
     #[test]
-    fn a_chosen_model_is_shown_by_name() {
-        let mut ai = AiSettings::default();
-        assert_eq!(ai.agent_model_name(AgentKind::Claude), "Default model");
-        ai.agent_models.insert("claude".into(), "haiku".into());
-        assert_eq!(ai.agent_model_name(AgentKind::Claude), "haiku");
-        let haiku = Model {
-            id: "haiku".into(),
-            name: "Haiku 5.5".into(),
+    fn the_model_that_will_answer_is_shown_by_name() {
+        let model = |id: &str, name: &str| fanimate_agent::cli::Model {
+            id: id.into(),
+            name: name.into(),
         };
-        ai.learn_models(AgentKind::Claude, vec![haiku]);
-        assert_eq!(ai.agent_model_name(AgentKind::Claude), "Haiku 5.5");
+        let mut ai = AiSettings::default();
+        assert_eq!(ai.agent_model_name(AgentKind::Claude), None, "nothing is made up");
+        let models = vec![model("opus", "Opus"), model("haiku", "Haiku")];
+        ai.learn_models(
+            AgentKind::Claude,
+            Listing {
+                models: models.clone(),
+                current: Some("opus".into()),
+            },
+        );
+        assert_eq!(ai.agent_model_name(AgentKind::Claude), Some("Opus"));
+        ai.agent_models.insert("claude".into(), "haiku".into());
+        assert_eq!(ai.agent_model_name(AgentKind::Claude), Some("Haiku"));
+        // a later list that does not say the default keeps the one known
+        ai.agent_models.clear();
+        ai.learn_models(
+            AgentKind::Claude,
+            Listing {
+                models,
+                current: None,
+            },
+        );
+        assert_eq!(ai.agent_model_name(AgentKind::Claude), Some("Opus"));
+    }
+
+    #[test]
+    fn an_id_reaches_the_screen_only_when_it_has_no_name() {
+        let mut ai = AiSettings::default();
+        for kind in ProviderKind::ALL {
+            for id in kind.suggestions() {
+                assert_ne!(ai.model_name(id), *id, "every offered model has a name");
+            }
+        }
+        assert_eq!(ai.model_name("claude-sonnet-5-5"), "Sonnet 5.5");
+        assert_eq!(ai.model_name("llama3.2"), "llama3.2");
+        let model = |id: &str, name: &str| fanimate_agent::cli::Model {
+            id: id.into(),
+            name: name.into(),
+        };
+        let list = Listing {
+            models: vec![
+                model("gpt-x", "GPT X"),
+                model("claude-opus-5-5", "claude-opus-5-5"),
+            ],
+            current: Some("claude-opus-5-5".into()),
+        };
+        ai.learn_models(AgentKind::Codex, list);
+        assert_eq!(ai.model_name("gpt-x"), "GPT X");
+        assert_eq!(ai.agent_model_name(AgentKind::Codex), Some("Opus 5.5"));
+    }
+
+    #[test]
+    fn an_older_model_saved_earlier_is_kept_and_named() {
+        let saved = r#"{"anthropic_model": "claude-fable-5-1",
+            "openrouter_model": "anthropic/claude-sonnet-5-5"}"#;
+        let mut ai: AiSettings = serde_json::from_str(saved).unwrap();
+        assert_eq!(ai.model(), "claude-fable-5-1");
+        assert_eq!(ai.model_name(ai.model()), "Fable 5.1");
+        ai.provider = ProviderKind::OpenRouter;
+        assert_eq!(ai.model(), "anthropic/claude-sonnet-5-5");
+        assert_eq!(ai.model_name(ai.model()), "Sonnet 5.5");
     }
 
     #[test]
@@ -367,6 +477,6 @@ mod tests {
         let ai: AiSettings = serde_json::from_str(r#"{"provider": "OpenRouter"}"#).unwrap();
         assert_eq!(ai.provider, ProviderKind::OpenRouter);
         assert!(!ai.off && !ai.programs && ai.allowed.is_empty());
-        assert_eq!(ai.anthropic_model, "claude-sonnet-5-5");
+        assert_eq!(ai.anthropic_model, "claude-sonnet-5-6");
     }
 }

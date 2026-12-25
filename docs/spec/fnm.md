@@ -78,6 +78,9 @@ The version number says how new a file's format is. `requires` says which parts 
 | `controllers@1` | Any bone layer has [master controllers](#master-controllers) | 7 |
 | `compositing@1` | Any layer has a [`composite`](#compositing) record | 7 |
 | `gradient@1` | Any shape is filled with a [gradient](#gradients) that counts | 7 |
+| `video@1` | Any layer is a [video layer](#type-video) | 7 |
+| `bone-motion@1` | Any bone, in the rig or in one of its actions, has keys of [`shift` or `stretch`](#bones) | 7 |
+| `no-render@1` | Any layer has `no_render` set | 7 |
 
 A reader refuses a project that lists a name it does not know, even if it knows how to read the `version`. The message names the feature (cut to 80 characters) and says a newer Fanimate is needed. A reader never guesses: dropping a provenance record would hide that a tool made the content.
 
@@ -128,7 +131,9 @@ Each file in `layers/` holds one top-level layer. Child layers of groups and bon
 | `visible` | boolean | Optional, default `true` |
 | `opacity` | [channel](#channels) of number | 0 to 1. Multiplies with ancestors' opacity. |
 | `locked` | boolean | Optional (version 5), default `false`. A locked layer cannot be selected on the canvas, moved, drawn on or edited by the tools. It still draws and plays. |
+| `no_render` | boolean | Optional, default `false`. A reference layer: the editor shows and plays it, and renders, exports and the player leave it out, with everything inside it. A hidden mask or clip base rule applies to it in renders as to an invisible layer. Requires the feature `no-render@1`, so an older reader does not put it into the film. |
 | `provenance` | object | Optional (version 7). What made the layer's content, when a tool rather than the artist did. See [Provenance](#provenance). |
+| `credit` | object | Optional. Where a picture found online came from: `title`, `creator`, `license` and `source` (strings, all optional). See [Credit](#credit). |
 | `order` | [channel](#channels) of number | Optional (version 6), left out when it has no keys. See [Layer order](#layer-order). |
 | `composite` | object | Optional (version 7), left out when nothing is set. Blend mode, mask role, clip and flatten. See [Compositing](#compositing). |
 | `transform` | object | `position` (channel of [vector](#vectors)), `rotation` (channel of number, radians), `scale` (channel of vector), and optionally (version 4) `pivot` |
@@ -155,6 +160,16 @@ A layer's transform applies scale, then rotation, then position, relative to its
 
 Each text is at most 200 characters. A project with any layer that has a record requires the feature `provenance@1`, in the manifest. A record is kept when a layer is copied, duplicated, moved into a group or exported with the project; it is removed only by the artist, with a command that says so.
 
+### Credit
+
+`credit` (optional) records where a public domain or CC0 picture came from. It does not change how the layer looks or plays, and it is not a claim that a tool made anything (that is `provenance`).
+
+```json
+"credit": { "title": "Old oak", "creator": "A. Person", "license": "CC0 1.0", "source": "https://example.org/oak" }
+```
+
+`title`, `creator` and `license` hold at most 200 characters, `source` at most 2000. Longer text is a warning, repaired by cutting it. It needs no `requires` entry and no version change: an older reader shows the same picture and drops the note when it saves.
+
 ### Compositing
 
 `composite` (optional, version 7) says how a layer is mixed with the others. A layer with none of it set is drawn straight over what is under it, and has no `composite`. Every field is optional and left out when it has its default; a project with any layer that has a `composite` requires the feature `compositing@1`.
@@ -166,12 +181,14 @@ Each text is at most 200 characters. A project with any layer that has a record 
 | Field | Type | Meaning |
 |---|---|---|
 | `blend` | string | How the layer's picture mixes with what is under it: `"normal"` (default), `"multiply"`, `"screen"` or `"add"`. A layer with a blend other than normal is drawn as a picture of its own and laid over its siblings, its opacity applying to the picture. |
-| `mask` | string | `"none"` (default), `"add"` or `"subtract"`. A layer with a mask role is not drawn. The mask layers of one list of siblings (the top level or a group), taken in list order, together make that list's mask: a layer that adds lets through what it covers, one that subtracts takes what it covers out of what the layers before it let through. Every other layer of the list is shown only where the mask lets it through. A list whose mask layers are all hidden has no mask. |
+| `mask` | string | `"none"` (default), `"add"` or `"subtract"`. A layer with a mask role is not drawn. The mask layers of one list of siblings (the top level or a group), taken in list order, together make that list's mask: a layer that adds lets through what it covers, one that subtracts takes what it covers out of what the layers before it let through. When no visible layer of the list adds, the mask starts by letting everything through, so the subtracting layers only cut holes. Hidden mask layers count as absent, and a list whose mask layers are all hidden has no mask. Every other layer of the list is shown only where the mask lets it through. |
 | `unmasked` | boolean | Default `false`. The layer is not held back by its list's mask. |
 | `clip` | boolean | Default `false`. The layer shows only where the layer before it in the list (the one under it) is drawn, and is laid down with its own colours there. The layers clipped in a row to one base and the base are one picture, mixed as the base is; hiding the base hides them. A clipped layer's own `blend` and `flatten` are ignored, as are those of a mask layer. A first layer with `clip` has nothing to clip to and is drawn as usual. |
 | `flatten` | boolean | Default `false`. For a group, switch or bone layer: draw what is inside it as one picture, then apply its opacity and blend to that picture, so shapes that overlap inside do not show through each other when it is faded. Without it a group's opacity multiplies into each shape, as in older files. |
 
 Readers that cannot composite must refuse the project (the required feature), because a mask or a clip left out would show hidden artwork.
+
+Fanimate 0.7.0 and earlier drew nothing of a list whose visible mask layers all subtract. Such a project now shows everything but the holes. The file is written the same way, so the format version did not change; an older Fanimate still opens it and shows the list's layers as hidden.
 
 ### Layer order
 
@@ -301,6 +318,25 @@ Sound on the timeline. Version 3. It draws nothing.
 
 A hidden audio layer is silent.
 
+### `"type": "video"`
+
+Footage placed on the canvas (version 7; the project requires `video@1`). **The footage is not stored in the project.** The layer names the file on disk, which a reader decodes itself. A reader that cannot find it keeps the layer, draws a placeholder or nothing, and offers to find it again. A writer of finished video must not leave a missing clip out silently: Fanimate stops the export. Any picture or sound Fanimate keeps to play a clip quickly is a cache outside the project and no part of this format.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `source` | string | Path of the video file, as chosen when it was placed, or a file name alone for a file beside the project (as in a packaged copy). Fanimate also looks for a file of the same name beside the project. A file name alone is never looked for anywhere else; on loading from disk Fanimate turns it into the full path of the file it finds there. A reader never opens a network path without being asked. |
+| `fingerprint` | string | A hash of parts of the file and its size, used to tell that a file found again is the same one and to name the cache. 1 to 64 of `0` to `9`, `a` to `f` and `-` (Fanimate writes 16 hex digits, `-`, then the size in hex). Readers must check the form before using it in a file name. A value that begins `0-` marks a clip an importer placed without reading its file: the size, rate and length are what the other app stated, and Fanimate replaces them, and the fingerprint, when it finds the file. |
+| `width`, `height` | number | Size in document units. The picture spans (0, 0) to (width, height) in the layer's space. Positive. |
+| `pixels` | `[width, height]` | The clip's own size in pixels, after any rotation it asks for. |
+| `source_fps` | number | The clip's frames a second. |
+| `duration` | number | Length of the clip in seconds. At most 600. |
+| `start` | integer | The project frame on which the trimmed clip begins. |
+| `trim_in`, `trim_out` | number | The part of the clip that plays, in seconds: 0 ≤ `trim_in` < `trim_out` ≤ `duration`. |
+| `sound` | boolean | The clip has sound. |
+| `volume` | number | 0 is silent, 1 as recorded, at most 2. |
+
+At frame `f` the layer shows the clip's picture at `trim_in + (f - start) / fps` seconds, where `fps` is the project's. Before `start`, and from `trim_out` on, it draws nothing and is silent. `transform`, `pivot`, `opacity`, visibility and locking apply as to any layer, and a hidden video layer is silent too.
+
 ### `"type": "image"`
 
 A picture, such as one layer of an imported Photoshop file. Version 3.
@@ -325,6 +361,7 @@ A skeleton. Shapes on vector layers anywhere inside `children` can bind to its b
 | `skeleton.actions` | array of [actions](#actions) | Optional (version 3) |
 | `skeleton.next_bone_id` | integer | Optional (version 7), left out when 0. The next bone id to hand out, above every bone's id. Ids are not reused. |
 | `skeleton.controllers` | array of [master controllers](#master-controllers) | Optional (version 7). At most 256. A project with any requires `controllers@1` |
+| `skeleton.springs` | array of [spring bakes](#spring-bakes) | Optional (version 7), left out when empty. Requires no feature |
 | `children` | array of layers | Drawn first to last |
 
 #### Master controllers
@@ -507,11 +544,32 @@ Every subpath starts with `M`. Drawing commands with no open subpath (before the
 | `origin` | vector | Joint position in the parent bone's space (x along the parent bone), or in the bone layer's space for a root bone |
 | `length` | number | Bone length |
 | `angle` | channel of number | Rotation relative to the parent, radians. `base` is the **rest pose**. |
+| `shift` | channel of vector | Optional (version 7), left out when it has no keys. How far the joint is moved from `origin`, in the same space. `base` is always `[0, 0]`. |
+| `stretch` | channel of number | Optional (version 7), left out when it has no keys. What `length` is multiplied by. `base` is always `1`; values are held within 0.01 to 100. |
 | `limits` | `[min, max]` | Optional (version 3). Lowest and highest angle, radians; the angle is kept within them when drawn and posed. |
 | `pinned` | boolean | Optional (version 3), default `false`. Inverse kinematics does not move this bone or past it. |
 | `strength` | number | Optional (version 3). How far the bone reaches when weights are made automatically; default half its length. |
 
+A moved or stretched bone keeps a rigid pose: the joint of a bone is at `origin + shift` in its parent's space, with x multiplied by the parent's stretch, so the children of a stretched bone ride along it without being scaled. Artwork bound to a bone follows `pose * scale(stretch, 1) * rest⁻¹`, which stretches it along the bone only. The rest pose is always `origin`, `length` and `angle.base`.
+
+An action's entry for a bone (`{"bone": 0, "angle": {...}}`) may hold `shift` and `stretch` in the same way. A regular action copies their keys into the timeline. A Smart Bone or controller action adds what they changed since its frame 0 to what the timeline has.
+
 Each bone's local space has its origin at the joint and +x pointing along the bone. Its transform at a frame is `parent_world × translate(origin) × rotate(angle)`.
+
+## Spring bakes
+
+A baked swing is ordinary angle keys on its bones. `skeleton.springs` only records how it was made, so that it can be baked again or taken off. A reader that ignores it plays the project the same (and drops it when it saves).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `bones` | array of `{"bone": id, "source": [keys]}` | The bones that carry the swing, by id, and the angle keys each had in the range before it was baked (`source` left out when there were none) |
+| `settings` | object | `stiffness`, `damping`, `inertia`, `movement`, `gravity`, `wind` |
+| `start`, `end` | integer | The frames that were baked |
+| `whole` | boolean | The range was the whole animation |
+| `cycle` | boolean | Baked to loop |
+| `floor` | number | Optional. Canvas y the bones stop at |
+| `colliders` | array of `{"bone": id, "radius": number}` | Optional. Body parts the bones stay out of |
+| `stamp` | integer | Fingerprint of the motion it was made from, below 2^52. A different one means the swing is out of date |
 
 ## Actions
 
@@ -649,6 +707,8 @@ Readers should validate on load. Fanimate's validator reports, and on request re
 | Duplicate layer id | Error | Renumber the later layer |
 | `next_layer_id` not above every id | Error | Set to highest id + 1 |
 | Bone parent not before the bone | Error | Make the bone a root |
+| Bone `shift` or `stretch` with a `base` of its own | Warning | Reset to no movement, or a stretch of 1 |
+| Bone `stretch` key outside 0.01 to 100 | Warning | Hold it within |
 | Non-positive `fps`, `width` or `height`; bad frame range | Error | Reset to defaults |
 | `start` below 0 | Error | Set to 1 |
 | `end` before `start` | Error | Set to `start` |
@@ -679,6 +739,7 @@ Readers should validate on load. Fanimate's validator reports, and on request re
 | `rect` that is not finite, or has no size, or a radius outside its range | Warning | Remove `rect` |
 | Bone `limits` not a finite range with min ≤ max | Error | Remove the limits |
 | Bone `strength` not a positive number | Warning | Use the default |
+| A spring bake that names a missing bone or has a value out of range | Warning | Drop the bad entry and hold settings in range |
 | Bones that share an `id`, have none or have one out of range, or `next_bone_id` not above every id | Error | Give those bones the next free ids; bones with a good id keep it |
 | Master controllers: more than 256, a blank or over-long name, values that are not numbers or keys out of range (like any channel), more than 64 links, a link to an action that does not exist or with a `from` or `to` that is not a number | Warning or error | Cut to 256; give a blank name "Controller N"; repair channels; cut links to 64; remove bad links. When a Smart Bone action is dropped for a missing driver, the links to the actions after it are renumbered |
 | Drawings on negative frames | Error | Remove them |
@@ -703,6 +764,8 @@ Readers should validate on load. Fanimate's validator reports, and on request re
 | More than 64 text animators | Warning | Keep the first 64 |
 | Text animator channels with bad values or keys | Error | As for channel keys |
 | `provenance` with no `tool`, text over 200 characters, or a `date` that is not `YYYY-MM-DD` | Warning | Cut the text, forget the date, name a missing tool `"unknown"`; the record is kept |
+| Video layer with a number that is not finite, a size, rate or length not positive, a length over 600 s, `pixels` outside 1 to 32 768, a trim outside the clip, a volume outside 0 to 2 or a malformed `fingerprint` | Error | Hold each within its range; a malformed fingerprint becomes `0`, which matches no file, so the clip must be relinked |
+| Video file missing or changed | Not checked on load | None; the layer asks to be relinked, and an export stops |
 | `requires` naming a feature the reader does not know | Refused | None; the project is not opened (see [Required features](#required-features)) |
 
 ## Versioning

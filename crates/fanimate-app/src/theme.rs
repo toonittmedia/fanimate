@@ -245,6 +245,13 @@ pub fn apply(ctx: &egui::Context, theme: Theme) -> Palette {
     w.active.bg_stroke = Stroke::new(1.0, p.accent_strong);
     w.active.fg_stroke = Stroke::new(1.5, p.on_button);
     w.active.corner_radius = radius;
+    // egui draws strong text (headings) in the pressed widget's text colour,
+    // so in a light theme that colour cannot be the white of a button
+    if !p.dark {
+        w.active.bg_fill = p.accent.gamma_multiply(0.35);
+        w.active.weak_bg_fill = w.active.bg_fill;
+        w.active.fg_stroke = Stroke::new(1.5, p.text);
+    }
 
     w.open.bg_fill = p.border;
     w.open.weak_bg_fill = p.border;

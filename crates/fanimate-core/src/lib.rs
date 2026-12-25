@@ -27,7 +27,9 @@ pub mod graph;
 pub mod health;
 mod hide_edge;
 pub mod inbetween;
+pub mod measure;
 pub mod media;
+pub mod motion;
 pub mod palette;
 pub mod path;
 pub mod physics;
@@ -45,6 +47,7 @@ pub mod styles;
 pub mod text;
 pub mod transform;
 pub mod trim;
+pub mod video;
 
 pub use actions::RigAction;
 pub use anim::{Channel, Frame, Interpolation, Key, Keying, LoopMode, REST_FRAME};
@@ -61,7 +64,7 @@ pub use gradient::{Gradient, GradientKind, GradientStop, PathBox, Spread};
 pub use media::{Audio, Image, Media, MediaFile};
 pub use path::{Path, PathCmd, RectParams, Shape, Stroke, Style};
 pub use policy::Policy;
-pub use provenance::{MAX_PROVENANCE_TEXT, Provenance};
+pub use provenance::{Credit, MAX_PROVENANCE_TEXT, Provenance};
 pub use scene::{Camera, ChannelId, Document, Guide, Label, Layer, LayerId, LayerKind};
 pub use styles::{MAX_STYLE_NAME, MAX_STYLES, StylePreset};
 pub use text::{
@@ -69,3 +72,4 @@ pub use text::{
     TextUnit,
 };
 pub use transform::{AnimTransform, Transform};
+pub use video::Video;

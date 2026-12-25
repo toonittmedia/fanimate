@@ -2,6 +2,7 @@
 
 mod actions;
 pub mod assistant;
+pub mod bone_bar;
 mod bones;
 mod camera_tools;
 pub mod canvas;
@@ -21,6 +22,8 @@ mod text_props;
 pub mod text_tool;
 pub mod timeline;
 mod tools;
+mod video_props;
+mod video_track;
 mod xsheet;
 
 use std::time::{Duration, Instant};
@@ -174,6 +177,32 @@ fn percent_text(fraction: f32, width: usize, color: egui::Color32) -> RichText {
 }
 
 /// Bottom bar: messages or the tool hint on the left, state on the right.
+/// The video being prepared, out of the way of the work, with its cancel.
+/// Laid out right to left, like the rest of this end of the bar.
+fn video_progress(ui: &mut egui::Ui, shell: &mut Shell) {
+    let Some((name, at, waiting)) = shell.videos.preparing() else {
+        return;
+    };
+    let p = shell.palette;
+    let cancel =
+        egui::Button::new(RichText::new("Cancel").size(12.0).color(p.text_muted)).frame_when_inactive(false);
+    if ui.add(cancel).clicked() {
+        shell.videos.cancel();
+    }
+    let bar = egui::ProgressBar::new(at)
+        .desired_width(90.0)
+        .desired_height(6.0)
+        .fill(p.accent);
+    let mut about = format!("{name}. You can keep working.");
+    if waiting > 0 {
+        about.push_str(&format!(" {waiting} more waiting."));
+    }
+    ui.add(bar).on_hover_text(about.clone());
+    ui.label(RichText::new("Preparing video").size(12.0).color(p.text_muted))
+        .on_hover_text(about);
+    ui.separator();
+}
+
 pub fn status_bar(ui: &mut egui::Ui, shell: &mut Shell) {
     // expire messages after a few seconds
     let current = shell.editor.status.as_ref().map(|(_, m)| m.clone());
@@ -246,6 +275,7 @@ pub fn status_bar(ui: &mut egui::Ui, shell: &mut Shell) {
                     }
                     ui.label(muted(shell.gpu_name.clone()));
                     ui.separator();
+                    video_progress(ui, shell);
                     let keyboard = icons::image(ui.ctx(), Icon::Keyboard, 14.0, p.text_muted);
                     let keymap =
                         egui::Button::image_and_text(keyboard, muted(shell.keymap.kind.label().into()))

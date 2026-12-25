@@ -436,6 +436,10 @@ pub struct Layer {
     /// on or edited by the tools. It still shows, plays and can be unlocked.
     #[serde(default, skip_serializing_if = "is_false")]
     pub locked: bool,
+    /// A reference layer: the canvas shows and plays it, renders and exports
+    /// leave it out, with everything inside it. Needs `no-render@1`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_render: bool,
     pub opacity: Channel<f32>,
     /// Version 6: where the layer sits among its siblings over time. Unkeyed,
     /// a layer sits at its place in the list; with keys, the stepped value is
@@ -449,6 +453,10 @@ pub struct Layer {
     /// artist did (see [`Provenance`]). Layers the artist drew have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<Provenance>,
+    /// Where a picture found online came from, and its licence. Readers that
+    /// do not know it keep the picture and drop the note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit: Option<crate::provenance::Credit>,
     /// How the layer is combined with the others: blend, mask, clip, flatten
     /// (see [`crate::compositing`]). Plain unless set, and then not written.
     #[serde(default, skip_serializing_if = "Composite::is_plain")]
@@ -486,10 +494,12 @@ impl Layer {
             label: None,
             visible: true,
             locked: false,
+            no_render: false,
             opacity: Channel::new(1.0),
             order: Channel::new(0.0),
             transform: AnimTransform::default(),
             provenance: None,
+            credit: None,
             composite: Composite::default(),
             raster: None,
             kind,
@@ -552,7 +562,11 @@ impl Layer {
                 });
             }
             LayerKind::Bone { skeleton, .. } => {
-                skeleton.bones.iter().for_each(|b| f(&b.angle.keys));
+                skeleton.bones.iter().for_each(|b| {
+                    f(&b.angle.keys);
+                    f(&b.shift.keys);
+                    f(&b.stretch.keys);
+                });
                 skeleton.controllers.iter().for_each(|c| {
                     f(&c.x.keys);
                     f(&c.y.keys);
@@ -560,7 +574,7 @@ impl Layer {
             }
             LayerKind::Switch { switch, .. } => f(switch),
             LayerKind::Text(t) => t.key_lists_with(animators, &mut f),
-            LayerKind::Group { .. } | LayerKind::Image(_) | LayerKind::Audio(_) => {}
+            LayerKind::Group { .. } | LayerKind::Image(_) | LayerKind::Audio(_) | LayerKind::Video(_) => {}
         }
     }
 
@@ -599,7 +613,11 @@ impl Layer {
                 f(cels);
             }
             LayerKind::Bone { skeleton, .. } => {
-                skeleton.bones.iter_mut().for_each(|b| f(&mut b.angle.keys));
+                skeleton.bones.iter_mut().for_each(|b| {
+                    f(&mut b.angle.keys);
+                    f(&mut b.shift.keys);
+                    f(&mut b.stretch.keys);
+                });
                 skeleton.controllers.iter_mut().for_each(|c| {
                     f(&mut c.x.keys);
                     f(&mut c.y.keys);
@@ -607,7 +625,7 @@ impl Layer {
             }
             LayerKind::Switch { switch, .. } => f(switch),
             LayerKind::Text(t) => t.key_lists_mut_with(animators, &mut f),
-            LayerKind::Group { .. } | LayerKind::Image(_) | LayerKind::Audio(_) => {}
+            LayerKind::Group { .. } | LayerKind::Image(_) | LayerKind::Audio(_) | LayerKind::Video(_) => {}
         }
     }
 
@@ -662,13 +680,25 @@ impl Layer {
                     }
                 }
             }
-            LayerKind::Bone { skeleton, .. } => v.extend((0..skeleton.bones.len()).map(ChannelId::Bone)),
+            LayerKind::Bone { skeleton, .. } => {
+                for (i, b) in skeleton.bones.iter().enumerate() {
+                    v.push(ChannelId::Bone(i));
+                    // like the order, only once they have keys
+                    if b.shift.is_animated() {
+                        v.push(ChannelId::BoneMove(i));
+                    }
+                    if b.stretch.is_animated() {
+                        v.push(ChannelId::BoneStretch(i));
+                    }
+                }
+            }
             LayerKind::Switch { .. } => v.push(ChannelId::Switch),
             LayerKind::Group { .. }
             | LayerKind::Frames { .. }
             | LayerKind::Image(_)
             | LayerKind::Audio(_)
-            | LayerKind::Text(_) => {}
+            | LayerKind::Text(_)
+            | LayerKind::Video(_) => {}
         }
         v
     }
@@ -686,6 +716,16 @@ impl Layer {
                 .bones
                 .get(i)
                 .map_or_else(|| format!("Bone {}", i + 1), |b| b.name.clone()),
+            (ChannelId::BoneMove(i), LayerKind::Bone { skeleton, .. }) => skeleton.bones.get(i).map_or_else(
+                || format!("Move: bone {}", i + 1),
+                |b| format!("Move: {}", b.name),
+            ),
+            (ChannelId::BoneStretch(i), LayerKind::Bone { skeleton, .. }) => {
+                skeleton.bones.get(i).map_or_else(
+                    || format!("Stretch: bone {}", i + 1),
+                    |b| format!("Stretch: {}", b.name),
+                )
+            }
             (ChannelId::Shape(i), LayerKind::Vector { shapes }) => match shapes.get(i) {
                 Some(s) if !s.name.is_empty() => format!("Points: {}", s.name),
                 _ => format!("Points: shape {}", i + 1),
@@ -709,6 +749,8 @@ impl Layer {
             (ChannelId::FillColor(i), _) => format!("Fill: shape {}", i + 1),
             (ChannelId::StrokeColor(i), _) => format!("Stroke: shape {}", i + 1),
             (ChannelId::Bone(i), _) => format!("Bone {}", i + 1),
+            (ChannelId::BoneMove(i), _) => format!("Move: bone {}", i + 1),
+            (ChannelId::BoneStretch(i), _) => format!("Stretch: bone {}", i + 1),
             (ChannelId::Shape(i), _) => format!("Points: shape {}", i + 1),
         }
     }
@@ -722,6 +764,10 @@ impl Layer {
             (ChannelId::Opacity, _) => &self.opacity.keys,
             (ChannelId::Order, _) => &self.order.keys,
             (ChannelId::Bone(i), LayerKind::Bone { skeleton, .. }) => &skeleton.bones.get(i)?.angle.keys,
+            (ChannelId::BoneMove(i), LayerKind::Bone { skeleton, .. }) => &skeleton.bones.get(i)?.shift.keys,
+            (ChannelId::BoneStretch(i), LayerKind::Bone { skeleton, .. }) => {
+                &skeleton.bones.get(i)?.stretch.keys
+            }
             (ChannelId::Shape(i), LayerKind::Vector { shapes }) => &shapes.get(i)?.path_keys,
             // a gradient has no one colour to key
             (ChannelId::FillColor(i), LayerKind::Vector { shapes }) => {
@@ -745,6 +791,12 @@ impl Layer {
             (ChannelId::Bone(i), LayerKind::Bone { skeleton, .. }) => {
                 &mut skeleton.bones.get_mut(i)?.angle.keys
             }
+            (ChannelId::BoneMove(i), LayerKind::Bone { skeleton, .. }) => {
+                &mut skeleton.bones.get_mut(i)?.shift.keys
+            }
+            (ChannelId::BoneStretch(i), LayerKind::Bone { skeleton, .. }) => {
+                &mut skeleton.bones.get_mut(i)?.stretch.keys
+            }
             (ChannelId::Shape(i), LayerKind::Vector { shapes }) => &mut shapes.get_mut(i)?.path_keys,
             (ChannelId::FillColor(i), LayerKind::Vector { shapes }) => &mut shapes.get_mut(i)?.fill_keys,
             (ChannelId::StrokeColor(i), LayerKind::Vector { shapes }) => &mut shapes.get_mut(i)?.stroke_keys,
@@ -767,6 +819,13 @@ impl Layer {
             (ChannelId::Bone(i), LayerKind::Bone { skeleton, .. }) => {
                 skeleton.bones.get(i).map_or(LoopMode::Off, |b| b.angle.loop_mode)
             }
+            (ChannelId::BoneMove(i), LayerKind::Bone { skeleton, .. }) => {
+                skeleton.bones.get(i).map_or(LoopMode::Off, |b| b.shift.loop_mode)
+            }
+            (ChannelId::BoneStretch(i), LayerKind::Bone { skeleton, .. }) => skeleton
+                .bones
+                .get(i)
+                .map_or(LoopMode::Off, |b| b.stretch.loop_mode),
             _ => LoopMode::Off,
         }
     }
@@ -785,6 +844,16 @@ impl Layer {
                 Some(b) => b.angle.loop_mode = mode,
                 None => return false,
             },
+            (ChannelId::BoneMove(i), LayerKind::Bone { skeleton, .. }) => match skeleton.bones.get_mut(i) {
+                Some(b) => b.shift.loop_mode = mode,
+                None => return false,
+            },
+            (ChannelId::BoneStretch(i), LayerKind::Bone { skeleton, .. }) => {
+                match skeleton.bones.get_mut(i) {
+                    Some(b) => b.stretch.loop_mode = mode,
+                    None => return false,
+                }
+            }
             _ => return false,
         }
         true
@@ -801,6 +870,12 @@ impl Layer {
             (ChannelId::Order, _) => self.order.loop_span(),
             (ChannelId::Bone(i), LayerKind::Bone { skeleton, .. }) => {
                 skeleton.bones.get(i).and_then(|b| b.angle.loop_span())
+            }
+            (ChannelId::BoneMove(i), LayerKind::Bone { skeleton, .. }) => {
+                skeleton.bones.get(i).and_then(|b| b.shift.loop_span())
+            }
+            (ChannelId::BoneStretch(i), LayerKind::Bone { skeleton, .. }) => {
+                skeleton.bones.get(i).and_then(|b| b.stretch.loop_span())
             }
             _ => None,
         }
@@ -819,6 +894,9 @@ pub enum ChannelId {
     Order,
     /// A bone's angle, by its index in the skeleton.
     Bone(usize),
+    /// How far a bone's joint is moved, and how much it is stretched.
+    BoneMove(usize),
+    BoneStretch(usize),
     /// A vector shape's point keys, by its index.
     Shape(usize),
     /// A vector shape's fill colour, and its stroke colour, by its index.
@@ -897,6 +975,9 @@ pub enum LayerKind {
     /// Words, drawn as shapes and animated a character, word or line at a time
     /// (see [`crate::text`]). Version 7; the project requires `text@1`.
     Text(crate::text::Text),
+    /// A clip from a video file on disk (see [`crate::video`]). Version 7; the
+    /// project requires `video@1`.
+    Video(crate::video::Video),
 }
 
 impl LayerKind {
@@ -915,14 +996,18 @@ impl LayerKind {
             Self::Switch { .. } => "switch",
             Self::Audio(_) => "audio",
             Self::Text(_) => "text",
+            Self::Video(_) => "video",
         }
     }
 
     pub fn children(&self) -> Option<&Vec<Layer>> {
         match self {
-            Self::Vector { .. } | Self::Image(_) | Self::Frames { .. } | Self::Audio(_) | Self::Text(_) => {
-                None
-            }
+            Self::Vector { .. }
+            | Self::Image(_)
+            | Self::Frames { .. }
+            | Self::Audio(_)
+            | Self::Text(_)
+            | Self::Video(_) => None,
             Self::Group { children } | Self::Bone { children, .. } | Self::Switch { children, .. } => {
                 Some(children)
             }
@@ -931,9 +1016,12 @@ impl LayerKind {
 
     pub fn children_mut(&mut self) -> Option<&mut Vec<Layer>> {
         match self {
-            Self::Vector { .. } | Self::Image(_) | Self::Frames { .. } | Self::Audio(_) | Self::Text(_) => {
-                None
-            }
+            Self::Vector { .. }
+            | Self::Image(_)
+            | Self::Frames { .. }
+            | Self::Audio(_)
+            | Self::Text(_)
+            | Self::Video(_) => None,
             Self::Group { children } | Self::Bone { children, .. } | Self::Switch { children, .. } => {
                 Some(children)
             }

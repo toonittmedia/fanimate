@@ -175,7 +175,7 @@ fn the_data_serialises_to_the_json_a_script_sees() {
         plain,
         serde_json::json!({
             "id": id, "name": "A", "kind": "vector", "parent": null,
-            "visible": true, "locked": false, "children": 0, "provenance": null
+            "visible": true, "locked": false, "render": true, "children": 0, "provenance": null
         })
     );
     let mut record = Provenance::new("line-clean-up");
@@ -2149,4 +2149,110 @@ fn a_shape_is_filled_with_a_gradient_and_goes_back_to_one_colour() {
     assert!(gradient(&ed).is_none());
     ed.run(Action::Undo);
     assert_eq!(gradient(&ed), Some(g), "one undo step brings it back");
+}
+
+#[test]
+fn a_bones_joint_and_length_change_in_one_undo_step() {
+    let mut editor = Editor::untitled();
+    let mut api = Api::new(&mut editor);
+    let layer = api.add_bone_layer("rig").unwrap();
+    let bone = api.add_bone(layer, "arm", None, 0.0, 0.0, 10.0).unwrap();
+    api.set_bone_shape(layer, bone, Some(5.0), None, Some(20.0), None)
+        .unwrap();
+    assert_eq!(api.bones(layer).unwrap()[0].length, 20.0);
+    let refused = api.set_bone_shape(layer, bone, None, None, Some(-1.0), None);
+    assert_eq!(refused.unwrap_err().code, ErrorCode::InvalidArgument);
+    editor.run(fanimate_editor::Action::Undo);
+    assert_eq!(Api::new(&mut editor).bones(layer).unwrap()[0].length, 10.0);
+}
+
+#[test]
+fn a_bone_is_moved_and_stretched_with_keys_on_a_later_frame() {
+    let mut editor = Editor::untitled();
+    let mut api = Api::new(&mut editor);
+    let layer = api.add_bone_layer("rig").unwrap();
+    let bone = api.add_bone(layer, "arm", None, 0.0, 0.0, 10.0).unwrap();
+    api.set_bone_shape(layer, bone, Some(5.0), None, Some(20.0), Some(12))
+        .unwrap();
+    let posed = &api.bones_at(layer, Some(12)).unwrap()[0];
+    assert_eq!(
+        (posed.x, posed.length, posed.stretch, posed.tip_x),
+        (5.0, 10.0, 2.0, 25.0)
+    );
+    let rest = &api.bones_at(layer, Some(0)).unwrap()[0];
+    assert_eq!((rest.x, rest.tip_x), (0.0, 10.0));
+    let names: Vec<String> = api
+        .curves(layer)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.channel)
+        .collect();
+    assert!(names.contains(&format!("bonemove:{bone}")), "{names:?}");
+    assert!(names.contains(&format!("bonestretch:{bone}")), "{names:?}");
+    assert!(
+        api.move_key(layer, &format!("bonestretch:{bone}"), 0, 12, 14, 150.0)
+            .is_ok()
+    );
+    assert_eq!(api.bones_at(layer, Some(14)).unwrap()[0].stretch, 1.5);
+}
+
+#[test]
+fn a_video_layer_is_read_and_retimed_in_one_step() {
+    let mut editor = fanimate_editor::Editor::new(fanimate_core::Document::new("v", 640.0, 360.0, 24.0));
+    let id = editor
+        .import_video(fanimate_editor::VideoFile {
+            source: "clip.mp4".into(),
+            fingerprint: "ab-1".into(),
+            pixels: [1280, 720],
+            fps: 30.0,
+            duration: 5.0,
+            sound: true,
+        })
+        .unwrap();
+    let mut api = fanimate_api::Api::new(&mut editor);
+    let before = api.video(id.0).unwrap();
+    assert_eq!((before.width, before.start, before.last), (640.0, 1, 120));
+    let after = api.set_video(id.0, Some(10), Some(1.0), None, None).unwrap();
+    assert_eq!((after.start, after.trim_in, after.trim_out), (10, 1.0, 5.0));
+    assert!(api.set_video(id.0, None, Some(f32::NAN), None, None).is_err());
+    assert!(api.video(9999).is_err());
+    editor.run(fanimate_editor::Action::Undo);
+    let api = fanimate_api::Api::new(&mut editor);
+    assert_eq!(api.video(id.0).unwrap(), before);
+}
+
+#[test]
+fn a_movement_is_measured_in_canvas_pixels_without_changing_anything() {
+    let mut ed = Editor::new(samples::walk_cycle());
+    let rig = {
+        let api = Api::new(&mut ed);
+        api.layers().iter().find(|l| l.kind == "bone").unwrap().id
+    };
+    let revision = ed.revision();
+    let api = Api::new(&mut ed);
+    let bones = api.bones(rig).unwrap();
+    let report = api
+        .measure_motion(rig, Some(1), Some(48), None, None, None)
+        .unwrap();
+    assert_eq!((report.first, report.last), (1, 48));
+    assert_eq!(report.bones.len(), bones.len());
+    assert!(report.frames.len() <= 25 && report.frames.last() == Some(&48));
+    assert!(report.bones.iter().all(|b| b.joint.len() == report.frames.len()));
+    let one = api
+        .measure_motion(rig, Some(1), Some(3), Some(1), Some(vec![bones[0].id]), None)
+        .unwrap();
+    assert_eq!((one.frames, one.bones.len()), (vec![1, 2, 3], 1));
+    assert_eq!(
+        api.measure_motion(rig, Some(1), Some(900), None, None, None)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        api.measure_motion(rig, None, None, None, Some(vec![9999]), None)
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+    assert_eq!(ed.revision(), revision);
 }

@@ -217,6 +217,8 @@ fn to_line(entry: &Entry) -> Option<Line> {
             undone: c.undone,
             kept: c.kept,
         },
+        // its pictures and addresses are not kept
+        Entry::Art(search) => Line::Notice(format!("Searched online for \"{}\".", search.query)),
         Entry::Notice(text) => Line::Notice(text.clone()),
         Entry::Problem(text) => Line::Problem(text.clone()),
     })

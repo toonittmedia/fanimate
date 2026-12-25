@@ -159,6 +159,9 @@ impl Keymap {
         direct.or_else(|| match action {
             // Moho binds one letter to both; show it on each tool
             Action::Tool(Tool::AddPoint | Tool::AddBone) => self.shortcut(Action::AddPointOrBone),
+            Action::Tool(Tool::TranslatePoints | Tool::TransformBone) => {
+                self.shortcut(Action::TransformPointsOrBone)
+            }
             _ => None,
         })
     }
@@ -282,6 +285,7 @@ const FANIMATE: &[(&str, Action)] = &[
     ("M", Tool(Tool::ManipulateBones)),
     ("Alt+M", Tool(Tool::AddBone)),
     ("J", Tool(Tool::SelectBone)),
+    ("Shift+J", Tool(Tool::TransformBone)),
     ("W", Tool(Tool::PaintWeights)),
     ("H", Tool(Tool::Pan)),
     ("Z", Tool(Tool::Zoom)),
@@ -348,7 +352,7 @@ const MOHO: &[(&str, Action)] = &[
     ("Ctrl+Alt+8", ZoomOut),
     // Tools (Moho letters)
     ("G", Tool(Tool::SelectPoints)),
-    ("T", Tool(Tool::TranslatePoints)),
+    ("T", TransformPointsOrBone),
     ("A", AddPointOrBone),
     ("C", Tool(Tool::Curvature)),
     ("F", Tool(Tool::Freehand)),

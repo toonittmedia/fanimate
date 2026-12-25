@@ -12,7 +12,7 @@
 //! `autorig`); this is the editing around them: what is targeted, what is
 //! skipped and why, and what the status line says.
 
-use fanimate_core::autorig::{self, Piece};
+use fanimate_core::autorig::{self, Piece, View};
 use fanimate_core::cleanup::{self, CleanOptions};
 use fanimate_core::frames::{Cel, Part, cel_at};
 use fanimate_core::inbetween;
@@ -56,6 +56,12 @@ pub struct RigSummary {
     pub bound: usize,
     /// Layers whose names said nothing: left where they were, not in the rig.
     pub unbound: Vec<String>,
+    /// How the character was read: facing the viewer or side on.
+    pub view: View,
+    /// For a side view, whether the character faces left.
+    pub faces_left: bool,
+    /// What had to be assumed.
+    pub notes: Vec<String>,
 }
 
 impl Editor {
@@ -299,6 +305,12 @@ impl Editor {
     /// the layers must sit in the same list. A layer that is locked, or has
     /// no artwork, stops the command with a reason. One undo step.
     pub fn auto_rig(&mut self, layers: &[LayerId]) -> Result<RigSummary, String> {
+        self.auto_rig_as(layers, None)
+    }
+
+    /// [`Editor::auto_rig`], with the view chosen instead of worked out from
+    /// the layers when `view` is given.
+    pub fn auto_rig_as(&mut self, layers: &[LayerId], view: Option<View>) -> Result<RigSummary, String> {
         let first = *layers.first().ok_or("Select the layers of a character first")?;
         let (parent, _) = self.doc.locate(first).ok_or("That layer is gone")?;
         let mut ordered: Vec<(usize, LayerId)> = Vec::new();
@@ -335,7 +347,7 @@ impl Editor {
             });
             used.push(*id);
         }
-        let plan = autorig::plan(&pieces)?;
+        let plan = autorig::plan_as(&pieces, view)?;
         let skeleton = plan.skeleton();
         let bones = skeleton.bones.len();
         let unbound: Vec<String> = plan.unbound(&pieces).into_iter().map(str::to_owned).collect();
@@ -378,6 +390,9 @@ impl Editor {
             bones,
             bound,
             unbound,
+            view: plan.view,
+            faces_left: plan.faces_left,
+            notes: plan.notes,
         })
     }
 
@@ -394,12 +409,20 @@ impl Editor {
         };
         match self.auto_rig(&layers) {
             Ok(s) => {
-                let mut message = format!("Auto-rigged: {} bones, {} layers bound", s.bones, s.bound);
+                let seen = match (s.view, s.faces_left) {
+                    (View::Front, _) => "",
+                    (View::Side, false) => " as a side view facing right",
+                    (View::Side, true) => " as a side view facing left",
+                };
+                let mut message = format!("Auto-rigged{seen}: {} bones, {} layers bound", s.bones, s.bound);
                 if !s.unbound.is_empty() {
                     message.push_str(&format!(
                         "; left out of the rig (no body part in the name): {}",
                         s.unbound.join(", ")
                     ));
+                }
+                for note in &s.notes {
+                    message.push_str(&format!("; {note}"));
                 }
                 self.set_status(StatusKind::Success, message);
             }

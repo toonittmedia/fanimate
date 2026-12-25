@@ -32,7 +32,7 @@ Fanimate exports these with nothing else installed:
 - **MP4 (AV1)**, **uncompressed AVI**, **animated GIF** and **animated PNG**.
 - **PNG, TIFF and OpenEXR** picture sequences.
 
-[FFmpeg](https://ffmpeg.org) is a free program that adds **H.265**, **WebM**, **MKV**, **ProRes 4444**, **ProRes 422**, **DNxHR** and **animated WebP**, and MP4 (H.264) on Linux. Fanimate finds it by itself once it is installed:
+[FFmpeg](https://ffmpeg.org) is a free program that adds **H.265**, **WebM**, **MKV**, **ProRes 4444**, **ProRes 422**, **DNxHR** and **animated WebP**, and MP4 (H.264) on Linux. It is also what reads a video you bring into a project. Fanimate finds it by itself once it is installed:
 
 | System | How to install FFmpeg |
 |---|---|

@@ -84,6 +84,8 @@ fn channel_rank(ch: ChannelId) -> (u8, usize) {
         ChannelId::Scale => (3, 0),
         ChannelId::Order => (4, 0),
         ChannelId::Bone(i) => (5, i),
+        ChannelId::BoneMove(i) => (5, i),
+        ChannelId::BoneStretch(i) => (5, i),
         ChannelId::Shape(i) => (6, i),
         ChannelId::FillColor(i) => (7, i),
         ChannelId::StrokeColor(i) => (8, i),
@@ -261,6 +263,17 @@ pub(crate) fn key_channel_now(l: &mut Layer, ch: ChannelId, frame: Frame, interp
                 key_now(&mut bone.angle, frame, interp);
             }
         }
+        ChannelId::BoneMove(i) | ChannelId::BoneStretch(i) => {
+            if let LayerKind::Bone { skeleton, .. } = &mut l.kind
+                && let Some(bone) = skeleton.bones.get_mut(i)
+            {
+                if matches!(ch, ChannelId::BoneMove(_)) {
+                    key_now(&mut bone.shift, frame, interp);
+                } else {
+                    key_now(&mut bone.stretch, frame, interp);
+                }
+            }
+        }
         ChannelId::Shape(i) => {
             if let LayerKind::Vector { shapes } = &mut l.kind
                 && let Some(shape) = shapes.get_mut(i)
@@ -356,6 +369,12 @@ fn read_key(doc: &Document, layer: Option<LayerId>, ch: ChannelId, frame: Frame)
         (ChannelId::Bone(i), LayerKind::Bone { skeleton, .. }) => {
             key_at(&skeleton.bones.get(i)?.angle.keys, frame).map(V::Float)
         }
+        (ChannelId::BoneMove(i), LayerKind::Bone { skeleton, .. }) => {
+            key_at(&skeleton.bones.get(i)?.shift.keys, frame).map(V::Vec2)
+        }
+        (ChannelId::BoneStretch(i), LayerKind::Bone { skeleton, .. }) => {
+            key_at(&skeleton.bones.get(i)?.stretch.keys, frame).map(V::Float)
+        }
         (ChannelId::Shape(i), LayerKind::Vector { shapes }) => {
             key_at(&shapes.get(i)?.path_keys, frame).map(V::Path)
         }
@@ -413,6 +432,18 @@ fn place_key(
         (ChannelId::Bone(i), LayerKind::Bone { skeleton, .. }, V::Float(k)) => {
             match skeleton.bones.get_mut(i) {
                 Some(b) => put(&mut b.angle.keys, frame, k, dry),
+                None => false,
+            }
+        }
+        (ChannelId::BoneMove(i), LayerKind::Bone { skeleton, .. }, V::Vec2(k)) => {
+            match skeleton.bones.get_mut(i) {
+                Some(b) => put(&mut b.shift.keys, frame, k, dry),
+                None => false,
+            }
+        }
+        (ChannelId::BoneStretch(i), LayerKind::Bone { skeleton, .. }, V::Float(k)) => {
+            match skeleton.bones.get_mut(i) {
+                Some(b) => put(&mut b.stretch.keys, frame, k, dry),
                 None => false,
             }
         }

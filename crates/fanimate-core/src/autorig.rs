@@ -10,9 +10,16 @@
 //! it could not place are left unbound and listed. The plan is a proposal in
 //! ordinary bones the animator moves; nothing about it is hidden.
 //!
-//! The artwork is assumed to be drawn in the pose it rests in, upright and
-//! facing the viewer. Arms and tails that are wider than tall are taken to
-//! point sideways, away from the body.
+//! The artwork is assumed to be drawn in the pose it rests in, upright.
+//! Arms and tails that are wider than tall are taken to point sideways, away
+//! from the body.
+//!
+//! A character is rigged facing the viewer or side on ([`View`]). It is side
+//! on when its limbs are named near and far, or when its left and right limbs
+//! are stacked on one another. A side-on rig has hips and a spine, knees and
+//! elbows placed where the two halves of a limb overlap, and a foot bone on
+//! each leg pointing the way the character faces, which is how a walk, a run
+//! and a jump know which way the knees bend.
 
 use glam::Vec2;
 
@@ -142,13 +149,14 @@ pub fn classify(name: &str) -> Option<Role> {
     None
 }
 
-/// The side a name says, if it says one: a whole word `left`, `l`, `a`
-/// (or `right`, `r`, `b`), or a word that starts or ends with left or right.
+/// The side a name says, if it says one: a whole word `left`, `l`, `a`,
+/// `near` (or `right`, `r`, `b`, `far`), or a word that starts or ends with
+/// left or right. The near limb of a side view counts as the left one.
 pub fn side_of(name: &str) -> Option<Side> {
     for w in words(name) {
         match w.as_str() {
-            "left" | "l" | "a" => return Some(Side::L),
-            "right" | "r" | "b" => return Some(Side::R),
+            "left" | "l" | "a" | "near" => return Some(Side::L),
+            "right" | "r" | "b" | "far" => return Some(Side::R),
             _ => {
                 if w.starts_with("left") || w.ends_with("left") {
                     return Some(Side::L);
@@ -181,6 +189,31 @@ pub struct RigPlan {
     pub bones: Vec<PlannedBone>,
     /// For each piece given, the bone it follows, or `None` if it is not bound.
     pub binding: Vec<Option<usize>>,
+    pub view: View,
+    /// For a side view, whether the character faces left.
+    pub faces_left: bool,
+    /// What had to be assumed, as sentences without a full stop.
+    pub notes: Vec<String>,
+}
+
+/// How a character is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum View {
+    /// Facing the viewer, left and right limbs on either side of the body.
+    #[default]
+    Front,
+    /// In profile, near and far limbs stacked on one another.
+    Side,
+}
+
+impl View {
+    /// `front` or `side`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Front => "front",
+            Self::Side => "side",
+        }
+    }
 }
 
 impl RigPlan {
@@ -263,9 +296,68 @@ fn along(b: Bounds, body_x: f32) -> (Vec2, f32, f32) {
     }
 }
 
+/// Which of a side view's two limbs a name says: `near` or `front`, `far` or
+/// `back`, alone or at the start of a word (farleg).
+fn depth_of(name: &str) -> Option<Side> {
+    words(name).iter().find_map(|w| {
+        let starts = |stems: [&str; 2]| stems.iter().any(|s| w.starts_with(s));
+        if starts(["near", "front"]) {
+            Some(Side::L)
+        } else if starts(["far", "back"]) {
+            Some(Side::R)
+        } else {
+            None
+        }
+    })
+}
+
+/// Whether the layers are a character seen from the side: a limb is named near
+/// or far, or every pair of left and right limbs is stacked.
+fn view_of(pieces: &[Piece], roles: &[Option<Role>], body: Bounds) -> View {
+    let limbs: Vec<usize> = (0..pieces.len())
+        .filter(|&i| matches!(roles[i], Some(Role::Arm(_) | Role::Leg(_))))
+        .collect();
+    let says = |i: usize, any: &[&str]| words(&pieces[i].name).iter().any(|w| any.contains(&w.as_str()));
+    if limbs.iter().any(|&i| says(i, &["near", "far"])) {
+        return View::Side;
+    }
+    let mut stacked = 0;
+    for (n, &a) in limbs.iter().enumerate() {
+        for &b in &limbs[n + 1..] {
+            if roles[a] != roles[b] {
+                continue;
+            }
+            let (p, q) = (&pieces[a], &pieces[b]);
+            let sides = |i: usize| (side_of(&pieces[i].name), depth_of(&pieces[i].name));
+            // two of a pair: named for different sides, or named the same
+            let pair = match (sides(a), sides(b)) {
+                ((None, None), (None, None)) => words(&p.name) == words(&q.name),
+                (x, y) => x != y,
+            };
+            if !pair {
+                continue;
+            }
+            let shared = p.max.x.min(q.max.x) - p.min.x.max(q.min.x);
+            let narrow = (p.max.x - p.min.x).min(q.max.x - q.min.x);
+            let apart = ((p.min.x + p.max.x) - (q.min.x + q.max.x)).abs() / 2.0;
+            if shared <= 0.5 * narrow || apart >= 0.35 * body.size().x {
+                return View::Front;
+            }
+            stacked += 1;
+        }
+    }
+    if stacked > 0 { View::Side } else { View::Front }
+}
+
 /// A plan for the pieces, or why there is none. The character needs a
 /// torso (a layer named torso, body, chest and so on): the rest hangs from it.
+/// The pieces are given from the bottom of the stack to the top.
 pub fn plan(pieces: &[Piece]) -> Result<RigPlan, String> {
+    plan_as(pieces, None)
+}
+
+/// [`plan`], with the view chosen instead of worked out when `view` is given.
+pub fn plan_as(pieces: &[Piece], view: Option<View>) -> Result<RigPlan, String> {
     if pieces.len() > MAX_PIECES {
         return Err(format!("A rig is planned for at most {MAX_PIECES} layers"));
     }
@@ -283,6 +375,9 @@ pub fn plan(pieces: &[Piece]) -> Result<RigPlan, String> {
     };
     let body = union_of(&|i| roles[i] == Some(Role::Body))
         .ok_or("No layer is named like a torso (torso, body, chest): the rest of the rig hangs from it")?;
+    if view.unwrap_or_else(|| view_of(pieces, &roles, body)) == View::Side {
+        return Ok(side::plan(pieces, &roles, body));
+    }
     let body_x = body.centre().x;
 
     let mut bones: Vec<PlannedBone> = Vec::new();
@@ -406,8 +501,16 @@ pub fn plan(pieces: &[Piece]) -> Result<RigPlan, String> {
             }
         }
     }
-    Ok(RigPlan { bones, binding })
+    Ok(RigPlan {
+        bones,
+        binding,
+        view: View::Front,
+        faces_left: false,
+        notes: Vec::new(),
+    })
 }
+
+mod side;
 
 #[cfg(test)]
 mod tests {

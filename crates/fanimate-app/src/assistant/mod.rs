@@ -12,11 +12,14 @@
 //! a tool in the file. Nothing here edits a project from another thread.
 
 mod agents;
+mod calls;
 mod chats;
 mod host;
 mod keys;
 mod look;
 mod message;
+mod preview;
+mod references;
 mod settings;
 mod worker;
 
@@ -36,11 +39,13 @@ use fanimate_editor::Editor;
 use fanimate_export::snapshot;
 use serde_json::{Value, json};
 
-pub use agents::{Question, StepKind, StepRow, Work, length};
+pub use agents::{ListState, Question, StepKind, StepRow, Work, length, load_models};
+pub use calls::{ArtPick, ArtSearch, ArtState, add_artwork, allow_search};
 pub use chats::{Chat, Chats};
 pub use host::{Job, Origin};
 pub use keys::{Keys, Source};
-pub use message::{Attached, Choice, From, Message};
+pub use message::{Attached, Choice, From, Kind, Message, What};
+pub use preview::{Picture, Preview};
 pub use settings::{AiSettings, Engine, ProviderKind};
 
 use crate::app::Shell;
@@ -48,6 +53,16 @@ use crate::markdown;
 
 /// Ollama's address for the OpenAI-style API, the default for the other provider.
 pub const OLLAMA_URL: &str = "http://localhost:11434/v1";
+
+/// What the column shows. One at a time, so the earlier chats and the settings
+/// never fight over the room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum View {
+    #[default]
+    Chat,
+    History,
+    Settings,
+}
 
 /// One thing in the transcript.
 pub enum Entry {
@@ -63,6 +78,8 @@ pub enum Entry {
     Ask(Question),
     /// What was changed, with a way to take it back.
     Changes(Changes),
+    /// Artwork found online, to choose from.
+    Art(ArtSearch),
     /// A note from Fanimate (stopped, out of steps).
     Notice(String),
     /// Something went wrong, and what to do.
@@ -73,13 +90,13 @@ pub enum Entry {
 #[derive(Default)]
 pub struct Said {
     pub text: String,
-    pub pictures: Vec<egui::TextureHandle>,
+    pub pictures: Vec<Picture>,
     /// Pictures of an earlier conversation, which are not kept.
     pub lost: usize,
 }
 
 /// A picture for a row, by the row's id; none when it could not be drawn.
-type Thumb = (String, Option<egui::ColorImage>);
+type Thumb = (String, Option<look::Drawn>);
 
 /// Before and after pictures, for the card with this id.
 type ForCard = (u32, look::Compared);
@@ -147,8 +164,8 @@ impl Changes {
 
 pub struct Pictures {
     pub frame: i32,
-    pub before: egui::TextureHandle,
-    pub after: egui::TextureHandle,
+    pub before: Picture,
+    pub after: Picture,
 }
 
 pub struct Assistant {
@@ -169,8 +186,8 @@ pub struct Assistant {
     pub place: Option<egui::Rect>,
     /// Earlier conversations.
     pub chats: Chats,
-    /// Whether their list shows.
-    pub chats_open: bool,
+    /// What the column shows; change it with [`Assistant::show`].
+    pub view: View,
     /// The one that is asked about before it is deleted.
     pub deleting: Option<String>,
     /// The saved chat this conversation is, once it is saved.
@@ -179,7 +196,10 @@ pub struct Assistant {
     kept_at: usize,
     /// Put the cursor in the message box on the next frame.
     pub focus_input: bool,
-    pub settings_open: bool,
+    /// The picture being looked at large, if any.
+    pub preview: Option<Preview>,
+    /// Each agent's model list.
+    pub lists: agents::ModelLists,
     /// The key being typed. Never saved anywhere but `keys.rs`, and cleared
     /// as soon as it is.
     pub key_draft: String,
@@ -187,6 +207,16 @@ pub struct Assistant {
     pub key_message: Option<String>,
     /// Scroll the transcript to its end on the next frame.
     pub scroll_to_end: bool,
+    /// What has been attached to this conversation's messages, which the
+    /// model names by number.
+    pub attached: Vec<Attached>,
+    /// The last attachment number given out.
+    numbered: u32,
+    /// The last artwork search's number.
+    searches: u32,
+    /// The search whose answer the model waits for.
+    art_waiting: Option<(u32, Value, Sender<Option<String>>)>,
+    art_news: (Sender<calls::ArtNews>, Receiver<calls::ArtNews>),
     /// Messages written while one is being worked on, sent in turn.
     pub queued: Vec<Message>,
     /// The agents on this computer.
@@ -227,16 +257,22 @@ impl Default for Assistant {
             v_seen: false,
             place: None,
             chats: Chats::default(),
-            chats_open: false,
+            view: View::Chat,
             deleting: None,
             chat: None,
             kept_at: 0,
             focus_input: false,
-            settings_open: false,
+            preview: None,
+            lists: Default::default(),
             key_draft: String::new(),
             key_message: None,
             scroll_to_end: false,
             queued: Vec::new(),
+            attached: Vec::new(),
+            numbered: 0,
+            searches: 0,
+            art_waiting: None,
+            art_news: mpsc::channel(),
             installed: Default::default(),
             agent: None,
             thread: None,
@@ -298,9 +334,25 @@ impl Assistant {
         self.speaking = false;
         self.working = None;
         self.entries.clear();
+        self.attached.clear();
+        self.art_waiting = None;
         self.history.clear();
         self.chat = None;
         self.kept_at = 0;
+    }
+
+    /// Show the chat, the earlier chats or the settings.
+    pub fn show(&mut self, view: View) {
+        self.view = view;
+        self.deleting = None;
+        if view == View::Chat {
+            self.focus_input = true;
+        }
+    }
+
+    /// A header button: it opens its view, and closes it when it is open.
+    pub fn toggle(&mut self, view: View) {
+        self.show(if self.view == view { View::Chat } else { view });
     }
 
     /// Whether this conversation is the saved chat with this id.
@@ -308,15 +360,15 @@ impl Assistant {
         self.chat.as_deref() == Some(id)
     }
 
-    /// Read pictures into the message being written.
-    pub fn add_pictures(&mut self, ctx: &egui::Context, from: From) {
+    /// Read attachments into the message being written.
+    pub fn add_pictures(&mut self, ctx: &egui::Context, from: From, ffmpeg: Option<PathBuf>) {
         self.add_error = None;
         let Some(base) = crate::data::dir() else {
             self.add_error = Some("There is no folder for the Assistant's files on this computer.".into());
             return;
         };
         let folder: PathBuf = base.join("assistant").join("pictures");
-        self.adding.push(message::load(ctx, from, folder));
+        self.adding.push(message::load(ctx, from, folder, ffmpeg));
     }
 
     /// Whether a picture is still being read.
@@ -337,7 +389,7 @@ impl Assistant {
         for picture in read {
             match picture {
                 Ok(_) if self.draft.pictures.len() >= message::MOST => {
-                    self.add_error = Some(format!("A message takes {} pictures at most.", message::MOST));
+                    self.add_error = Some(format!("A message takes {} attachments at most.", message::MOST));
                 }
                 Ok(picture) => {
                     let small = ctx.load_texture(
@@ -345,9 +397,17 @@ impl Assistant {
                         picture.small,
                         egui::TextureOptions::LINEAR,
                     );
+                    self.numbered += 1;
                     self.draft.pictures.push(Attached {
+                        id: self.numbered,
+                        name: picture.name,
+                        note: picture.note,
+                        kind: std::sync::Arc::new(picture.kind),
                         file: picture.file,
-                        small,
+                        picture: Picture {
+                            small,
+                            full: picture.full,
+                        },
                     });
                 }
                 Err(why) => self.add_error = Some(why),
@@ -620,8 +680,8 @@ pub fn warm_up(ctx: &egui::Context, shell: &mut Shell) {
 fn words(shell: &Shell, message: &Message, recap: &str) -> String {
     let mut parts = vec![context(shell).to_text()];
     if message.text.contains('@') {
-        let layers = message::layers(&shell.editor.doc);
-        let named = message::named(&message.text, &layers, &message.picked);
+        let names = message::choices(&shell.editor.doc);
+        let named = message::named(&message.text, &names, &message.picked);
         parts.extend(message::named_text(&named));
     }
     if !recap.is_empty() {
@@ -629,12 +689,10 @@ fn words(shell: &Shell, message: &Message, recap: &str) -> String {
             "This conversation began before you joined it. So far:\n{recap}"
         ));
     }
-    match message.pictures.len() {
-        0 => {}
-        1 => parts.push("The user attached a picture, to look at and not to import.".to_owned()),
-        n => parts.push(format!(
-            "The user attached {n} pictures, to look at and not to import."
-        )),
+    if !message.pictures.is_empty() {
+        let mut told = vec!["Attached to this message, the pictures sent with it in this order:".to_owned()];
+        told.extend(message.pictures.iter().map(Attached::told));
+        parts.push(told.join("\n"));
     }
     if !message.text.trim().is_empty() {
         parts.push(message.text.trim().to_owned());
@@ -662,21 +720,25 @@ pub fn send(ctx: &egui::Context, shell: &mut Shell) {
 /// Give a message to what answers. One that cannot be sent comes back, and
 /// the transcript says why.
 fn deliver(ctx: &egui::Context, shell: &mut Shell, message: Message) -> Result<(), Message> {
+    // the model may name them as soon as it is told of them
+    let known = shell.assistant.attached.len();
+    shell.assistant.attached.extend(message.pictures.iter().cloned());
     let sent = match engine(shell) {
         Engine::Agent(kind) => send_to_agent(ctx, shell, kind, &message),
         Engine::Key => send_with_key(ctx, shell, &message),
     };
     shell.assistant.scroll_to_end = true;
     if let Err(why) = sent {
+        shell.assistant.attached.truncate(known);
         shell.assistant.entries.push(Entry::Notice(why));
         return Err(message);
     }
     shell.editor.playing = false;
     let a = &mut shell.assistant;
-    a.chats_open = false;
+    a.view = View::Chat;
     a.entries.push(Entry::You(Said {
         text: message.text.trim().to_owned(),
-        pictures: message.pictures.into_iter().map(|p| p.small).collect(),
+        pictures: message.pictures.into_iter().map(|p| p.picture).collect(),
         lost: 0,
     }));
     a.begin_work();
@@ -736,20 +798,23 @@ fn send_to_agent(
 pub fn offered(shell: &Shell, cursor: usize) -> Option<(usize, Vec<message::Choice>)> {
     let draft = &shell.assistant.draft;
     let (at, typed) = message::being_named(&draft.text, cursor, &draft.picked)?;
-    let mut found = message::matching(&typed, &message::layers(&shell.editor.doc));
+    let mut found = message::matching(&typed, &message::choices(&shell.editor.doc));
     if typed.is_empty() {
-        found.sort_by_key(|l| !shell.editor.selection.contains(&LayerId(l.id)));
+        found.sort_by_key(|c| c.what != What::Layer || !shell.editor.selection.contains(&LayerId(c.id)));
     }
     (!found.is_empty()).then_some((at, found))
 }
 
-/// Pictures dropped on the panel. True when the panel took them.
+/// Files dropped on the panel. True when the panel took them.
 pub fn dropped(ctx: &egui::Context, shell: &mut Shell, files: &[PathBuf]) -> bool {
-    if unavailable(shell).is_some() || !files.iter().all(|f| message::is_picture(f)) {
+    if unavailable(shell).is_some() || !files.iter().all(|f| message::is_reference(f)) {
         return false;
     }
-    shell.assistant.add_pictures(ctx, From::Files(files.to_vec()));
-    shell.assistant.focus_input = true;
+    let ffmpeg = shell.video.chosen.clone();
+    shell
+        .assistant
+        .add_pictures(ctx, From::Files(files.to_vec()), ffmpeg);
+    shell.assistant.show(View::Chat);
     true
 }
 
@@ -831,9 +896,11 @@ fn explain(error: &ProviderError) -> String {
 pub fn pump(ctx: &egui::Context, shell: &mut Shell) {
     poll_run(shell);
     agents::poll(ctx, shell);
+    agents::take_models(shell);
     take_thumbs(ctx, &mut shell.assistant);
     take_compared(ctx, &mut shell.assistant);
     shell.assistant.take_pictures(ctx);
+    calls::art_news(ctx, shell);
     if !shell.docs.home_front() {
         let editor = &shell.editor;
         shell
@@ -880,6 +947,9 @@ pub fn pump(ctx: &egui::Context, shell: &mut Shell) {
             )
         } else if matches!(job.origin, Origin::Agent(_)) && !shell.assistant.agent_may_act() {
             refusal(&request, "unavailable", "stopped by the user")
+        } else if request["method"].as_str().is_some_and(calls::handles) {
+            calls::handle(ctx, shell, &request, job.origin, job.reply);
+            continue;
         } else if request["method"] == "render_frame" {
             look(ctx, shell, &request, job.origin, job.reply);
             continue;
@@ -944,8 +1014,11 @@ fn looked(editor: &Editor, request: &Value) -> Option<String> {
 /// Put the pictures that are drawn in their rows.
 fn take_thumbs(ctx: &egui::Context, a: &mut Assistant) {
     while let Ok((row, small)) = a.thumbs.1.try_recv() {
-        let texture = small.map(|image| ctx.load_texture(&row, image, egui::TextureOptions::LINEAR));
-        a.show_look(&row, texture);
+        let picture = small.map(|drawn| Picture {
+            small: ctx.load_texture(&row, drawn.small, egui::TextureOptions::LINEAR),
+            full: drawn.full,
+        });
+        a.show_look(&row, picture);
     }
 }
 
@@ -1114,13 +1187,18 @@ fn take_compared(ctx: &egui::Context, a: &mut Assistant) {
                 && !card.undone
                 && !card.kept
             {
-                let load = |name: &str, image: egui::ColorImage| {
-                    ctx.load_texture(format!("card {id} {name}"), image, egui::TextureOptions::LINEAR)
+                let load = |name: &str, drawn: &look::Drawn| Picture {
+                    small: ctx.load_texture(
+                        format!("card {id} {name}"),
+                        drawn.small.clone(),
+                        egui::TextureOptions::LINEAR,
+                    ),
+                    full: drawn.full.clone(),
                 };
                 card.pictures = Some(Pictures {
                     frame: found.frame,
-                    before: load("before", found.before.clone()),
-                    after: load("after", found.after.clone()),
+                    before: load("before", &found.before),
+                    after: load("after", &found.after),
                 });
                 a.scroll_to_end = true;
                 break;

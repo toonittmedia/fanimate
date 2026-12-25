@@ -63,6 +63,19 @@ pub const FEATURE_COMPOSITING: &str = "compositing@1";
 /// ignored it would show one flat colour, and lose the gradient on saving.
 pub const FEATURE_GRADIENT: &str = "gradient@1";
 
+/// The feature a project with a video layer needs: a reader that ignored it
+/// would lose the layer on saving.
+pub const FEATURE_VIDEO: &str = "video@1";
+
+/// Bones that move or stretch over time (`Bone::shift` and `Bone::stretch`,
+/// in the rig or in one of its actions). A reader without it would draw them
+/// at their rest place and length.
+pub const FEATURE_BONE_MOTION: &str = "bone-motion@1";
+
+/// A layer marked to stay out of renders: a reader that ignored it would put a
+/// reference picture or a scratch sound into the finished film.
+pub const FEATURE_NO_RENDER: &str = "no-render@1";
+
 /// The features this build can read faithfully. A project whose manifest
 /// requires anything else is refused, naming it (see [`required_features`]).
 pub const SUPPORTED_FEATURES: &[&str] = &[
@@ -71,6 +84,9 @@ pub const SUPPORTED_FEATURES: &[&str] = &[
     FEATURE_CONTROLLERS,
     FEATURE_COMPOSITING,
     FEATURE_GRADIENT,
+    FEATURE_VIDEO,
+    FEATURE_BONE_MOTION,
+    FEATURE_NO_RENDER,
 ];
 
 /// The longest feature name quoted back in an error, so a damaged manifest
@@ -82,10 +98,13 @@ const MAX_FEATURE_NAME_SHOWN: usize = 80;
 pub fn required_features(doc: &Document) -> Vec<String> {
     let mut features = Vec::new();
     let (mut provenance, mut text, mut controllers, mut compositing) = (false, false, false, false);
-    let mut gradient = false;
+    let (mut gradient, mut video) = (false, false);
+    let mut bone_motion = false;
+    let mut no_render = false;
     let filled = |shapes: &[Shape]| shapes.iter().any(|s| s.gradient().is_some());
     doc.walk(|l| {
         provenance |= l.provenance.is_some();
+        no_render |= l.no_render;
         compositing |= !l.composite.is_plain();
         gradient |= match &l.kind {
             LayerKind::Vector { shapes } => filled(shapes),
@@ -93,6 +112,11 @@ pub fn required_features(doc: &Document) -> Vec<String> {
             _ => false,
         };
         text |= matches!(l.kind, LayerKind::Text(_));
+        video |= matches!(l.kind, LayerKind::Video(_));
+        if let LayerKind::Bone { skeleton, .. } = &l.kind {
+            bone_motion |= skeleton.bones.iter().any(|b| b.moves())
+                || skeleton.actions.iter().any(|a| a.bones.iter().any(|k| k.moves()));
+        }
         controllers |=
             matches!(&l.kind, LayerKind::Bone { skeleton, .. } if !skeleton.controllers.is_empty());
     });
@@ -110,6 +134,15 @@ pub fn required_features(doc: &Document) -> Vec<String> {
     }
     if gradient {
         features.push(FEATURE_GRADIENT.to_owned());
+    }
+    if video {
+        features.push(FEATURE_VIDEO.to_owned());
+    }
+    if bone_motion {
+        features.push(FEATURE_BONE_MOTION.to_owned());
+    }
+    if no_render {
+        features.push(FEATURE_NO_RENDER.to_owned());
     }
     features
 }
@@ -188,6 +221,39 @@ pub fn load_from(name: &str, files: &dyn Fn(&str) -> std::io::Result<Vec<u8>>) -
 }
 
 fn read(path: &Path) -> Result<Document> {
+    let mut doc = read_at(path)?;
+    find_footage_beside(&mut doc, path);
+    Ok(doc)
+}
+
+/// A video named by file name alone (as in a packaged project) is the file of
+/// that name beside the project. Point the layer at it, so every reader of the
+/// document finds it. A name that is not there stays as it is.
+fn find_footage_beside(doc: &mut Document, project: &Path) {
+    let Some(dir) = project.parent() else {
+        return;
+    };
+    let mut found = Vec::new();
+    doc.walk(|l| {
+        if let LayerKind::Video(v) = &l.kind
+            && !v.source.contains(['/', '\\'])
+        {
+            let file = std::path::absolute(dir.join(&v.source));
+            if let Ok(file) = file
+                && file.is_file()
+            {
+                found.push((l.id, file.display().to_string()));
+            }
+        }
+    });
+    for (id, source) in found {
+        if let Some(LayerKind::Video(v)) = doc.find_mut(id).map(|l| &mut l.kind) {
+            v.source = source;
+        }
+    }
+}
+
+fn read_at(path: &Path) -> Result<Document> {
     if path.is_dir() {
         if !path.join("manifest.json").is_file() {
             return Err(FnmError::NotFnm(path.to_path_buf()));
@@ -1141,6 +1207,27 @@ mod tests {
             );
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_reference_layer_is_required_by_name_and_round_trips() {
+        let dir = temp_dir("no-render");
+        let mut doc = samples::hello();
+        assert!(required_features(&doc).is_empty());
+        doc.layers[0].no_render = true;
+        assert_eq!(required_features(&doc), [FEATURE_NO_RENDER]);
+        let path = dir.join("r.fnm");
+        save(&doc, &path).unwrap();
+        let (loaded, report) = load(&path).unwrap();
+        assert!(report.is_clean(), "{report}");
+        assert!(loaded.layers[0].no_render);
+        // a damaged value is an error, not a panic
+        let folder = dir.join("folder");
+        save_folder(&doc, &folder).unwrap();
+        let layer = folder.join(layer_file(&doc.layers[0]));
+        let text = fs::read_to_string(&layer).unwrap();
+        fs::write(&layer, text.replace("\"no_render\": true", "\"no_render\": 7")).unwrap();
+        assert!(load(&folder).is_err());
     }
 
     /// Version 5 adds guides, locked layers and hidden shapes; they come back
@@ -2141,6 +2228,96 @@ mod tests {
         );
     }
 
+    fn rig_that_moves() -> Document {
+        use fanimate_core::actions::{BoneKeys, RigAction};
+        use fanimate_core::{Channel, Interpolation, Skeleton, Vec2};
+        let mut doc = samples::hello();
+        let mut skeleton = Skeleton::default();
+        let arm = skeleton.add("arm", None, Vec2::ZERO, 40.0, 0.0);
+        skeleton.bones[arm].shift = Channel::new(Vec2::ZERO)
+            .with_key(1, Vec2::ZERO, Interpolation::Linear)
+            .with_key(12, Vec2::new(8.0, -3.0), Interpolation::Linear);
+        let mut reach = RigAction::new("reach", None, 10);
+        let mut keys = BoneKeys::new(arm, Channel::new(0.0));
+        keys.stretch = Channel::new(1.0)
+            .with_key(0, 1.0, Interpolation::Linear)
+            .with_key(10, 1.5, Interpolation::Linear);
+        reach.bones.push(keys);
+        skeleton.actions.push(reach);
+        let layer = doc.new_layer(
+            "Rig",
+            LayerKind::Bone {
+                skeleton,
+                children: vec![],
+            },
+        );
+        doc.layers.push(layer);
+        doc
+    }
+
+    fn moving_bone(doc: &mut Document) -> &mut fanimate_core::Bone {
+        match &mut doc.layers.last_mut().unwrap().kind {
+            LayerKind::Bone { skeleton, .. } => &mut skeleton.bones[0],
+            _ => panic!("the rig is the last layer"),
+        }
+    }
+
+    #[test]
+    fn moving_bones_round_trip_and_the_manifest_requires_bone_motion() {
+        let dir = temp_dir("bone-motion");
+        let doc = rig_that_moves();
+        assert_eq!(required_features(&doc), [FEATURE_BONE_MOTION]);
+        assert!(SUPPORTED_FEATURES.contains(&FEATURE_BONE_MOTION));
+        for (name, folder) in [("folder.fnm", true), ("file.fnm", false)] {
+            let path = dir.join(name);
+            if folder {
+                save_folder(&doc, &path).unwrap();
+                let manifest = fs::read_to_string(path.join("manifest.json")).unwrap();
+                assert!(manifest.contains("bone-motion@1"), "{manifest}");
+            } else {
+                save(&doc, &path).unwrap();
+            }
+            let (loaded, report) = load(&path).unwrap();
+            assert!(report.is_clean(), "{name}: {report}");
+            assert_eq!(loaded.layers, doc.layers, "{name}");
+        }
+        // a stretch that only an action holds still needs the feature
+        let mut only_action = rig_that_moves();
+        moving_bone(&mut only_action).shift.keys.clear();
+        assert_eq!(required_features(&only_action), [FEATURE_BONE_MOTION]);
+    }
+
+    #[test]
+    fn damaged_bone_motion_is_repaired() {
+        use fanimate_core::{Interpolation, Key, Vec2};
+        let mut doc = rig_that_moves();
+        let bone = moving_bone(&mut doc);
+        bone.shift.base = Vec2::new(5.0, 0.0);
+        bone.shift.keys[1].value = Vec2::new(f32::NAN, 0.0);
+        bone.stretch.base = f32::INFINITY;
+        bone.stretch.keys = vec![
+            Key {
+                frame: -4,
+                value: 1.0,
+                interp: Interpolation::Linear,
+            },
+            Key {
+                frame: 2,
+                value: -3.0,
+                interp: Interpolation::Linear,
+            },
+        ];
+        let report = validate::repair(&mut doc);
+        assert!(report.issues.iter().all(|i| i.repaired), "{report}");
+        let bone = moving_bone(&mut doc);
+        assert_eq!(bone.shift.base, Vec2::ZERO);
+        assert_eq!(bone.shift.keys.len(), 1);
+        assert_eq!(bone.stretch.base, 1.0);
+        assert_eq!(bone.stretch.keys.len(), 1);
+        assert_eq!(bone.stretch.keys[0].value, fanimate_core::bones::MIN_STRETCH);
+        assert!(validate::validate(&doc).is_clean());
+    }
+
     fn rig_with_controllers() -> Document {
         use fanimate_core::actions::{Controller, ControllerAxis, ControllerKind, ControllerLink, RigAction};
         use fanimate_core::{Channel, Interpolation, Skeleton, Vec2};
@@ -2148,12 +2325,12 @@ mod tests {
         let mut skeleton = Skeleton::default();
         let jaw = skeleton.add("jaw", None, Vec2::ZERO, 20.0, 0.0);
         let mut open = RigAction::new("open", None, 10);
-        open.bones.push(fanimate_core::actions::BoneKeys {
-            bone: jaw,
-            angle: Channel::new(0.0)
+        open.bones.push(fanimate_core::actions::BoneKeys::new(
+            jaw,
+            Channel::new(0.0)
                 .with_key(0, 0.0, Interpolation::Linear)
                 .with_key(10, 0.8, Interpolation::Linear),
-        });
+        ));
         skeleton.actions.push(open);
         let mut pad = Controller::new("Mouth", ControllerKind::Pad);
         pad.x = Channel::new(0.3)

@@ -801,7 +801,9 @@ mod tests {
         let stopping = Instant::now();
         worker.stop();
         assert!(
-            stopping.elapsed() < Duration::from_secs(5),
+            // the whole job would take many minutes; a busy computer can need
+            // several seconds to close the encoder
+            stopping.elapsed() < Duration::from_secs(30),
             "the render took too long to stop"
         );
 

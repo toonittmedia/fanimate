@@ -11,7 +11,9 @@
 use std::collections::HashMap;
 
 use fanimate_core::Document;
-use fanimate_render::{Gpu, render_to_rgba};
+use fanimate_render::{Gpu, Offscreen};
+
+use crate::video::originals::Originals;
 use serde_json::{Value, json};
 
 use crate::report::Report;
@@ -132,10 +134,17 @@ pub fn render(doc: &Document, clips: &[Clip], opts: &Options, image_name: &str) 
     }
     let gpu = Gpu::headless().map_err(|e| e.to_string())?;
     let mut cells = Vec::with_capacity(total);
+    let first = clips.iter().map(|c| c.start).min().unwrap_or_default();
+    let last = clips.iter().map(|c| c.end).max().unwrap_or_default();
+    let mut video = Originals::open(doc, first, last, None, None)?;
+    let mut target = Offscreen::new(&gpu, opts.width, opts.height);
     for (i, clip) in clips.iter().enumerate() {
         for frame in clip.start..=clip.end {
-            let rgba = render_to_rgba(&gpu, doc, frame as f32, opts.width, opts.height)
-                .map_err(|e| e.to_string())?;
+            if let Some(video) = &mut video {
+                video.feed(&gpu, &mut target, doc, frame)?;
+            }
+            target.draw(&gpu, doc, frame as f32);
+            let rgba = target.read_rgba(&gpu).map_err(|e| e.to_string())?;
             cells.push(Cell { clip: i, frame, rgba });
         }
     }
@@ -450,10 +459,9 @@ mod tests {
     #[test]
     fn a_rendered_clip_is_trimmed_to_what_is_drawn_and_a_held_pose_is_stored_once() {
         use fanimate_core::{Color, Interpolation, LayerKind, Path, Shape, Style, Vec2};
-        if Gpu::headless().is_err() {
-            eprintln!("no graphics adapter; skipped");
+        let Some(_turn) = crate::gpu_turn() else {
             return;
-        }
+        };
         let mut doc = Document::new("t", 64.0, 64.0, 12.0);
         doc.background = Color::TRANSPARENT;
         let square = Shape::new(

@@ -365,12 +365,12 @@ mod tests {
         let jaw = skeleton.add("jaw", None, Vec2::ZERO, 30.0, 0.0);
         for name in ["open", "wide"] {
             let mut a = RigAction::new(name, None, 10);
-            a.bones.push(fanimate_core::actions::BoneKeys {
-                bone: jaw,
-                angle: fanimate_core::Channel::new(0.0)
+            a.bones.push(fanimate_core::actions::BoneKeys::new(
+                jaw,
+                fanimate_core::Channel::new(0.0)
                     .with_key(0, 0.0, fanimate_core::Interpolation::Linear)
                     .with_key(10, 0.5, fanimate_core::Interpolation::Linear),
-            });
+            ));
             skeleton.actions.push(a);
         }
         skeleton.actions.push(RigAction::new("turn", Some(jaw), 10));

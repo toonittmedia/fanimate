@@ -36,6 +36,11 @@ pub type Mesh = VertexBuffers<Vertex, u32>;
 
 /// From index `first` on, triangles are drawn with this picture (`None`:
 /// flat colour) or filled with this gradient, until the next run.
+/// What a video layer's picture is called among the textures.
+pub(crate) fn video_name(layer: fanimate_core::LayerId) -> String {
+    format!("video/{}", layer.0)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
     pub first: u32,
@@ -223,7 +228,11 @@ impl Tessellator {
             self.end_piece(mesh.indices.len() as u32);
             self.begin_piece(item.scope, item.ink, mesh.indices.len() as u32);
             if let Some(image) = &item.image {
-                self.switch(mesh, Some(image.media), None);
+                match image.video {
+                    // one texture for each video layer, which the host fills
+                    Some(_) => self.switch(mesh, Some(&video_name(item.layer)), None),
+                    None => self.switch(mesh, Some(image.media), None),
+                }
                 let c = color(self.tint.unwrap_or(Color::WHITE), item.opacity);
                 let base = mesh.vertices.len() as u32;
                 for (p, uv) in image.vertices.iter() {

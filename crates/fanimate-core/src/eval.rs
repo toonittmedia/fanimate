@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use glam::Affine2;
 
+use crate::bones::{MAX_STRETCH, MIN_STRETCH, Placing, Skeleton};
 use crate::compositing::{Blend, Ink, MaskRole, ROOT_SCOPE, Scope, ScopeId, ScopeKind};
 use crate::path::Shape;
 use crate::scene::{Document, Layer, LayerId, LayerKind};
@@ -40,9 +41,21 @@ pub struct DrawItem<'a> {
 /// coordinates, row by row.
 #[derive(Clone, Debug)]
 pub struct ImageItem<'a> {
+    /// The media file's name; empty for a video, whose picture the host
+    /// supplies (see `video`).
     pub media: &'a str,
+    /// The clip and the moment of it to show, for a video layer.
+    pub video: Option<VideoShot<'a>>,
     pub cells: [u32; 2],
     pub vertices: Vec<(glam::Vec2, glam::Vec2)>,
+}
+
+/// Which picture of which clip a video layer shows on a frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoShot<'a> {
+    pub fingerprint: &'a str,
+    /// Seconds into the clip.
+    pub seconds: f32,
 }
 
 /// Make a frame's items drawable without scopes, for the places that cannot
@@ -54,7 +67,7 @@ pub fn flatten_scopes(items: &mut Vec<DrawItem<'_>>, scopes: &[Scope]) {
         // a parent is an earlier scope; anything else ends the walk
         while let Some(scope) = scopes.get(s as usize) {
             match scope.kind {
-                ScopeKind::Mask => return true,
+                ScopeKind::Mask { .. } => return true,
                 ScopeKind::Root => return false,
                 ScopeKind::Layer { .. } if scope.parent < s => s = scope.parent,
                 ScopeKind::Layer { .. } => return false,
@@ -139,6 +152,8 @@ pub struct Evaluator {
     /// Per bone-layer nesting depth: skinning matrix for each bone
     /// (current pose times inverse rest pose).
     skins: Vec<Vec<Affine2>>,
+    /// Scratch for how far the bones are moved and stretched.
+    placing: Placing,
     /// Per bone-layer nesting depth: the frame each of its actions plays
     /// at (Smart Bones), or NaN for actions that are not playing.
     smart: Vec<Vec<f32>>,
@@ -152,6 +167,8 @@ pub struct Evaluator {
     editing: Option<crate::scene::LayerId>,
     /// Leave rough sketches out, as renders do.
     pub skip_rough: bool,
+    /// Leave out layers marked Do not render, as renders and the player do.
+    pub skip_unrendered: bool,
     /// Layers the canvas wants to see inside their switch layers: a switch that has one of these
     /// (or one inside one of its children) among its children shows that child instead of the one
     /// its keys name. The animator selecting a layer in a switch sees that layer. Renders and
@@ -165,6 +182,8 @@ pub struct Evaluator {
     /// masks, clips, blend modes or flattened groups has no other. Each
     /// item's `scope` indexes this.
     pub scopes: Vec<Scope>,
+    /// The frame rate of the document being evaluated.
+    fps: f32,
     /// The scope and ink that items are being made in.
     scope: ScopeId,
     ink: Ink,
@@ -186,6 +205,7 @@ impl Evaluator {
     pub fn for_render() -> Self {
         Self {
             skip_rough: true,
+            skip_unrendered: true,
             camera: true,
             ..Self::default()
         }
@@ -203,6 +223,7 @@ impl Evaluator {
         self.scopes.push(Scope::ROOT);
         self.scope = ROOT_SCOPE;
         self.ink = Ink::Over;
+        self.fps = doc.fps;
         self.visit(&doc.layers, frame, root, 1.0, None, out);
     }
 
@@ -268,9 +289,14 @@ impl Evaluator {
         // Hiding all of them turns the mask off, so it can be looked past.
         let has_mask = order
             .iter()
-            .any(|&i| layers[i].composite.mask != MaskRole::None && layers[i].visible);
+            .any(|&i| layers[i].composite.mask != MaskRole::None && self.shows(&layers[i]));
+        // With no layer that adds, the mask lets everything through but what
+        // is taken away.
+        let full = !order
+            .iter()
+            .any(|&i| layers[i].composite.mask == MaskRole::Add && self.shows(&layers[i]));
         let mask = has_mask.then(|| {
-            let prev = self.open(ScopeKind::Mask);
+            let prev = self.open(ScopeKind::Mask { full });
             let id = self.scope;
             for &i in order {
                 let layer = &layers[i];
@@ -311,7 +337,7 @@ impl Evaluator {
             let clipped = &order[n..end];
             n = end;
             // hiding the base hides what is clipped to it
-            if !layer.visible {
+            if !self.shows(layer) {
                 continue;
             }
             let held = mask.filter(|_| !layer.composite.unmasked);
@@ -346,6 +372,11 @@ impl Evaluator {
         }
     }
 
+    /// Whether this evaluator draws `layer` at all.
+    fn shows(&self, layer: &Layer) -> bool {
+        layer.visible && !(self.skip_unrendered && layer.no_render)
+    }
+
     /// One layer and what is inside it. `plain` leaves out the scope the
     /// layer's own blend or flatten would open, for a layer that is a mask or
     /// is clipped to another and so is drawn into someone else's picture.
@@ -360,7 +391,7 @@ impl Evaluator {
         plain: bool,
         out: &mut Vec<DrawItem<'a>>,
     ) {
-        if !layer.visible {
+        if !self.shows(layer) {
             return;
         }
         let opacity = opacity * layer.opacity.sample(frame).clamp(0.0, 1.0);
@@ -434,6 +465,31 @@ impl Evaluator {
                 }
             }
             LayerKind::Audio(_) => {}
+            LayerKind::Video(video) => {
+                if let Some(seconds) = video.time_at(frame, self.fps) {
+                    let vertices = video.vertices();
+                    // a video moves with the layers it is in; bones do not bend it
+                    out.push(DrawItem {
+                        layer: layer.id,
+                        index: 0,
+                        part: None,
+                        shape: Cow::Owned(image_outline(&vertices, [1, 1])),
+                        image: Some(ImageItem {
+                            media: "",
+                            video: Some(VideoShot {
+                                fingerprint: &video.fingerprint,
+                                seconds,
+                            }),
+                            cells: [1, 1],
+                            vertices,
+                        }),
+                        transform: world,
+                        opacity,
+                        scope: self.scope,
+                        ink: self.ink,
+                    });
+                }
+            }
             LayerKind::Text(text) => {
                 let start = out.len();
                 text.items(layer.id, frame, world, opacity, &mut self.text, out);
@@ -463,6 +519,7 @@ impl Evaluator {
                     shape: Cow::Owned(image_outline(&vertices, image.cells())),
                     image: Some(ImageItem {
                         media: &image.media,
+                        video: None,
                         cells: image.cells(),
                         vertices,
                     }),
@@ -478,52 +535,25 @@ impl Evaluator {
                     self.skins.resize_with(depth + 1, Vec::new);
                     self.smart.resize_with(depth + 1, Vec::new);
                 }
-                skeleton.angles(frame, &mut self.angles);
-                // Smart Bones: each driver, as the timeline poses it,
-                // picks a frame of its action, which turns other bones
-                let smart = &mut self.smart[depth];
-                smart.clear();
-                let on = self.editing != Some(layer.id);
-                for act in &skeleton.actions {
-                    let f = act
-                        .driver
-                        .filter(|_| on)
-                        .and_then(|d| self.angles.get(d).copied())
-                        .and_then(|a| act.frame_for(a));
-                    smart.push(f.unwrap_or(f32::NAN));
-                }
-                // master controllers play regular actions by their values on this frame
-                if on {
-                    for controller in &skeleton.controllers {
-                        for link in &controller.links {
-                            if let Some(act) = skeleton.actions.get(link.action)
-                                && let Some(f) = controller.action_frame(link, act, frame)
-                            {
-                                smart[link.action] = f;
-                            }
-                        }
-                    }
-                }
-                for (act, &f) in skeleton.actions.iter().zip(smart.iter()) {
-                    if f.is_nan() {
-                        continue;
-                    }
-                    for b in &act.bones {
-                        if Some(b.bone) != act.driver
-                            && let Some(a) = self.angles.get_mut(b.bone)
-                        {
-                            *a += act.bone_offset(b.bone, f);
-                        }
-                    }
-                }
-                for (a, bone) in self.angles.iter_mut().zip(&skeleton.bones) {
-                    *a = bone.clamp(*a);
-                }
-                skeleton.pose_from(&self.angles, &mut self.pose);
+                posed_bones(
+                    skeleton,
+                    frame,
+                    self.editing != Some(layer.id),
+                    &mut self.angles,
+                    &mut self.placing,
+                    &mut self.smart[depth],
+                );
+                skeleton.pose_placed(&self.angles, &self.placing, &mut self.pose);
                 skeleton.rest_pose(&mut self.rest);
                 let skins = &mut self.skins[depth];
                 skins.clear();
-                skins.extend(self.pose.iter().zip(&self.rest).map(|(p, r)| *p * r.inverse()));
+                skins.extend(
+                    self.pose
+                        .iter()
+                        .zip(&self.rest)
+                        .zip(&self.placing.stretch)
+                        .map(|((p, r), s)| Skeleton::skin(*p, *r, *s)),
+                );
                 let inner = Rig {
                     world,
                     depth,
@@ -542,6 +572,70 @@ impl Evaluator {
         if let Some(prev) = restore {
             self.scope = prev;
         }
+    }
+}
+
+/// Every bone's angle, move and stretch on `frame` as a frame is drawn: the
+/// keys, then the Smart Bones and controllers (unless `actions_on` is false,
+/// while an action is being edited), then the limits. `smart` is scratch and
+/// comes back with the frame each action plays at.
+pub(crate) fn posed_bones(
+    skeleton: &Skeleton,
+    frame: f32,
+    actions_on: bool,
+    angles: &mut Vec<f32>,
+    placing: &mut Placing,
+    smart: &mut Vec<f32>,
+) {
+    let on = actions_on;
+    skeleton.angles(frame, angles);
+    skeleton.placing(frame, placing);
+    // Smart Bones: each driver, as the timeline poses it,
+    // picks a frame of its action, which turns other bones
+    smart.clear();
+    for act in &skeleton.actions {
+        let f = act
+            .driver
+            .filter(|_| on)
+            .and_then(|d| angles.get(d).copied())
+            .and_then(|a| act.frame_for(a));
+        smart.push(f.unwrap_or(f32::NAN));
+    }
+    // master controllers play regular actions by their values on this frame
+    if on {
+        for controller in &skeleton.controllers {
+            for link in &controller.links {
+                if let Some(act) = skeleton.actions.get(link.action)
+                    && let Some(f) = controller.action_frame(link, act, frame)
+                {
+                    smart[link.action] = f;
+                }
+            }
+        }
+    }
+    for (act, &f) in skeleton.actions.iter().zip(smart.iter()) {
+        if f.is_nan() {
+            continue;
+        }
+        for b in &act.bones {
+            if Some(b.bone) != act.driver
+                && let Some(a) = angles.get_mut(b.bone)
+            {
+                *a += act.bone_offset(b.bone, f);
+                if b.moves() {
+                    let (shift, stretch) = act.bone_motion(b.bone, f);
+                    if let Some(s) = placing.shift.get_mut(b.bone) {
+                        *s += shift;
+                    }
+                    if let Some(s) = placing.stretch.get_mut(b.bone) {
+                        *s = (*s + stretch).clamp(MIN_STRETCH, MAX_STRETCH);
+                    }
+                }
+            }
+        }
+    }
+    for (a, bone) in angles.iter_mut().zip(&skeleton.bones) {
+        *a = bone.clamp(*a);
     }
 }
 
@@ -1298,7 +1392,7 @@ mod tests {
         doc.layers[0].composite.mask = MaskRole::Add;
         doc.layers[2].composite.unmasked = true;
         let (items, scopes) = composed(&doc);
-        assert_eq!(scopes[1].kind, ScopeKind::Mask);
+        assert_eq!(scopes[1].kind, ScopeKind::Mask { full: false });
         assert_eq!(
             scopes[2].kind,
             ScopeKind::Layer {
@@ -1334,6 +1428,23 @@ mod tests {
         assert_eq!(scopes.len(), 1);
         assert_eq!(items.iter().map(|i| i.0).collect::<Vec<_>>(), [b, c]);
         let _ = a;
+    }
+
+    #[test]
+    fn a_reference_layer_is_on_the_canvas_and_not_in_renders() {
+        let (mut doc, [a, b, c]) = three();
+        doc.layers[1].no_render = true;
+        let ids = |ev: &mut Evaluator, doc: &Document| {
+            let mut out = Vec::new();
+            ev.evaluate_into(doc, 1.0, &mut out);
+            out.iter().map(|i| i.layer).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&mut Evaluator::default(), &doc), [a, b, c]);
+        assert_eq!(ids(&mut Evaluator::for_render(), &doc), [a, c]);
+        // a reference used as a mask is no mask in a render
+        doc.layers[0].composite.mask = MaskRole::Add;
+        doc.layers[0].no_render = true;
+        assert_eq!(ids(&mut Evaluator::for_render(), &doc), [c]);
     }
 
     #[test]
@@ -1379,7 +1490,7 @@ mod tests {
         doc.layers[0].composite.mask = MaskRole::Add;
         let (items, scopes) = composed(&doc);
         // scope 1: the mask (a); scope 2: the group, held to it; scope 3: the group as a blended picture inside
-        assert_eq!(scopes[1].kind, ScopeKind::Mask);
+        assert_eq!(scopes[1].kind, ScopeKind::Mask { full: false });
         assert!(matches!(scopes[2].kind, ScopeKind::Layer { mask: Some(1), .. }));
         assert!(matches!(
             scopes[3].kind,
