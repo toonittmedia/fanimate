@@ -21,6 +21,10 @@ Short on time? **Edit › Assist › Auto-Rig Character** builds bones from your
 
 **Manipulate Bones** drags a hand and the arm follows (hold **Alt** to move one bone only). It stops at a pinned bone, or at a bone that others branch from, so the body stays put. To change one bone, use **Transform Bone**: drag it to turn it, its joint to move it, or its tip to stretch it. On frame 0 that changes the rig; on a later frame it animates it. Every pose you make on a frame is saved as a key.
 
+## Hair, tails and cloth
+
+Springs make loose parts swing as the body moves. In the **Bones** panel, pick the **Hair**, **Tail**, **Cloth** or **Ear** preset and bake the motion into keys. If you change the body later, press **Bake Again**.
+
 ## Save time with actions
 
 - **Actions** are poses or moves you can reuse: a blink, a wave, a walk.

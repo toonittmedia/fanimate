@@ -28,3 +28,9 @@ If something can't be carried into the format you chose, Fanimate tells you what
 ## Share the project itself
 
 A Fanimate project is one `.fnm` file. Send it to a friend and they can open it with Fanimate, free.
+
+Using videos? They stay outside the project file. **File › Package Project** puts the project and its videos together in a folder or a zip, ready to send. Fonts you installed are listed, and copied only if you ask.
+
+## Leave a layer out of the video
+
+Right-click a reference layer and choose **Do Not Render**. You still see it while you work, and it stays out of what you export.

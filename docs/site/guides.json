@@ -5,6 +5,7 @@
   { "slug": "animating", "title": "Animating", "summary": "Keys, the timeline, easing and the graph." },
   { "slug": "rigging", "title": "Bones and rigging", "summary": "Give a character bones once, then pose it for the whole film." },
   { "slug": "frame-by-frame", "title": "Frame by frame", "summary": "Draw each frame, with onion skin to guide your hand." },
+  { "slug": "video", "title": "Working with video", "summary": "Animate over footage, or put a character in front of it." },
   { "slug": "lip-sync", "title": "Lip sync", "summary": "Drop in a voice and let the mouth follow." },
   { "slug": "bring-your-files", "title": "Bringing in your files", "summary": "Open Moho and Animate projects, Photoshop files, SVG and sound." },
   { "slug": "sharing", "title": "Sharing your work", "summary": "Export a video, a GIF, frames, or files for the web and games." },

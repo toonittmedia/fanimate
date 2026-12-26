@@ -17,6 +17,8 @@ Some things don't come across exactly, like masks or particles. When that happen
 - **Krita, MyPaint and GIMP:** OpenRaster (`.ora`) files, layers kept.
 - **SVG drawings:** as shapes you can edit and animate.
 - **Sound:** WAV, MP3, Ogg, FLAC, AAC and M4A.
+- **Video:** MP4, MOV, WebM and more. See [Working with video](video).
+- **Numbered pictures:** **File › Import Picture Sequence** puts one on each frame.
 
 ## Share without installing
 
