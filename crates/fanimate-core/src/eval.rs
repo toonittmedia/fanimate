@@ -200,6 +200,15 @@ struct Rig<'a> {
 }
 
 impl Evaluator {
+    /// An evaluator for the browser player: what the canvas shows, without
+    /// the layers marked Do not render.
+    pub fn for_player() -> Self {
+        Self {
+            skip_unrendered: true,
+            ..Self::default()
+        }
+    }
+
     /// An evaluator for renders: it leaves out rough sketches, which are
     /// for the animator.
     pub fn for_render() -> Self {

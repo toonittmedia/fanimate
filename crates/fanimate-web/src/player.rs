@@ -98,10 +98,7 @@ impl Player {
         let palette = theme::apply(&cc.egui_ctx);
         let canvas = cc.wgpu_render_state.as_ref().map(|rs| Canvas {
             renderer: Renderer::new(&rs.device, &rs.queue, wgpu::TextureFormat::Rgba8UnormSrgb, 4),
-            evaluator: Evaluator {
-                skip_unrendered: true,
-                ..Evaluator::default()
-            },
+            evaluator: Evaluator::for_player(),
             tess: Tessellator::new(),
             mesh: Mesh::new(),
             target: None,

@@ -125,6 +125,8 @@ function preflight() {
 function checks() {
   step('Format', 'cargo fmt --all --check');
   step('Clippy', 'cargo clippy --workspace --all-targets -- -D warnings');
+  // the browser player only compiles for the browser, so nothing above sees it
+  step('Web player', 'cargo check -p fanimate-web --target wasm32-unknown-unknown');
   step('Tests', 'cargo test --workspace');
   const py = pythonCommand();
   if (py) {

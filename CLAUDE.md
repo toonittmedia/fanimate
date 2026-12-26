@@ -187,6 +187,7 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo check -p fanimate-core -p fanimate-fnm -p fanimate-editor -p fanimate-render -p fanimate-import --target wasm32-unknown-unknown
+cargo check -p fanimate-web --target wasm32-unknown-unknown   # the browser player builds only here
 
 python brand/scripts/build_brand.py           # regenerate brand assets
 python brand/scripts/build_brand.py --check   # contrast + themes.css check
