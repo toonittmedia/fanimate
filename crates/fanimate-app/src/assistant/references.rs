@@ -33,8 +33,9 @@ pub const LAYERED_EXTENSIONS: [&str; 2] = ["psd", "ora"];
 
 /// The largest layered file that is read.
 const MOST_LAYERED_BYTES: u64 = 256 * 1024 * 1024;
-/// The longest side of the flat picture drawn of one.
-const MOST_LAYERED_SIDE: f32 = 4096.0;
+/// The largest page a layered file is laid out on. The picture drawn of it is
+/// far smaller.
+const MOST_LAYERED_SIDE: f32 = 100_000.0;
 
 /// Whether a file is a Photoshop or OpenRaster file.
 pub fn is_layered(path: &Path) -> bool {
@@ -152,7 +153,8 @@ pub fn drawable(doc: &Document) -> Document {
 /// Read a project to attach.
 pub fn project(path: &Path, folder: &Path) -> Result<Loaded, String> {
     let name = name_of(path);
-    let (doc, _) = fanimate_fnm::load(path).map_err(|e| format!("\"{name}\" could not be opened: {e}"))?;
+    let (doc, _) =
+        fanimate_fnm::load_and_repair(path).map_err(|e| format!("\"{name}\" could not be opened: {e}"))?;
     let gpu = Gpu::headless().map_err(|e| format!("there is no graphics adapter to draw with: {e}"))?;
     let frames = spread(doc.start, doc.end, PROJECT_FRAMES);
     let request = Request {
@@ -315,6 +317,37 @@ mod tests {
         assert_eq!(names, ["\"Arm\"", "\"Body\""]);
         assert_eq!(bounds.1 - bounds.0, Vec2::new(40.0, 30.0));
         assert!(import_layered(&mut editor, "bad.psd", b"8BPSnot really").is_err());
+    }
+
+    #[test]
+    fn a_layered_file_past_4096_pixels_is_shown_whole() {
+        if Gpu::headless().is_err() {
+            return;
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(200, 200, image::Rgba([9, 9, 9, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let xml = br#"<image w="6000" h="400"><stack><layer name="Far" src="data/a.png" x="5800" y="0"/><layer name="Near" src="data/a.png" x="0" y="200"/></stack></image>"#;
+        let ora = fanimate_fnm::zip::write(&[
+            ("mimetype", b"image/openraster".as_slice()),
+            ("stack.xml", xml),
+            ("data/a.png", png.get_ref()),
+        ])
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("fanimate-wide-ora-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("wide.ora"), ora).unwrap();
+        let loaded = layered(&dir.join("wide.ora"), &dir).unwrap();
+        let shot = image::open(&loaded.file.path).unwrap().into_rgba8();
+        std::fs::remove_dir_all(dir).ok();
+        let far = shot.get_pixel(shot.width() - 20, 20).0;
+        assert!(
+            far[3] > 0 && far[0] < 40,
+            "{far:?} of {}x{}",
+            shot.width(),
+            shot.height()
+        );
     }
 
     #[test]

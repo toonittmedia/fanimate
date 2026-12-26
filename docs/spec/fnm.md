@@ -324,7 +324,7 @@ Footage placed on the canvas (version 7; the project requires `video@1`). **The 
 
 | Field | Type | Meaning |
 |---|---|---|
-| `source` | string | Path of the video file, as chosen when it was placed, or a file name alone for a file beside the project (as in a packaged copy). Fanimate also looks for a file of the same name beside the project. A file name alone is never looked for anywhere else; on loading from disk Fanimate turns it into the full path of the file it finds there. A reader never opens a network path without being asked. |
+| `source` | string | Path of the video file, as chosen when it was placed, or a file name alone for a file beside the project (as in a packaged copy). Fanimate also looks for a file of the same name beside the project; on loading, a file there is taken only if its length is the one the fingerprint ends in. A file name alone is never looked for anywhere else; on loading from disk Fanimate turns it into the full path of the file it finds there. A reader never opens a network path without being asked. |
 | `fingerprint` | string | A hash of parts of the file and its size, used to tell that a file found again is the same one and to name the cache. 1 to 64 of `0` to `9`, `a` to `f` and `-` (Fanimate writes 16 hex digits, `-`, then the size in hex). Readers must check the form before using it in a file name. A value that begins `0-` marks a clip an importer placed without reading its file: the size, rate and length are what the other app stated, and Fanimate replaces them, and the fingerprint, when it finds the file. |
 | `width`, `height` | number | Size in document units. The picture spans (0, 0) to (width, height) in the layer's space. Positive. |
 | `pixels` | `[width, height]` | The clip's own size in pixels, after any rotation it asks for. |
@@ -362,6 +362,7 @@ A skeleton. Shapes on vector layers anywhere inside `children` can bind to its b
 | `skeleton.next_bone_id` | integer | Optional (version 7), left out when 0. The next bone id to hand out, above every bone's id. Ids are not reused. |
 | `skeleton.controllers` | array of [master controllers](#master-controllers) | Optional (version 7). At most 256. A project with any requires `controllers@1` |
 | `skeleton.springs` | array of [spring bakes](#spring-bakes) | Optional (version 7), left out when empty. Requires no feature |
+| `skeleton.gestures` | array of [gesture records](#gesture-records) | Optional (version 7, written from 0.7.2), left out when empty. Requires no feature |
 | `children` | array of layers | Drawn first to last |
 
 #### Master controllers
@@ -570,6 +571,19 @@ A baked swing is ordinary angle keys on its bones. `skeleton.springs` only recor
 | `floor` | number | Optional. Canvas y the bones stop at |
 | `colliders` | array of `{"bone": id, "radius": number}` | Optional. Body parts the bones stay out of |
 | `stamp` | integer | Fingerprint of the motion it was made from, below 2^52. A different one means the swing is out of date |
+
+## Gesture records
+
+A talking gesture laid over a movement changes one arm's angle keys. `skeleton.gestures` records what was there, so that a later gesture on those frames starts from the movement again. The keys themselves are ordinary keys, so a reader that ignores the records plays the project the same (and drops them when it saves).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `bone` | integer | The bone's id |
+| `start`, `end` | integer | The frames of the gesture |
+| `before` | array of angle keys | The keys the bone had in the range before. Left out when there were none |
+| `after` | array of angle keys | The keys the gesture left. The record is used only while they are unchanged |
+
+At most 64 records, oldest first. A record that names no bone, or ends before it starts, is dropped on load.
 
 ## Actions
 

@@ -230,17 +230,17 @@ fn read(path: &Path) -> Result<Document> {
 /// that name beside the project. Point the layer at it, so every reader of the
 /// document finds it. A name that is not there stays as it is.
 fn find_footage_beside(doc: &mut Document, project: &Path) {
-    let Some(dir) = project.parent() else {
+    let Some(dir) = folder_holding(project) else {
         return;
     };
     let mut found = Vec::new();
     doc.walk(|l| {
         if let LayerKind::Video(v) = &l.kind
-            && !v.source.contains(['/', '\\'])
+            && is_bare_name(&v.source)
         {
             let file = std::path::absolute(dir.join(&v.source));
             if let Ok(file) = file
-                && file.is_file()
+                && could_be(&file, &v.fingerprint)
             {
                 found.push((l.id, file.display().to_string()));
             }
@@ -251,6 +251,39 @@ fn find_footage_beside(doc: &mut Document, project: &Path) {
             v.source = source;
         }
     }
+}
+
+/// The folder a project is in.
+fn folder_holding(project: &Path) -> Option<PathBuf> {
+    // "." and ".." have to be written out before they have a folder above them
+    let mut full = std::path::absolute(project).ok()?;
+    if full.file_name().is_none() {
+        full = fs::canonicalize(project).ok()?;
+    }
+    full.parent().map(Path::to_path_buf)
+}
+
+/// Whether `file` could be the clip with this fingerprint, which ends in the
+/// file's length. Only the length is checked here; export reads the contents.
+fn could_be(file: &Path, fingerprint: &str) -> bool {
+    let Ok(meta) = fs::metadata(file) else {
+        return false;
+    };
+    let length = fingerprint
+        .split_once('-')
+        .filter(|_| !fanimate_core::video::is_unread(fingerprint))
+        .and_then(|(_, size)| u64::from_str_radix(size, 16).ok());
+    meta.is_file() && length.is_none_or(|length| length == meta.len())
+}
+
+/// A file name alone: no folder, and no drive (`C:clip.mp4` has one).
+fn is_bare_name(source: &str) -> bool {
+    let mut parts = Path::new(source).components();
+    !source.contains(['/', '\\'])
+        && matches!(
+            (parts.next(), parts.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        )
 }
 
 fn read_at(path: &Path) -> Result<Document> {
@@ -704,6 +737,66 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_project_opened_from_inside_itself_looks_beside_it() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(folder_holding(Path::new(".")).as_deref(), here.parent());
+        assert_eq!(
+            folder_holding(Path::new("..")).as_deref(),
+            here.parent().and_then(Path::parent)
+        );
+    }
+
+    #[test]
+    fn footage_beside_a_project_is_only_taken_when_it_can_be_the_clip() {
+        let dir = temp_dir("beside");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("take.mp4"), b"abc").unwrap();
+        fs::write(dir.join("same.mp4"), b"abcd").unwrap();
+        let mut doc = Document::new("film", 320.0, 180.0, 24.0);
+        for (source, print) in [
+            ("take.mp4", "00ff00ff00ff00ff-4"),
+            ("same.mp4", "00ff00ff00ff00ff-4"),
+            ("take.mp4", "0-1f"),
+            ("C:take.mp4", "0-1f"),
+        ] {
+            let clip = fanimate_core::Video {
+                source: source.into(),
+                fingerprint: print.into(),
+                width: 320.0,
+                height: 180.0,
+                pixels: [320, 180],
+                source_fps: 24.0,
+                duration: 1.0,
+                start: 1,
+                trim_in: 0.0,
+                trim_out: 1.0,
+                sound: false,
+                volume: 1.0,
+            };
+            let layer = doc.new_layer("clip", LayerKind::Video(clip));
+            doc.layers.push(layer);
+        }
+        find_footage_beside(&mut doc, &dir.join("film.fnm"));
+        let mut sources = Vec::new();
+        doc.walk(|l| {
+            if let LayerKind::Video(v) = &l.kind {
+                sources.push(v.source.clone());
+            }
+        });
+        fs::remove_dir_all(&dir).ok();
+        let full = |name: &str| std::path::absolute(dir.join(name)).unwrap().display().to_string();
+        assert_eq!(
+            sources,
+            [
+                "take.mp4".to_owned(),
+                full("same.mp4"),
+                full("take.mp4"),
+                "C:take.mp4".to_owned()
+            ]
+        );
     }
 
     #[test]

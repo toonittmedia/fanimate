@@ -1336,6 +1336,7 @@ fn row(
     // key area: click a key to pick it (Shift adds, Ctrl toggles), click
     // empty space to let go; drag a picked key to move all picked keys (Alt
     // copies), drag empty space to pick with a box; right-click for the menu
+    let marked = frames.clone();
     let (key_resp, empty_click) = key_area(
         ui,
         shell,
@@ -1368,26 +1369,29 @@ fn row(
         toggle_expanded(shell, id);
     }
     // after the key area, so the clip takes the drags that start on it
-    super::video_track::show(ui, shell, id, keys.intersect(keys_clip), x_of, frame_at);
+    let clip = super::video_track::show(ui, shell, id, keys.intersect(keys_clip), x_of, frame_at, &marked);
     if let Some(frames) = sound_frames {
         super::video_track::sound(ui, shell, id, keys.intersect(keys_clip), x_of, frames);
     }
-    menus::context_menu(&key_resp, |ui| {
-        frame_heading(ui, &p, "Frame", shell.editor.current_frame());
-        key_clipboard_items(ui, shell);
-        menus::item(ui, shell, Action::AddKey);
-        menus::item(ui, shell, Action::DeleteKey);
-        menus::interpolation_items(ui, shell);
-        if !loop_channels(shell, id).is_empty() || shell.editor.has_selected_keys() {
+    // the row's menu opens over the clip too
+    for response in std::iter::once(&key_resp).chain(&clip) {
+        menus::context_menu(response, |ui| {
+            frame_heading(ui, &p, "Frame", shell.editor.current_frame());
+            key_clipboard_items(ui, shell);
+            menus::item(ui, shell, Action::AddKey);
+            menus::item(ui, shell, Action::DeleteKey);
+            menus::interpolation_items(ui, shell);
+            if !loop_channels(shell, id).is_empty() || shell.editor.has_selected_keys() {
+                ui.separator();
+                let mode = loops.first().map_or(LoopMode::Off, |s| s.mode);
+                menus::loop_menu(ui, shell, mode);
+            }
+            menus::switch_items(ui, shell);
             ui.separator();
-            let mode = loops.first().map_or(LoopMode::Off, |s| s.mode);
-            menus::loop_menu(ui, shell, mode);
-        }
-        menus::switch_items(ui, shell);
-        ui.separator();
-        menus::item(ui, shell, Action::PrevKey);
-        menus::item(ui, shell, Action::NextKey);
-    });
+            menus::item(ui, shell, Action::PrevKey);
+            menus::item(ui, shell, Action::NextKey);
+        });
+    }
 }
 
 /// Copy, Cut, Paste and Delete for the picked keys, at the top of a key menu.

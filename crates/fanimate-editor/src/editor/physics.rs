@@ -294,13 +294,19 @@ mod tests {
         let params = SpringParams::default();
         let written = ed.bake_spring(layer, &ids[1..], params, 1, 48).unwrap();
         assert_eq!(written, 96);
-        assert_eq!(keys_of(&ed, layer, 1), 48);
+        let baked = |ed: &Editor, bone: usize| {
+            let keys = &ed.skeleton(layer).unwrap().bones[bone].angle.keys;
+            keys.iter().filter(|k| k.frame >= 1).count()
+        };
+        assert_eq!(baked(&ed, 1), 48);
+        let rest = ed.skeleton(layer).unwrap().bones[1].angle.sample(0.0);
+        assert_eq!(rest, 0.0, "frame 0 keeps the rest pose");
         assert_eq!(keys_of(&ed, layer, 0), 3, "the root keeps its own keys");
         assert!(ed.dirty);
         ed.run(Action::Undo);
         assert_eq!(keys_of(&ed, layer, 1), before);
         ed.run(Action::Redo);
-        assert_eq!(keys_of(&ed, layer, 2), 48);
+        assert_eq!(baked(&ed, 2), 48);
     }
 
     #[test]

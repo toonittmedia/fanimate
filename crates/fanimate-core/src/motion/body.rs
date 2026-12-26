@@ -8,36 +8,36 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use glam::{Affine2, Vec2};
 
 use super::{
-    Leg, Limb, Motion, MotionFrame, RigParts, arms_stacked, facing_of, is_arm, near, placed, rig_parts,
-    smooth, world_angle,
+    Leg, Limb, Motion, MotionFrame, RigParts, arms_stacked, facing_of, is_arm, near, pick_arm, placed,
+    rig_parts, smooth, world_angle,
 };
 use crate::Frame;
 use crate::bones::Skeleton;
 
 /// The rig as it is placed where a movement starts, with what the maths reads.
-struct Body {
-    skeleton: Skeleton,
-    parts: RigParts,
+pub(super) struct Body {
+    pub(super) skeleton: Skeleton,
+    pub(super) parts: RigParts,
     rest: Vec<Affine2>,
-    legs: Vec<Leg>,
-    base: Vec<f32>,
+    pub(super) legs: Vec<Leg>,
+    pub(super) base: Vec<f32>,
     /// Hip to ankle, or else the longest bone.
-    size: f32,
+    pub(super) size: f32,
     /// +1 when the toes point right.
-    facing: f32,
+    pub(super) facing: f32,
 }
 
 /// How one frame differs from the rest pose.
-struct Pose {
-    angles: Vec<f32>,
+pub(super) struct Pose {
+    pub(super) angles: Vec<f32>,
     /// Each bone's length against the rest pose's.
-    stretch: Vec<f32>,
+    pub(super) stretch: Vec<f32>,
     /// How far the hips are moved, rig space.
-    hips: Vec2,
+    pub(super) hips: Vec2,
 }
 
 impl Body {
-    fn new(skeleton: &Skeleton, frame: Frame) -> Self {
+    pub(super) fn new(skeleton: &Skeleton, frame: Frame) -> Self {
         let skeleton = placed(skeleton, frame);
         let parts = rig_parts(&skeleton);
         let mut rest = Vec::new();
@@ -66,7 +66,7 @@ impl Body {
     }
 
     /// Two legs with some length and hips to carry them.
-    fn legs_for(&self, what: &str) -> Result<(), String> {
+    pub(super) fn legs_for(&self, what: &str) -> Result<(), String> {
         if self.legs.len() < 2 {
             return Err(format!(
                 "{what} needs two legs: name the bones thigh and shin, with L and R (for example \"thigh L\")"
@@ -87,7 +87,7 @@ impl Body {
         Ok(())
     }
 
-    fn pose(&self) -> Pose {
+    pub(super) fn pose(&self) -> Pose {
         Pose {
             angles: self.base.clone(),
             stretch: vec![1.0; self.base.len()],
@@ -96,7 +96,7 @@ impl Body {
     }
 
     /// The skeleton with the hips moved and the bones stretched as in `pose`.
-    fn built(&self, pose: &Pose) -> Skeleton {
+    pub(super) fn built(&self, pose: &Pose) -> Skeleton {
         let mut out = self.skeleton.clone();
         for (i, bone) in out.bones.iter_mut().enumerate() {
             bone.length *= pose.stretch[i];
@@ -115,7 +115,7 @@ impl Body {
     }
 
     /// The legs as built in `pose`.
-    fn legs_of(&self, built: &Skeleton) -> Vec<Leg> {
+    pub(super) fn legs_of(&self, built: &Skeleton) -> Vec<Leg> {
         self.parts
             .legs
             .iter()
@@ -124,7 +124,7 @@ impl Body {
     }
 
     /// Bend each leg to put its ankle and foot where `targets` say.
-    fn plant(&self, pose: &mut Pose, targets: &[(Vec2, f32)]) {
+    pub(super) fn plant(&self, pose: &mut Pose, targets: &[(Vec2, f32)]) {
         let built = self.built(pose);
         let legs = self.legs_of(&built);
         let facing = self.facing;
@@ -151,7 +151,7 @@ impl Body {
 
     /// Keep the ankles where they are at rest without bending the knees: the
     /// whole leg turns and grows or shrinks a little with the hips.
-    fn stand(&self, pose: &mut Pose) {
+    pub(super) fn stand(&self, pose: &mut Pose) {
         for leg in &self.legs {
             let Limb {
                 upper, lower, end, ..
@@ -178,7 +178,7 @@ impl Body {
     }
 
     /// How far the hips must come down for both ankles to be within reach.
-    fn need(&self, pose: &Pose, targets: &[(Vec2, f32)]) -> f32 {
+    pub(super) fn need(&self, pose: &Pose, targets: &[(Vec2, f32)]) -> f32 {
         let built = self.built(pose);
         let mut poses = Vec::new();
         built.pose_from(&pose.angles, &mut poses);
@@ -237,11 +237,12 @@ impl Body {
             frames,
             notes: Vec::new(),
             settled: None,
+            swap: None,
         }
     }
 
     /// The body's bones: hips, spine, head, limbs and cloth.
-    fn all(&self) -> Vec<usize> {
+    pub(super) fn all(&self) -> Vec<usize> {
         let p = &self.parts;
         let mut out: Vec<usize> = p.hips.iter().chain(&p.spine).chain(&p.head).copied().collect();
         for limb in p.legs.iter().chain(&p.arms) {
@@ -265,7 +266,7 @@ impl Body {
 }
 
 /// The value of a track of (frame, value) poses at `t`, easing between them.
-fn track(keys: &[(f32, f32)], t: f32) -> f32 {
+pub(super) fn track(keys: &[(f32, f32)], t: f32) -> f32 {
     let Some(&(first, start)) = keys.first() else {
         return 0.0;
     };
@@ -819,8 +820,8 @@ pub fn idle(skeleton: &Skeleton, first: Frame, last: Frame, breath: f32) -> Resu
 pub fn talk(skeleton: &Skeleton, first: Frame, beats: u32, right: bool, rate: f32) -> Result<Motion, String> {
     let body = Body::new(skeleton, first);
     let parts = &body.parts;
-    let across = |a: &Limb| body.rest[a.upper].translation.x * if right { 1.0 } else { -1.0 };
-    let Some(&arm) = parts.arms.iter().max_by(|a, b| across(a).total_cmp(&across(b))) else {
+    let across = |a: &Limb| body.rest[a.upper].translation.x;
+    let Some(arm) = pick_arm(&body.rest, &body.skeleton, &parts.arms, &across, right) else {
         return Err(
             "a talking gesture needs an arm: name the bones arm and forearm (for example \"arm L\" and \"forearm L\")"
                 .into(),

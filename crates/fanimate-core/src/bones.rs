@@ -178,6 +178,28 @@ pub struct Skeleton {
     /// reader that knows nothing of this plays them the same.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub springs: Vec<crate::physics::SpringBake>,
+    /// What talking gestures laid over a movement replaced, so that the next
+    /// gesture there starts from the movement again. The keys are ordinary
+    /// keys, so a reader that knows nothing of this plays them the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gestures: Vec<GestureRecord>,
+}
+
+/// The most gesture records a skeleton keeps; the oldest go first.
+pub const MAX_GESTURE_RECORDS: usize = 64;
+
+/// The angle keys of one arm bone on the frames of a gesture, before it was
+/// laid over them and after.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GestureRecord {
+    /// The bone's id.
+    pub bone: u32,
+    pub start: Frame,
+    pub end: Frame,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<crate::anim::Key<f32>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<crate::anim::Key<f32>>,
 }
 
 impl Skeleton {
@@ -265,6 +287,7 @@ impl Skeleton {
         let mut rest = Vec::new();
         self.rest_pose(&mut rest);
         let gone = self.bones[index].clone();
+        let mut turned = Vec::new();
         for (i, bone) in self.bones.iter_mut().enumerate() {
             if bone.parent == Some(index) {
                 // the child's rest transform, re-expressed under the new parent
@@ -290,9 +313,20 @@ impl Skeleton {
                 if let Some(l) = &mut bone.limits {
                     *l = [l[0] + shift, l[1] + shift];
                 }
+                turned.push((bone.id, shift));
             }
         }
         self.bones.remove(index);
+        for (id, by) in turned {
+            self.turn_remembered(id, by);
+        }
+        // nothing remembers a bone that is gone
+        for record in &mut self.springs {
+            record.bones.retain(|b| b.bone != gone.id);
+            record.colliders.retain(|c| c.bone != gone.id);
+        }
+        self.springs.retain(|r| !r.bones.is_empty());
+        self.gestures.retain(|r| r.bone != gone.id);
         let map: Vec<Option<usize>> = (0..n)
             .map(|i| match i.cmp(&index) {
                 std::cmp::Ordering::Less => Some(i),
@@ -305,6 +339,19 @@ impl Skeleton {
         }
         self.actions.retain_mut(|a| a.renumber(&map));
         map
+    }
+
+    /// Turn the angle keys remembered for the bone `id` (from before a baked
+    /// swing, and around a talking gesture) by as much as its own keys were
+    /// turned when it got another parent.
+    pub fn turn_remembered(&mut self, id: u32, by: f32) {
+        let baked = self.springs.iter_mut().flat_map(|r| &mut r.bones);
+        let springs = baked.filter(|b| b.bone == id).flat_map(|b| &mut b.source);
+        let around = self.gestures.iter_mut().filter(|r| r.bone == id);
+        let gestures = around.flat_map(|r| r.before.iter_mut().chain(&mut r.after));
+        for key in springs.chain(gestures) {
+            key.value += by;
+        }
     }
 
     /// Every bone's angle at `frame`, limits applied.

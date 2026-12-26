@@ -311,6 +311,21 @@ fn depth_of(name: &str) -> Option<Side> {
     })
 }
 
+/// A name without the words that say which side it is on.
+fn part_of(name: &str) -> Vec<String> {
+    words(name)
+        .iter()
+        .filter(|w| {
+            !matches!(
+                w.as_str(),
+                "l" | "r" | "a" | "b" | "near" | "far" | "front" | "back"
+            )
+        })
+        .map(|w| w.replace("left", "").replace("right", ""))
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
 /// Whether the layers are a character seen from the side: a limb is named near
 /// or far, or every pair of left and right limbs is stacked.
 fn view_of(pieces: &[Piece], roles: &[Option<Role>], body: Bounds) -> View {
@@ -330,10 +345,13 @@ fn view_of(pieces: &[Piece], roles: &[Option<Role>], body: Bounds) -> View {
             let (p, q) = (&pieces[a], &pieces[b]);
             let sides = |i: usize| (side_of(&pieces[i].name), depth_of(&pieces[i].name));
             // two of a pair: named for different sides, or named the same
-            let pair = match (sides(a), sides(b)) {
-                ((None, None), (None, None)) => words(&p.name) == words(&q.name),
-                (x, y) => x != y,
-            };
+            // the same part of the limb: a shin and the other foot stand apart
+            // on a character seen from the side too
+            let pair = part_of(&p.name) == part_of(&q.name)
+                && match (sides(a), sides(b)) {
+                    ((None, None), (None, None)) => true,
+                    (x, y) => x != y,
+                };
             if !pair {
                 continue;
             }
@@ -476,7 +494,10 @@ pub fn plan_as(pieces: &[Piece], view: Option<View>) -> Result<RigPlan, String> 
                 length: length.max(1.0),
             });
             let lower_bone = second.map(|l| {
-                let (o, _, len) = along(l, body_x);
+                let (o, own, len) = along(l, body_x);
+                // a clearly long piece says which way it points itself
+                let size = l.size();
+                let long = size.max_element() > size.min_element() * 1.3;
                 let index = bones.len();
                 bones.push(PlannedBone {
                     name: format!(
@@ -486,7 +507,7 @@ pub fn plan_as(pieces: &[Piece], view: Option<View>) -> Result<RigPlan, String> 
                     ),
                     parent: Some(at),
                     origin: o,
-                    angle,
+                    angle: if long { own } else { angle },
                     length: len.max(1.0),
                 });
                 index
@@ -665,5 +686,33 @@ mod tests {
         assert_eq!(plan.bones.len(), 2);
         assert_eq!(plan.bones[1].name, "shin R");
         assert_eq!(plan.binding, vec![Some(0), Some(1)]);
+    }
+
+    #[test]
+    fn shins_and_toes_apart_do_not_hide_a_side_view() {
+        let mut pieces = vec![piece("torso", 40.0, 40.0, 100.0, 140.0)];
+        for side in ["L", "R"] {
+            pieces.push(piece(&format!("thigh {side}"), 60.0, 140.0, 80.0, 200.0));
+            pieces.push(piece(&format!("shin {side}"), 60.0, 200.0, 80.0, 260.0));
+            pieces.push(piece(&format!("toe {side}"), 90.0, 260.0, 110.0, 270.0));
+        }
+        let plan = plan(&pieces).unwrap();
+        assert!(plan.bones.iter().any(|b| b.name == "hips"), "read as front on");
+    }
+
+    #[test]
+    fn a_forearm_hanging_from_an_arm_held_out_points_down() {
+        let pieces = vec![
+            piece("torso", 40.0, 40.0, 100.0, 140.0),
+            piece("upper arm R", 100.0, 50.0, 180.0, 70.0),
+            piece("forearm R", 165.0, 65.0, 185.0, 145.0),
+        ];
+        let plan = plan(&pieces).unwrap();
+        let lower = plan.bones.iter().find(|b| b.name.starts_with("forearm")).unwrap();
+        assert!(
+            (lower.angle - std::f32::consts::FRAC_PI_2).abs() < 0.01,
+            "{}",
+            lower.angle
+        );
     }
 }

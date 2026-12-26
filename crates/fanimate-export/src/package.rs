@@ -18,8 +18,8 @@ use fanimate_core::{Document, LayerId, LayerKind};
 
 use crate::video::{fingerprint, locate};
 
-/// The most a zip can hold here, with room for its headers and the project.
-const ZIP_LIMIT: u64 = u32::MAX as u64 - 64 * 1024 * 1024;
+/// The most the files of a zip can add up to, with room for its headers.
+const ZIP_LIMIT: u64 = u32::MAX as u64 - 1024 * 1024;
 
 /// One video file the project uses.
 #[derive(Clone, Debug)]
@@ -162,7 +162,7 @@ pub enum PackageError {
     Exists(String),
     #[error("{0} is part of the project being packaged. Choose another name")]
     OwnFile(String),
-    #[error("the videos are too large for a zip file (over 4 GB). Save a folder instead")]
+    #[error("the package is too large for a zip file (over 4 GB). Save a folder instead")]
     TooLargeForZip,
     #[error("cancelled")]
     Cancelled,
@@ -221,6 +221,18 @@ pub fn write(
     options: Options,
     progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<Done, PackageError> {
+    write_within(doc, project, plan, dest, options, progress, ZIP_LIMIT)
+}
+
+fn write_within(
+    doc: &Document,
+    project: Option<&Path>,
+    plan: &Plan,
+    dest: &Path,
+    options: Options,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+    zip_limit: u64,
+) -> Result<Done, PackageError> {
     let left_out: Vec<String> = plan.missing().map(|v| v.name.clone()).collect();
     if !left_out.is_empty() && !options.without_missing {
         return Err(PackageError::Missing(left_out));
@@ -236,7 +248,7 @@ pub fn write(
         }
     }
     let total = plan.bytes();
-    if options.zip && total > ZIP_LIMIT {
+    if options.zip && total > zip_limit {
         return Err(PackageError::TooLargeForZip);
     }
     if !progress(0, total) {
@@ -250,6 +262,10 @@ pub fn write(
     let copy = packaged_document(doc, plan);
     let thumbnail = project.and_then(fanimate_fnm::read_thumbnail);
     fanimate_fnm::save_with_thumbnail(&copy, folder.0.join(&file_name), thumbnail.as_deref())?;
+    // saving a large project takes a while, and Cancel may have been pressed
+    if !progress(0, total) {
+        return Err(PackageError::Cancelled);
+    }
 
     let font_files = if options.fonts {
         font_files(plan)
@@ -268,10 +284,16 @@ pub fn write(
     let mut done = 0u64;
 
     if options.zip {
+        // the project and the fonts count too; a picture sequence is large
+        let project_bytes = fs::metadata(folder.0.join(&file_name))?.len();
+        let font_bytes: u64 = font_files.iter().map(|(_, data)| data.len() as u64).sum();
+        if total.saturating_add(project_bytes).saturating_add(font_bytes) > zip_limit {
+            return Err(PackageError::TooLargeForZip);
+        }
         let part = Unfinished(beside(dest, "part"));
-        let top = dest
-            .file_stem()
-            .map_or_else(|| plan.name.clone(), |s| s.to_string_lossy().into_owned());
+        // the folder inside the zip must unpack on every system
+        let stem = dest.file_stem().map(|s| s.to_string_lossy().into_owned());
+        let top = safe_name(&stem.unwrap_or_default(), &plan.name);
         let mut zip = fanimate_fnm::zip::Stream::new(
             fs::File::create_new(&part.0)?,
             &fanimate_core::provenance::today(),
@@ -280,8 +302,9 @@ pub fn write(
         zip.add(
             &format!("{top}/{file_name}"),
             &mut project_file.as_slice(),
-            &mut |_| true,
-        )?;
+            &mut |_| progress(done, total),
+        )
+        .map_err(|e| stopped(e, &file_name))?;
         for (video, source) in videos {
             let from = fs::File::open(source).map_err(|e| PackageError::Copy(video.name.clone(), e))?;
             zip.add(&format!("{top}/{}", video.name), &mut { from }, &mut |n| {
@@ -293,13 +316,18 @@ pub fn write(
         }
         for (name, data) in &font_files {
             zip.add(&format!("{top}/fonts/{name}"), &mut data.as_slice(), &mut |_| {
-                true
-            })?;
+                progress(done, total)
+            })
+            .map_err(|e| stopped(e, name))?;
         }
         if let Some(note) = &note {
             zip.add(&format!("{top}/fonts.txt"), &mut note.as_bytes(), &mut |_| true)?;
         }
         zip.finish()?.sync_all()?;
+        // checked again: something may have appeared while the videos copied
+        if !options.replace && dest.exists() {
+            return Err(PackageError::Exists(shown));
+        }
         fs::rename(&part.0, dest)?;
     } else {
         for (video, source) in videos {
@@ -346,23 +374,36 @@ fn stopped(e: std::io::Error, name: &str) -> PackageError {
 /// Copy `from` to the new file `to` in pieces, so it can be followed and
 /// stopped, and check that what arrived is what was there.
 fn copy_file(from: &Path, to: &Path, step: &mut dyn FnMut(u64) -> bool) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind};
+    use std::io::Error;
     let mut source = fs::File::open(from)?;
     let mut target = fs::File::create_new(to)?;
+    pour(&mut source, &mut target, step)?;
+    target.sync_all()?;
+    if fingerprint(to)? != fingerprint(from)? {
+        return Err(Error::other("the copy does not match the original"));
+    }
+    Ok(())
+}
+
+fn pour(
+    source: &mut impl Read,
+    target: &mut impl Write,
+    step: &mut dyn FnMut(u64) -> bool,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
     let mut buf = vec![0u8; 1 << 18];
     loop {
-        let n = source.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
+        let n = match source.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            // a signal, not the user
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         target.write_all(&buf[..n])?;
         if !step(n as u64) {
             return Err(Error::new(ErrorKind::Interrupted, "cancelled"));
         }
-    }
-    target.sync_all()?;
-    if fingerprint(to)? != fingerprint(from)? {
-        return Err(Error::other("the copy does not match the original"));
     }
     Ok(())
 }
@@ -384,22 +425,39 @@ fn packaged_document(doc: &Document, plan: &Plan) -> Document {
 /// The files of the installed fonts: the regular face and, where it is another
 /// file, the bold one.
 fn font_files(plan: &Plan) -> Vec<(String, Vec<u8>)> {
+    font_files_from(plan, |family, weight| {
+        fanimate_text::fonts::find_weighted(family, weight).map(|f| f.data)
+    })
+}
+
+fn font_files_from<'a>(plan: &Plan, find: impl Fn(&str, f32) -> Option<&'a [u8]>) -> Vec<(String, Vec<u8>)> {
     let mut out: Vec<(String, Vec<u8>)> = Vec::new();
     for font in plan.fonts.iter().filter(|f| f.installed) {
         for (weight, tag) in [(400.0, ""), (700.0, " Bold")] {
-            let Some(face) = fanimate_text::fonts::find_weighted(&font.family, weight) else {
+            let Some(data) = find(&font.family, weight) else {
                 continue;
             };
-            if out.iter().any(|(_, data)| data == face.data) {
+            if out.iter().any(|(_, other)| other == data) {
                 continue;
             }
-            let ext = match face.data.get(..4) {
+            let ext = match data.get(..4) {
                 Some(b"ttcf") => "ttc",
                 Some(b"OTTO") => "otf",
                 _ => "ttf",
             };
-            let name = safe_name(&format!("{}{tag}.{ext}", font.family), "font.ttf");
-            out.push((name, face.data.to_vec()));
+            let wanted = safe_name(&format!("{}{tag}.{ext}", font.family), "font.ttf");
+            // two families can come to the same file name
+            let (stem, ext) = split_extension(&wanted);
+            let mut name = wanted.clone();
+            let mut n = 2;
+            while out
+                .iter()
+                .any(|(taken, _)| taken.to_lowercase() == name.to_lowercase())
+            {
+                name = format!("{stem} ({n}){ext}");
+                n += 1;
+            }
+            out.push((name, data.to_vec()));
         }
     }
     out
@@ -650,6 +708,117 @@ mod tests {
             true
         });
         assert!(matches!(folder, Err(PackageError::Exists(_))));
+    }
+
+    #[test]
+    fn the_folder_in_a_zip_has_a_name_every_system_takes() {
+        let s = Scratch::new("top");
+        let doc = project(&s);
+        let plan = Plan::new(&doc, None);
+        let dest = s.0.join("Scene 1 .zip");
+        write(
+            &doc,
+            None,
+            &plan,
+            &dest,
+            Options { zip: true, ..GO },
+            &mut |_, _| true,
+        )
+        .unwrap();
+        let bytes = fs::read(&dest).unwrap();
+        let archive = fanimate_fnm::zip::Archive::read(&bytes).unwrap();
+        assert!(
+            archive.names().all(|n| n.starts_with("Scene 1/")),
+            "{:?}",
+            archive.names().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_zip_that_appears_while_packaging_is_not_replaced() {
+        let s = Scratch::new("appears");
+        let doc = project(&s);
+        let plan = Plan::new(&doc, None);
+        let dest = s.0.join("film.zip");
+        let zip = Options { zip: true, ..GO };
+        let kept = write(&doc, None, &plan, &dest, zip, &mut |done, _| {
+            if done > 0 {
+                fs::write(&dest, b"theirs").unwrap();
+            }
+            true
+        });
+        assert!(matches!(kept, Err(PackageError::Exists(_))), "{kept:?}");
+        assert_eq!(fs::read(&dest).unwrap(), b"theirs");
+        assert_eq!(s.names("."), ["film.zip", "mine"]);
+    }
+
+    #[test]
+    fn cancel_is_heard_when_there_is_no_video_to_copy() {
+        let s = Scratch::new("cancel-project");
+        let doc = Document::new("film", 320.0, 180.0, 24.0);
+        let plan = Plan::new(&doc, None);
+        for zip in [false, true] {
+            let mut calls = 0;
+            let options = Options { zip, ..GO };
+            let stopped = write(&doc, None, &plan, &s.0.join("out"), options, &mut |_, _| {
+                calls += 1;
+                calls == 1
+            });
+            assert!(matches!(stopped, Err(PackageError::Cancelled)), "{stopped:?}");
+            assert!(s.names(".").is_empty());
+        }
+    }
+
+    #[test]
+    fn the_project_counts_towards_the_size_of_a_zip() {
+        let s = Scratch::new("limit");
+        let doc = project(&s);
+        let plan = Plan::new(&doc, None);
+        let zip = Options { zip: true, ..GO };
+        let dest = s.0.join("out.zip");
+        let big = write_within(&doc, None, &plan, &dest, zip, &mut |_, _| true, plan.bytes() + 10);
+        assert!(matches!(big, Err(PackageError::TooLargeForZip)), "{big:?}");
+        assert_eq!(s.names("."), ["mine"]);
+    }
+
+    #[test]
+    fn an_interrupted_read_is_tried_again() {
+        struct Once(bool, &'static [u8]);
+        impl Read for Once {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                self.1.read(buf)
+            }
+        }
+        let mut out = Vec::new();
+        pour(&mut Once(true, b"footage"), &mut out, &mut |_| true).unwrap();
+        assert_eq!(out, b"footage");
+    }
+
+    #[test]
+    fn two_font_files_never_share_a_name() {
+        let long = "F".repeat(120);
+        let plan = Plan {
+            name: "film".into(),
+            videos: Vec::new(),
+            fonts: ["Foo", "Foo Bold", long.as_str()]
+                .map(|family| Font {
+                    family: family.to_owned(),
+                    installed: true,
+                })
+                .to_vec(),
+        };
+        let files = font_files_from(&plan, |family, weight| match (family, weight > 500.0) {
+            ("Foo", false) => Some(b"one".as_slice()),
+            ("Foo", true) => Some(b"two".as_slice()),
+            ("Foo Bold", _) => Some(b"three".as_slice()),
+            (_, false) => Some(b"four".as_slice()),
+            (_, true) => Some(b"five".as_slice()),
+        });
+        let names: BTreeSet<String> = files.iter().map(|(n, _)| n.to_lowercase()).collect();
+        assert_eq!((files.len(), names.len()), (5, 5), "{names:?}");
     }
 
     #[test]

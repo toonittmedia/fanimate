@@ -16,7 +16,9 @@ use crate::autorig::{Role, classify, side_of};
 use crate::bones::Skeleton;
 
 mod body;
+mod join;
 pub use body::{RunOptions, idle, jump, run, talk};
+pub use join::{Entry, Join, body_bones, can_join, join};
 
 /// A limb: the upper bone, the bone beyond its joint, and what hangs off the end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +150,25 @@ fn arms_stacked(rest: &[Affine2], skeleton: &Skeleton, arms: &[Limb]) -> bool {
     }
 }
 
+/// The arm on the right of the screen (the other when `right` is false).
+/// Arms that hang from about one place, as seen from the side, are told apart
+/// by name instead: the near one (first) for `right`, the far one otherwise.
+fn pick_arm(
+    rest: &[Affine2],
+    skeleton: &Skeleton,
+    arms: &[Limb],
+    across: &dyn Fn(&Limb) -> f32,
+    right: bool,
+) -> Option<Limb> {
+    if arms_stacked(rest, skeleton, arms) {
+        return arms.get(usize::from(!right)).copied();
+    }
+    let way = if right { 1.0 } else { -1.0 };
+    arms.iter()
+        .copied()
+        .max_by(|a, b| (way * across(a)).total_cmp(&(way * across(b))))
+}
+
 /// +1 when the toes point right, or there are no feet to say.
 fn facing_of(rest: &[Affine2], legs: &[Limb]) -> f32 {
     match legs.first().and_then(|l| l.end) {
@@ -174,6 +195,9 @@ pub struct Motion {
     pub notes: Vec<String>,
     /// The frame from which a walk stands still, when it comes to a stop.
     pub settled: Option<Frame>,
+    /// Where the standing drawing is best brought back, when the movement
+    /// has a place made for it.
+    pub swap: Option<Frame>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -453,6 +477,22 @@ fn placed(skeleton: &Skeleton, frame: Frame) -> Skeleton {
     out
 }
 
+/// Whether bones are stretched or moved differently after `first` than on it.
+pub fn reshaped(skeleton: &Skeleton, first: Frame) -> bool {
+    let at = first as f32;
+    skeleton.bones.iter().any(|b| {
+        let (shift, stretch) = (b.shift_at(at), b.stretch_at(at));
+        b.shift
+            .keys
+            .iter()
+            .any(|k| k.frame > first && b.shift_at(k.frame as f32).distance(shift) > 0.5)
+            || b.stretch
+                .keys
+                .iter()
+                .any(|k| k.frame > first && (b.stretch_at(k.frame as f32) - stretch).abs() > 0.005)
+    })
+}
+
 /// A walk from `first` to `last`, the way the feet point. Bones that are moved
 /// or stretched are walked as they are on each frame, over the ground they
 /// stand on at the start.
@@ -594,15 +634,15 @@ pub fn walk(skeleton: &Skeleton, options: WalkOptions) -> Result<Motion, String>
     }
 
     let pace = stride / cycle as f32;
-    let stop = (!options.in_place).then(|| {
-        Stop::new(
-            &legs,
-            (options.last - options.first).max(1) as u32,
-            cycle,
-            stride,
-            facing,
-        )
-    });
+    // the frames after the stop in which the weight settles
+    let total = (options.last - options.first).max(1) as u32;
+    // a dip writes stretches and moves of its own, so bones animated that way are left be
+    let settle = if total >= 2 * cycle && !reshaped(given, options.first) {
+        (cycle / 3).clamp(6, 10)
+    } else {
+        0
+    };
+    let stop = (!options.in_place).then(|| Stop::new(&legs, total - settle, cycle, stride, facing));
     for frame in options.first..=options.last {
         let since = (frame - options.first) as u32;
         // how far into the stop, 0 while still walking
@@ -649,8 +689,8 @@ pub fn walk(skeleton: &Skeleton, options: WalkOptions) -> Result<Motion, String>
                 *angle += (near(rest, *angle) - *angle) * ease;
             }
             down = sink[s.start as usize % samples] * (1.0 - ease);
-            skeleton.pose_from(&angles, &mut poses);
-            for (leg, (ankle, _)) in legs.iter().zip(&targets) {
+            built.pose_from(&angles, &mut poses);
+            for (leg, (ankle, _)) in legs_now.iter().zip(&targets) {
                 let hip = poses[leg.limb.upper].translation;
                 let reach = 0.9995 * leg.length();
                 let dx = (ankle.x - hip.x).abs().min(reach);
@@ -680,16 +720,22 @@ pub fn walk(skeleton: &Skeleton, options: WalkOptions) -> Result<Motion, String>
             }
         }
         let across = if options.in_place { 0.0 } else { facing * travelled };
+        // on the spot the hips carry the bounce, so the rig's place stays the artist's
+        let by_hips = options.in_place && parts.hips.is_some();
         motion.frames.push(MotionFrame {
             frame,
             angles: moving.iter().map(|&b| angles[b]).collect(),
             stretch: Vec::new(),
-            shift: Vec2::ZERO,
-            offset: Vec2::new(across, down),
+            shift: Vec2::new(0.0, if by_hips { down } else { 0.0 }),
+            offset: Vec2::new(across, if by_hips { 0.0 } else { down }),
         });
     }
     motion.settled = stop.map(|s| options.first + (s.start + s.frames) as Frame);
     motion.bones = moving;
+    motion.hips = parts.hips.filter(|_| options.in_place);
+    if settle > 0 {
+        join::dip(given, &mut motion, settle);
+    }
     Ok(motion)
 }
 
@@ -715,14 +761,7 @@ pub fn wave(
     let mut rest = Vec::new();
     skeleton.rest_pose(&mut rest);
     let across = |a: &Limb| rest[a.upper].translation.x;
-    let arm = *parts
-        .arms
-        .iter()
-        .max_by(|a, b| {
-            let way = if right { 1.0 } else { -1.0 };
-            (way * across(a)).total_cmp(&(way * across(b)))
-        })
-        .ok_or("a wave needs an arm")?;
+    let arm = pick_arm(&rest, skeleton, &parts.arms, &across, right).ok_or("a wave needs an arm")?;
     // which way is away from the body
     let middle = parts
         .spine
@@ -795,6 +834,7 @@ pub fn wave(
         frames,
         notes: Vec::new(),
         settled: None,
+        swap: None,
         stretched: Vec::new(),
         hips: None,
         lead: Vec::new(),
@@ -1032,14 +1072,14 @@ mod tests {
     fn a_wave_starts_from_the_rig_as_it_is_placed() {
         let mut s = figure();
         let arm = s.bones.iter().position(|b| b.name == "arm L").unwrap();
-        // moved to the other side of the body, so it is the arm on the right
+        // moved to the far side of the body, so it is no longer the arm on the right
         s.bones[arm]
             .shift
-            .set_key(1, Vec2::new(0.0, 200.0), Interpolation::Linear);
+            .set_key(1, Vec2::new(0.0, -200.0), Interpolation::Linear);
         let still = wave(&figure(), 1, 1, true, 1.0).unwrap();
         let moved = wave(&s, 1, 1, true, 1.0).unwrap();
-        assert_ne!(still.bones[0], moved.bones[0]);
-        assert_eq!(moved.bones[0], arm);
+        assert_eq!(still.bones[0], arm);
+        assert_ne!(moved.bones[0], arm);
     }
 
     #[test]
@@ -1069,5 +1109,46 @@ mod tests {
         let first = pose(&m.frames[0]).1;
         let last = pose(m.frames.last().unwrap()).1;
         assert!(first.distance(last) < 0.1);
+    }
+
+    #[test]
+    fn stacked_arms_give_the_near_one_unless_the_other_is_asked_for() {
+        let s = figure();
+        let named = |m: &Motion| s.bones[m.bones[0]].name.clone();
+        assert_eq!(named(&wave(&s, 1, 1, true, 1.0).unwrap()), "arm L");
+        assert_eq!(named(&wave(&s, 1, 1, false, 1.0).unwrap()), "arm R");
+        let lead = |right| s.bones[talk(&s, 1, 1, right, 1.0).unwrap().lead[0]].name.clone();
+        assert_eq!(lead(true), "arm L");
+        assert_eq!(lead(false), "arm R");
+    }
+
+    #[test]
+    fn a_walk_stops_on_the_ground_after_the_rig_has_moved() {
+        let mut s = figure();
+        let hips = s.bones.iter().position(|b| b.name == "hips").unwrap();
+        s.bones[hips].shift.set_key(1, Vec2::ZERO, Interpolation::Linear);
+        s.bones[hips]
+            .shift
+            .set_key(48, Vec2::new(0.0, -40.0), Interpolation::Linear);
+        let m = walk(&s, options(72)).unwrap();
+        let toes = ["toe L", "toe R"].map(|n| s.bones.iter().position(|b| b.name == n).unwrap());
+        let lowest: Vec<f32> = m
+            .frames
+            .iter()
+            .map(|f| {
+                let mut angles: Vec<f32> = s.bones.iter().map(|b| b.angle.base).collect();
+                for (&b, &a) in m.bones.iter().zip(&f.angles) {
+                    angles[b] = a;
+                }
+                let mut poses = Vec::new();
+                s.pose_from_at(&angles, f.frame as f32, &mut poses);
+                toes.map(|t| poses[t].translation.y + f.offset.y)
+                    .into_iter()
+                    .fold(f32::MIN, f32::max)
+            })
+            .collect();
+        for (f, y) in lowest.iter().enumerate() {
+            assert!((y - lowest[0]).abs() < 2.0, "no foot on the ground on {f}: {y}");
+        }
     }
 }

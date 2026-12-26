@@ -5,20 +5,38 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use eframe::egui;
-use fanimate_editor::{MAX_SEQUENCE_BYTES, MAX_SEQUENCE_PICTURES, SequencePicture, StatusKind, numbered};
+use fanimate_editor::{
+    MAX_SEQUENCE_BYTES, MAX_SEQUENCE_PICTURES, SequencePicture, StatusKind, Tabs, numbered,
+};
 
 use crate::app::Shell;
 
 const EXTENSIONS: [&str; 3] = ["png", "jpg", "jpeg"];
 
-/// A sequence being read, for the project it was chosen in.
+/// A sequence being read, for the tab it was chosen in.
 pub struct Reading {
-    project: (String, Option<PathBuf>),
+    project: u64,
     done: Receiver<Result<Vec<SequencePicture>, String>>,
 }
 
-fn project(shell: &Shell) -> (String, Option<PathBuf>) {
-    (shell.editor.doc.name.clone(), shell.editor.path.clone())
+/// What to do with the pictures chosen in the tab `project`.
+#[derive(Debug, PartialEq, Eq)]
+enum Turn {
+    Add,
+    /// Another tab or Home is in front, or it plays.
+    Wait,
+    /// The tab was closed.
+    LetGo,
+}
+
+fn turn<S>(project: u64, docs: &Tabs<S>, playing: bool) -> Turn {
+    if !docs.contains_id(project) {
+        Turn::LetGo
+    } else if docs.home_front() || docs.active_id() != Some(project) || playing {
+        Turn::Wait
+    } else {
+        Turn::Add
+    }
 }
 
 fn is_picture(path: &Path) -> bool {
@@ -98,6 +116,9 @@ pub fn dialog(ctx: &egui::Context, shell: &mut Shell) {
     if shell.editor.editing_blocked() || shell.sequence.is_some() {
         return;
     }
+    let Some(project) = shell.docs.active_id() else {
+        return;
+    };
     let Some(chosen) = rfd::FileDialog::new()
         .set_title("Choose the first picture of the sequence, or several pictures")
         .add_filter("PNG and JPEG pictures", &EXTENSIONS)
@@ -111,10 +132,7 @@ pub fn dialog(ctx: &egui::Context, shell: &mut Shell) {
         let _ = tx.send(read(chosen));
         ctx.request_repaint();
     });
-    shell.sequence = Some(Reading {
-        project: project(shell),
-        done,
-    });
+    shell.sequence = Some(Reading { project, done });
     shell.editor.set_status(StatusKind::Info, "Reading the pictures…");
 }
 
@@ -122,10 +140,14 @@ pub fn poll(shell: &mut Shell) {
     let Some(reading) = &shell.sequence else {
         return;
     };
-    // the pictures belong to the project they were chosen in; while another
-    // is in front, or it plays, they wait
-    if reading.project != project(shell) || shell.editor.playing {
-        return;
+    // the pictures belong to the tab they were chosen in, however it is saved
+    match turn(reading.project, &shell.docs, shell.editor.playing) {
+        Turn::Add => {}
+        Turn::Wait => return,
+        Turn::LetGo => {
+            shell.sequence = None;
+            return;
+        }
     }
     let result = match reading.done.try_recv() {
         Ok(result) => result,
@@ -143,6 +165,28 @@ pub fn poll(shell: &mut Shell) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fanimate_editor::TabInfo;
+
+    #[test]
+    fn pictures_go_to_their_own_tab_or_nowhere() {
+        let info = TabInfo::default;
+        let mut docs: Tabs<()> = Tabs::new();
+        docs.open(None, info());
+        let chosen_in = docs.active_id().unwrap();
+        // saving it under a name changes nothing
+        docs.set_active_info(TabInfo {
+            path: Some("saved.fnm".into()),
+            ..info()
+        });
+        assert_eq!(turn(chosen_in, &docs, false), Turn::Add);
+        assert_eq!(turn(chosen_in, &docs, true), Turn::Wait);
+        docs.show_home();
+        assert_eq!(turn(chosen_in, &docs, false), Turn::Wait);
+        docs.open(Some(()), info());
+        assert_eq!(turn(chosen_in, &docs, false), Turn::Wait);
+        docs.close_parked(0);
+        assert_eq!(turn(chosen_in, &docs, false), Turn::LetGo);
+    }
 
     #[test]
     fn one_chosen_file_brings_its_series_and_nothing_else() {

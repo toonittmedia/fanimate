@@ -45,9 +45,14 @@ impl Preview {
 
     fn texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
         if self.shown.as_ref().is_none_or(|(at, _)| *at != self.at) {
+            // no wider than a texture: a larger one ends the program
+            let most = ctx.input(|i| i.max_texture_side).min(4096) as u32;
             let texture = image::load_from_memory(&self.pictures[self.at].1)
                 .ok()
-                .map(|image| {
+                .map(|mut image| {
+                    if image.width() > most || image.height() > most {
+                        image = image.thumbnail(most, most);
+                    }
                     let image = image.into_rgba8();
                     let size = [image.width() as usize, image.height() as usize];
                     ctx.load_texture(
@@ -82,7 +87,7 @@ impl Preview {
             self.step(1);
         }
         let texture = self.texture(ctx);
-        let room = ctx.content_rect().size() - egui::vec2(80.0, 120.0);
+        let room = (ctx.content_rect().size() - egui::vec2(80.0, 120.0)).max(egui::vec2(1.0, 1.0));
         let mut open = true;
         let modal = egui::Modal::new(Id::new("assistant-preview")).show(ctx, |ui| {
             let size = texture.as_ref().map_or(egui::vec2(320.0, 40.0), |texture| {
@@ -93,11 +98,7 @@ impl Preview {
             let width = size.x.max(280.0);
             ui.set_width(width);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&self.pictures[self.at].0).color(p.text));
-                if many {
-                    let count = format!("{} of {}", self.at + 1, self.pictures.len());
-                    ui.label(RichText::new(count).color(p.text_muted));
-                }
+                // the buttons first, so a long title is cut and not them
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let button =
                         icons::button(ui, Icon::Close, 24.0, false, false).on_hover_text("Close (Esc)");
@@ -114,7 +115,14 @@ impl Preview {
                         if ui.button("Previous").clicked() {
                             self.step(-1);
                         }
+                        let count = format!("{} of {}", self.at + 1, self.pictures.len());
+                        ui.label(RichText::new(count).color(p.text_muted));
                     }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let title = RichText::new(&self.pictures[self.at].0).color(p.text);
+                        ui.add(egui::Label::new(title).truncate())
+                            .on_hover_text(&self.pictures[self.at].0);
+                    });
                 });
             });
             ui.add_space(6.0);

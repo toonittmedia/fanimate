@@ -82,8 +82,20 @@ const SKEW: Kind = (
 const SOUND: Kind = ("sound left out", "sounds left out");
 const TEXT: Kind = ("text item left out", "text items left out");
 const VIDEO_IN_DRAWING: Kind = (
-    "video inside a drawing left out",
-    "videos inside drawings left out",
+    "video that starts partway through a nested symbol left out",
+    "videos that start partway through a nested symbol left out",
+);
+const VIDEO_LOOP: Kind = (
+    "video in a repeating symbol plays once",
+    "videos in repeating symbols play once",
+);
+const VIDEO_STILL: Kind = (
+    "video in a symbol held on one frame plays instead",
+    "videos in symbols held on one frame play instead",
+);
+const VIDEO_ORDER: Kind = (
+    "drawing over a video moved under it",
+    "drawings over videos moved under them",
 );
 const VIDEO_MISSING: Kind = (
     "video without a library item left out",
@@ -158,6 +170,7 @@ fn read(name: &str, files: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Imported,
         pictures: HashMap::new(),
         symbol_files: None,
         stack: Vec::new(),
+        found: Vec::new(),
     };
     for item in descendants(root, "DOMBitmapItem") {
         if let Some(n) = item.attribute("name") {
@@ -268,10 +281,22 @@ struct Run {
     item: String,
     matrix: Affine2,
     size: Vec2,
-    /// The keyframe the video began on, and the span placed here.
-    began: u32,
+    alpha: f32,
+    /// The keyframe the video began on (before frame 0 when a symbol had
+    /// already played part of it), and the span placed here.
+    began: i64,
     from: u32,
     to: u32,
+}
+
+/// A video instance met while flattening a drawing.
+struct Found {
+    item: String,
+    matrix: Affine2,
+    size: Vec2,
+    alpha: f32,
+    /// Frames a symbol holding it has already played.
+    skip: u32,
 }
 
 fn is_video(el: Node) -> bool {
@@ -317,6 +342,8 @@ struct Reader<'f> {
     symbol_files: Option<HashMap<String, String>>,
     /// Symbols being read, to stop a symbol nested in itself.
     stack: Vec<String>,
+    /// Videos met by `flatten`, taken by the keyframe being read.
+    found: Vec<Found>,
 }
 
 impl Reader<'_> {
@@ -463,65 +490,40 @@ impl Reader<'_> {
             }
             item.map(str::to_owned)
         };
-        // a video is a layer of its own, on the frames it is shown
-        if shown.iter().any(|k| k.elements().iter().any(|e| is_video(*e))) {
-            return self.video_layer(&keys, name, offset);
-        }
         if let Some(symbol) = single("DOMSymbolInstance") {
             return self.moving(&keys, &name, offset, length, Moving::Symbol(symbol));
         }
         if let Some(picture) = single("DOMBitmapInstance") {
             return self.moving(&keys, &name, offset, length, Moving::Picture(picture));
         }
-        // drawings: one, or one per keyframe
-        if keys.len() == 1 && keys[0].index == 0 {
-            let mut shapes = Vec::new();
-            self.flatten(&keys[0].elements(), Affine2::IDENTITY, 1.0, &mut shapes);
-            return (!shapes.is_empty()).then(|| self.doc.new_layer(name, LayerKind::vector(shapes)));
-        }
-        let mut cels = Vec::new();
-        for k in &keys {
-            let mut cel = Cel::new(k.index as i32 + offset);
-            self.flatten(&k.elements(), Affine2::IDENTITY, 1.0, &mut cel.line);
-            if cel.frame >= FIRST_FRAME {
-                cels.push(cel);
-            }
-        }
-        // a layer that ends before the timeline does shows nothing after
-        if let Some(last) = keys.last() {
-            let end = last.index + last.duration;
-            if end < length {
-                cels.push(Cel::new(end as i32 + offset));
-            }
-        }
-        cels.dedup_by_key(|c| c.frame);
-        (!cels.is_empty()).then(|| self.doc.new_layer(name, LayerKind::Frames { cels }))
+        self.drawings(&keys, name, offset, length)
     }
 
-    /// A layer holding video: one video layer for each place a video is
-    /// held, grouped with the layer's drawings if it has any.
-    fn video_layer(&mut self, keys: &[Keyframe], name: String, offset: i32) -> Option<Layer> {
+    /// A layer of drawings: one, or one per keyframe. Each video among them,
+    /// however deep, becomes a video layer on the frames it is shown.
+    fn drawings(&mut self, keys: &[Keyframe], name: String, offset: i32, length: u32) -> Option<Layer> {
         let mut runs: Vec<Run> = Vec::new();
         let mut cels = Vec::new();
-        let mut drawn = false;
         for k in keys {
             let end = k.index.saturating_add(k.duration);
-            let (videos, others): (Vec<Node>, Vec<Node>) =
-                k.elements().into_iter().partition(|e| is_video(*e));
+            let elements = k.elements();
             let mut cel = Cel::new((k.index as i32).saturating_add(offset));
-            self.flatten(&others, Affine2::IDENTITY, 1.0, &mut cel.line);
-            drawn |= !cel.line.is_empty();
+            self.found.clear();
+            self.flatten(&elements, Affine2::IDENTITY, 1.0, &mut cel.line);
             cels.push(cel);
-            for el in videos {
-                let item = el.attribute("libraryItemName").unwrap_or_default().to_owned();
-                let twips = |k: &str| attr_f(el, k, 0.0) / 20.0;
-                let corner = Vec2::new(twips("frameLeft"), twips("frameTop"));
-                let size = Vec2::new(twips("frameRight"), twips("frameBottom")) - corner;
-                let placed = matrix(el) * Affine2::from_translation(corner);
+            if elements
+                .iter()
+                .skip_while(|e| !is_video(**e))
+                .any(|e| !is_video(*e))
+            {
+                self.notes.add(VIDEO_ORDER);
+            }
+            for v in std::mem::take(&mut self.found) {
+                let began = i64::from(k.index) - i64::from(v.skip);
                 // still playing: the same video on the next keyframe
-                let playing = runs.iter().position(|r| r.item == item && r.to == k.index);
+                let playing = runs.iter().position(|r| r.item == v.item && r.to == k.index);
                 if let Some(run) = playing.map(|i| &mut runs[i]) {
-                    if run.matrix.abs_diff_eq(placed, 1e-3) && run.size == size {
+                    if run.matrix.abs_diff_eq(v.matrix, 1e-3) && run.size == v.size && run.alpha == v.alpha {
                         run.to = end;
                         continue;
                     }
@@ -529,22 +531,38 @@ impl Reader<'_> {
                         self.notes.add(VIDEO_TWEEN);
                     }
                 }
-                let began = playing.map_or(k.index, |i| runs[i].began);
+                let began = playing.map_or(began, |i| runs[i].began);
                 runs.push(Run {
-                    item,
-                    matrix: placed,
-                    size,
+                    item: v.item,
+                    matrix: v.matrix,
+                    size: v.size,
+                    alpha: v.alpha,
                     began,
                     from: k.index,
                     to: end,
                 });
             }
         }
+        let drawn = cels.iter().any(|c| !c.line.is_empty());
         let mut layers = Vec::new();
         if drawn {
-            cels.retain(|c| c.frame >= FIRST_FRAME);
-            cels.dedup_by_key(|c| c.frame);
-            layers.push(self.doc.new_layer(name.clone(), LayerKind::Frames { cels }));
+            if keys.len() == 1 && keys[0].index == 0 {
+                let shapes = std::mem::take(&mut cels[0].line);
+                layers.push(self.doc.new_layer(name.clone(), LayerKind::vector(shapes)));
+            } else {
+                cels.retain(|c| c.frame >= FIRST_FRAME);
+                // a layer that ends before the timeline does shows nothing after
+                if let Some(last) = keys.last() {
+                    let end = last.index + last.duration;
+                    if end < length {
+                        cels.push(Cel::new(end as i32 + offset));
+                    }
+                }
+                cels.dedup_by_key(|c| c.frame);
+                if !cels.is_empty() {
+                    layers.push(self.doc.new_layer(name.clone(), LayerKind::Frames { cels }));
+                }
+            }
         }
         for run in runs {
             if let Some(layer) = self.video(&run, offset) {
@@ -585,8 +603,8 @@ impl Reader<'_> {
         // a symbol can begin before the first frame: skip into the clip
         let start = i64::from(run.from) + i64::from(offset);
         let early = (i64::from(FIRST_FRAME) - start).max(0);
-        let trim_in = ((run.from - run.began) as f32 + early as f32) / rate;
-        let trim_out = ((run.to - run.began) as f32 / rate)
+        let trim_in = (i64::from(run.from) - run.began + early) as f32 / rate;
+        let trim_out = ((i64::from(run.to) - run.began) as f32 / rate)
             .min(if length > 0.0 { length } else { f32::MAX })
             .min(MAX_CLIP_SECONDS - 0.01);
         if trim_out - trim_in < 0.5 / rate {
@@ -616,6 +634,7 @@ impl Reader<'_> {
         layer.transform.position.base = position;
         layer.transform.rotation.base = rotation;
         layer.transform.scale.base = scale;
+        layer.opacity.base = run.alpha;
         Some(layer)
     }
 
@@ -643,8 +662,21 @@ impl Reader<'_> {
                         r.timeline(tl, inner_offset, own)
                     })
                     .unwrap_or_default();
+                let mut children = children;
                 if children.is_empty() {
                     return None;
+                }
+                let shown_to = keys
+                    .iter()
+                    .filter(|k| !k.elements().is_empty())
+                    .map(|k| k.index.saturating_add(k.duration))
+                    .max()
+                    .unwrap_or(length);
+                if holds_video(&children) {
+                    self.symbol_video_notes(first_el, symbol, shown_to - first.index);
+                    // a video, and its sound, leaves with its symbol
+                    let end = (shown_to as i32).saturating_add(offset);
+                    cut_videos(&mut children, end, self.doc.fps);
                 }
                 self.doc.new_layer(name, LayerKind::Group { children })
             }
@@ -761,6 +793,22 @@ impl Reader<'_> {
         Some(layer)
     }
 
+    /// Note how a symbol holding video is played in a way Fanimate does not:
+    /// held still, or round again within the `span` frames it is shown.
+    fn symbol_video_notes(&mut self, instance: Node, symbol: &str, span: u32) {
+        if instance.attribute("loop") == Some("single frame") {
+            self.notes.add(VIDEO_STILL);
+            return;
+        }
+        let once = instance.attribute("loop") == Some("play once");
+        let own = self
+            .with_symbol(symbol, |_, tl| timeline_length(tl))
+            .unwrap_or(u32::MAX);
+        if !once && span.saturating_add(attr_u(instance, "firstFrame", 0)) > own {
+            self.notes.add(VIDEO_LOOP);
+        }
+    }
+
     /// Note what an element's colour effect, filters and blending lose.
     fn element_effects(&mut self, el: Node) {
         if let Some(c) = child(el, "color").and_then(|c| child(c, "Color")) {
@@ -845,12 +893,32 @@ impl Reader<'_> {
                     let frame = attr_u(el, "firstFrame", 0);
                     let (m, alpha) = (m * matrix(el), alpha * self::alpha(el));
                     let mut shapes = Vec::new();
-                    self.with_symbol(symbol, |r, tl| r.frame_shapes(tl, frame, m, alpha, &mut shapes));
+                    let before = self.found.len();
+                    let mut has_video = false;
+                    self.with_symbol(symbol, |r, tl| {
+                        has_video = descendants(tl, "DOMVideoInstance").next().is_some();
+                        r.frame_shapes(tl, frame, m, alpha, &mut shapes);
+                    });
                     out.extend(shapes);
+                    if has_video && self.found.len() == before {
+                        self.notes.add(VIDEO_IN_DRAWING);
+                    } else if has_video && el.attribute("loop") == Some("single frame") {
+                        self.notes.add(VIDEO_STILL);
+                    }
                 }
                 "DOMRectangleObject" | "DOMOvalObject" => self.primitive(el, m * matrix(el), alpha, out),
                 "DOMBitmapInstance" => self.notes.add(PICTURE_IN_DRAWING),
-                "DOMVideoInstance" => self.notes.add(VIDEO_IN_DRAWING),
+                "DOMVideoInstance" => {
+                    let twips = |k: &str| attr_f(el, k, 0.0) / 20.0;
+                    let corner = Vec2::new(twips("frameLeft"), twips("frameTop"));
+                    self.found.push(Found {
+                        item: el.attribute("libraryItemName").unwrap_or_default().to_owned(),
+                        matrix: m * matrix(el) * Affine2::from_translation(corner),
+                        size: Vec2::new(twips("frameRight"), twips("frameBottom")) - corner,
+                        alpha,
+                        skip: 0,
+                    });
+                }
                 "DOMStaticText" | "DOMDynamicText" | "DOMInputText" | "DOMTLFText" => self.notes.add(TEXT),
                 _ => self.notes.add(OTHER),
             }
@@ -877,7 +945,13 @@ impl Reader<'_> {
                 let els: Vec<Node> = child(k, "elements")
                     .map(|e| elements(e).collect())
                     .unwrap_or_default();
+                let before = self.found.len();
                 self.flatten(&els, m, alpha, out);
+                // a video the symbol was already playing carries on from there
+                let played = frame - attr_u(k, "index", 0);
+                for v in &mut self.found[before..] {
+                    v.skip = v.skip.saturating_add(played);
+                }
             }
         }
     }
@@ -1005,6 +1079,28 @@ impl Reader<'_> {
                 };
                 out.push(Shape::new(format!("Line {index}"), transform(&path, m), style));
             }
+        }
+    }
+}
+
+fn holds_video(layers: &[Layer]) -> bool {
+    layers.iter().any(|l| match &l.kind {
+        LayerKind::Video(_) => true,
+        LayerKind::Group { children } => holds_video(children),
+        _ => false,
+    })
+}
+
+/// End every video among `layers` before frame `end`.
+fn cut_videos(layers: &mut [Layer], end: i32, fps: f32) {
+    for l in layers {
+        match &mut l.kind {
+            LayerKind::Video(v) => {
+                let shown = (i64::from(end) - i64::from(v.start)).max(1) as f32 / fps.max(1.0);
+                v.trim_out = v.trim_out.min(v.trim_in + shown);
+            }
+            LayerKind::Group { children } => cut_videos(children, end, fps),
+            _ => {}
         }
     }
 }
@@ -1562,5 +1658,83 @@ mod tests {
             "{:?}",
             im.notes
         );
+    }
+
+    const INSTANCE: &str = r#"<DOMVideoInstance libraryItemName="a.flv" frameRight="640" frameBottom="1280"><matrix><Matrix tx="3"/></matrix></DOMVideoInstance>"#;
+
+    fn symbol_project(layers: &str, inner: &str, frames: u32) -> Imported {
+        let symbol = format!(
+            r#"<DOMSymbolItem {NS} name="Screen"><timeline><DOMTimeline name="Screen"><layers>
+            <DOMLayer name="Inside"><frames><DOMFrame index="0" duration="{frames}"><elements>{inner}</elements></DOMFrame></frames></DOMLayer>
+            </layers></DOMTimeline></timeline></DOMSymbolItem>"#
+        );
+        let main = format!(
+            r#"<DOMDocument {NS} width="550" height="400" frameRate="24">
+<media><DOMVideoItem name="a.flv" sourceExternalFilepath="a.flv" fps="24" channels="0" width="32" height="64" length="10"/></media>
+<timelines><DOMTimeline name="S"><layers>{layers}</layers></DOMTimeline></timelines></DOMDocument>"#
+        );
+        import_xfl(
+            "s",
+            &files(main, vec![("LIBRARY/Screen.xml", symbol.into_bytes())]),
+        )
+        .unwrap()
+    }
+
+    fn all_videos(layers: &[Layer]) -> Vec<(i32, f32, f32, Vec2, f32)> {
+        layers
+            .iter()
+            .flat_map(|l| match &l.kind {
+                LayerKind::Video(v) => vec![(
+                    v.start,
+                    v.trim_in,
+                    v.trim_out,
+                    l.transform.position.base,
+                    l.opacity.base,
+                )],
+                LayerKind::Group { children } => all_videos(children),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_video_in_a_group_or_a_symbol_inside_a_drawing_is_kept() {
+        let layers = format!(
+            r#"<DOMLayer name="Mixed"><frames><DOMFrame index="0" duration="24"><elements>
+            <DOMGroup><members>{INSTANCE}</members></DOMGroup>
+            <DOMSymbolInstance libraryItemName="Screen" symbolType="graphic" firstFrame="12" loop="play once"><matrix><Matrix tx="100"/></matrix>
+            <color><Color alphaMultiplier="0.5"/></color></DOMSymbolInstance>
+            </elements></DOMFrame></frames></DOMLayer>"#
+        );
+        let im = symbol_project(&layers, INSTANCE, 48);
+        assert_eq!(
+            all_videos(&im.doc.layers),
+            [
+                (1, 0.0, 1.0, Vec2::new(3.0, 0.0), 1.0),
+                (1, 0.5, 1.5, Vec2::new(103.0, 0.0), 0.5),
+            ]
+        );
+        assert!(im.notes.is_empty(), "{:?}", im.notes);
+    }
+
+    #[test]
+    fn a_video_in_a_symbol_stops_when_the_symbol_leaves() {
+        let layers = r#"<DOMLayer name="Alone"><frames><DOMFrame index="0" duration="24"><elements>
+            <DOMSymbolInstance libraryItemName="Screen"/></elements></DOMFrame></frames></DOMLayer>
+            <DOMLayer name="Long"><frames><DOMFrame index="0" duration="96"><elements/></DOMFrame></frames></DOMLayer>"#;
+        let im = symbol_project(layers, INSTANCE, 48);
+        assert_eq!(
+            all_videos(&im.doc.layers),
+            [(1, 0.0, 1.0, Vec2::new(3.0, 0.0), 1.0)]
+        );
+        // a symbol that would go round again, or stand still, is said
+        let layers = r#"<DOMLayer name="Alone"><frames><DOMFrame index="0" duration="24"><elements>
+            <DOMSymbolInstance libraryItemName="Screen"/></elements></DOMFrame></frames></DOMLayer>"#;
+        let im = symbol_project(layers, INSTANCE, 12);
+        assert_eq!(im.notes, ["1 video in a repeating symbol plays once"]);
+        let layers = r#"<DOMLayer name="Alone"><frames><DOMFrame index="0" duration="24"><elements>
+            <DOMSymbolInstance libraryItemName="Screen" symbolType="graphic" loop="single frame"/></elements></DOMFrame></frames></DOMLayer>"#;
+        let im = symbol_project(layers, INSTANCE, 48);
+        assert_eq!(im.notes, ["1 video in a symbol held on one frame plays instead"]);
     }
 }

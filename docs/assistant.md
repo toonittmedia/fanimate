@@ -50,7 +50,7 @@ The agent works in the folder your project is saved in. A project that is not sa
 - **A layered picture** (PSD or OpenRaster). The agent sees one flat picture of it and the names of its layers. Asked to put it in the scene, it adds a group with a separate image layer for each, ready to rig.
 - **A picture** (PNG or JPEG). The agent looks at a smaller copy. Ask it to put the picture in the scene and it places the file you attached, at full size, as one undo step (`place_picture`). It is not labelled as AI-made, because the artwork is yours.
 - **A Fanimate project** (`.fnm`). The agent gets its size, length, layers, bones and saved styles, with a sheet of eight frames, and can look at more of it. It is a reference: neither that file nor your open project is changed by looking.
-- **A video** (`.mp4`, `.mov`, `.m4v`, `.webm`, `.mkv`, `.avi`, `.flv`). The agent gets a sheet of 12 numbered frames with their times, and can ask for a closer sheet of any stretch of it. This needs your own FFmpeg, as video layers do.
+- **A video** (`.mp4`, `.mov`, `.m4v`, `.webm`, `.mkv`, `.avi`, `.flv`). The agent gets a sheet of 12 numbered frames with their times, and can ask for a closer sheet of any stretch of it. Ask it to put the video in the scene and it adds a video layer on the current frame, as one undo step (`place_video`). This needs your own FFmpeg, as video layers do.
 
 Pictures and sheets are kept in Fanimate's data folder for a day, because some agents read them from there. Attachments belong to the conversation: an earlier chat opened again no longer has them.
 

@@ -17,7 +17,7 @@
 use glam::{Affine2, Vec2};
 use serde::{Deserialize, Serialize};
 
-use crate::anim::{Frame, Interpolation, Key, set_key_in};
+use crate::anim::{Frame, Interpolation, Key, REST_FRAME, set_key_in};
 use crate::bones::Skeleton;
 use crate::scene::{Document, Layer, LayerId, LayerKind};
 use crate::stateful::{StateCache, Stepper};
@@ -313,8 +313,9 @@ pub struct Surroundings<'a> {
     pub lengths: &'a [f32],
     pub capsules: &'a [Vec<Capsule>],
     pub floor: Option<f32>,
-    /// The layers above mirror the bone, so its angle runs the other way.
-    pub mirrored: bool,
+    /// Where the layers above mirror the bone, so its angle runs the other
+    /// way; a layer can be flipped part way through.
+    pub mirrored: &'a [bool],
 }
 
 /// One bone's angle on a spring. `target` is the keyed angle and `drive` the
@@ -348,7 +349,7 @@ impl AngleSpring<'_> {
     /// How far into the floor or the body the bone is at angle `x`, sampled
     /// at the fractions of its length in `along`.
     fn depth(&self, x: f32, pose: &Pose<'_>, along: &[f32]) -> f32 {
-        let turn = if self.around.mirrored { -x } else { x };
+        let turn = if pose.mirrored { -x } else { x };
         let dir = Vec2::from_angle(pose.above + turn);
         let mut deepest = f32::NEG_INFINITY;
         for t in along {
@@ -415,6 +416,7 @@ struct Pose<'a> {
     from: &'a [Capsule],
     to: &'a [Capsule],
     along: f32,
+    mirrored: bool,
 }
 
 impl Stepper for AngleSpring<'_> {
@@ -457,7 +459,10 @@ impl Stepper for AngleSpring<'_> {
         };
         let (l0, l1) = (at(around.lengths, i0), at(around.lengths, i1));
         let stops = l0.max(l1) > 0.0 && (around.floor.is_some() || !around.capsules.is_empty());
-        let sign = if around.mirrored { -1.0 } else { 1.0 };
+        let mirrored = at(around.mirrored, i1);
+        // across a flip the direction above changes at once
+        let flips = at(around.mirrored, i0) != mirrored;
+        let sign = if mirrored { -1.0 } else { 1.0 };
         let frame_dt = 1.0 / fps;
         // fast springs get shorter steps, so they stay stable
         let past = ((before.angle - at(self.target, i1)).abs() - EASY_SWING).max(0.0);
@@ -473,7 +478,7 @@ impl Stepper for AngleSpring<'_> {
             // gravity pulls down the canvas (y grows downwards), wind to the right and a
             // travelling joint against its acceleration: each pushes across the bone, so it
             // turns the bone by the part of the force at right angles to it
-            let above = w0 + (w1 - w0) * along;
+            let above = if flips { w1 } else { w0 + (w1 - w0) * along };
             let world = above + sign * x;
             let force = Vec2::new(p.wind, p.gravity) + f0.lerp(f1, along);
             let field = force.y * world.cos() - force.x * world.sin();
@@ -501,8 +506,14 @@ impl Stepper for AngleSpring<'_> {
                     from: capsules(i0),
                     to: capsules(i1),
                     along,
+                    mirrored,
                 };
                 if let Some(free) = self.stop(x, was, &pose) {
+                    // the limits hold even against the floor and the body
+                    let free = match self.limits {
+                        Some([lo, hi]) if lo <= hi => free.clamp(lo, hi),
+                        _ => free,
+                    };
                     (x, v) = (free, 0.0);
                 }
             }
@@ -723,12 +734,22 @@ pub fn bake_in(
         }
     };
     let worlds: Vec<Affine2> = (0..len).map(|i| world(frame_of(i))).collect();
-    let mirrored = worlds.first().is_some_and(|w| w.matrix2.determinant() < 0.0);
-    let sign = if mirrored { -1.0 } else { 1.0 };
+    let mirrored: Vec<bool> = worlds.iter().map(|w| w.matrix2.determinant() < 0.0).collect();
+    let sign: Vec<f32> = mirrored.iter().map(|&m| if m { -1.0 } else { 1.0 }).collect();
     let mut layer_turn: Vec<f32> = worlds.iter().map(|w| w.matrix2.x_axis.to_angle()).collect();
     for i in 1..len {
         let step = layer_turn[i] - layer_turn[i - 1];
         layer_turn[i] -= (step / std::f32::consts::TAU).round() * std::f32::consts::TAU;
+    }
+    // how the layers turn the bone, in the bone's own direction: a flip is not a turn
+    let mut spin: Vec<f32> = vec![sign[0] * layer_turn[0]];
+    for i in 1..len {
+        let step = if mirrored[i] == mirrored[i - 1] {
+            sign[i] * (layer_turn[i] - layer_turn[i - 1])
+        } else {
+            0.0
+        };
+        spin.push(spin[i - 1] + step);
     }
 
     let mut baked: Vec<Option<Vec<f32>>> = vec![None; original.bones.len()];
@@ -749,9 +770,9 @@ pub fn bake_in(
             .collect();
         let up = ancestors(&original, bone);
         let local: Vec<f32> = (0..len).map(|i| up.iter().map(|&p| angle(p, i)).sum()).collect();
-        let above: Vec<f32> = (0..len).map(|i| layer_turn[i] + sign * local[i]).collect();
+        let above: Vec<f32> = (0..len).map(|i| layer_turn[i] + sign[i] * local[i]).collect();
         // the turning of everything above, in the bone's own direction
-        let turning: Vec<f32> = (0..len).map(|i| local[i] + sign * layer_turn[i]).collect();
+        let turning: Vec<f32> = (0..len).map(|i| local[i] + spin[i]).collect();
         let mut drive = acceleration(&turning, fps, cycle, f32::abs);
         let keyed = |i: usize, k: usize| original.bones[k].angle.sample(frame_of(i) as f32);
         let joint_on = |i: usize, turn: &dyn Fn(usize) -> f32| {
@@ -759,11 +780,10 @@ pub fn bake_in(
         };
         let joints: Vec<Vec2> = (0..len).map(|i| joint_on(i, &|k| angle(k, i))).collect();
         let keyed_joints: Vec<Vec2> = (0..len).map(|i| joint_on(i, &|k| keyed(i, k))).collect();
-        let scale = worlds.first().map_or(1.0, |w| w.matrix2.x_axis.length());
         let lengths: Vec<f32> = (0..len)
             .map(|i| {
                 let b = &original.bones[bone];
-                b.length.abs() * b.stretch_at(frame_of(i) as f32) * scale
+                b.length.abs() * b.stretch_at(frame_of(i) as f32) * worlds[i].matrix2.x_axis.length()
             })
             .collect();
         // what throws the bone: the travel of its joint as the body is keyed. The swing of
@@ -775,6 +795,13 @@ pub fn bake_in(
             // the body was already moving before the range and goes on after it
             travel[1] = Vec2::ZERO;
             travel[len - 2] = Vec2::ZERO;
+        }
+        // the joint leaping to the other side in a flip throws nothing
+        for i in 1..len {
+            if mirrored[i] != mirrored[i - 1] {
+                travel[i - 1] = Vec2::ZERO;
+                travel[i] = Vec2::ZERO;
+            }
         }
         let push: Vec<Vec2> = travel
             .iter()
@@ -824,7 +851,7 @@ pub fn bake_in(
                 lengths: &lengths,
                 capsules: &capsules,
                 floor: setup.floor,
-                mirrored,
+                mirrored: &mirrored,
             },
             wrap: cycle,
         };
@@ -836,14 +863,17 @@ pub fn bake_in(
             let mut cache = StateCache::new(24);
             let mut sim = vec![0.0f32; len];
             sim[0] = target[0];
-            sim[len - 1] = target[len - 1];
-            for j in 0..frames {
+            // one frame past the end too, so what hangs below does not see the
+            // bone leap back to its key there
+            for j in 0..len - 1 {
                 sim[j + 1] = cache.state_at(&spring, 0, first, first + j as Frame).angle;
             }
             sim
         };
         // replace the bone's keys in the range with one a frame
         let channel = &mut skeleton.bones[bone].angle;
+        let rest = channel.sample(REST_FRAME as f32);
+        let seeds = first > REST_FRAME && !channel.keys.iter().any(|k| k.frame < first);
         channel.keys.retain(|k| k.frame < first || k.frame > last);
         for j in 0..frames {
             let value = if cycle { sim[j % period] } else { sim[j + 1] };
@@ -854,6 +884,10 @@ pub fn bake_in(
                 Interpolation::Linear,
             );
             report.keys += 1;
+        }
+        // the rest pose on frame 0 stays as it was (see `Channel::write`)
+        if seeds && (channel.sample(REST_FRAME as f32) - rest).abs() > 1e-4 {
+            set_key_in(&mut channel.keys, REST_FRAME, rest, Interpolation::Linear);
         }
         baked[bone] = Some(sim);
     }
@@ -973,6 +1007,16 @@ fn put_back(skeleton: &mut Skeleton, baked: &BakedBone, first: Frame, last: Fram
     keys.extend(baked.source.iter().cloned());
     keys.sort_by_key(|k| k.frame);
     keys.dedup_by_key(|k| k.frame);
+    // the key a bake leaves on frame 0 to hold the rest pose says nothing now
+    let channel = &mut skeleton.bones[i].angle;
+    let seeded = |k: &Key<f32>| k.frame == REST_FRAME && k.interp == Interpolation::Linear;
+    if first > REST_FRAME && channel.keys.first().is_some_and(seeded) {
+        let held = channel.keys.get(1).map_or(channel.base, |k| k.value);
+        let alone = channel.keys.get(1).is_none_or(|k| k.frame >= first);
+        if alone && (channel.keys[0].value - held).abs() < 1e-6 {
+            channel.keys.remove(0);
+        }
+    }
 }
 
 /// Whether the bone still carries a swing: a key on most frames of the range.
@@ -1775,6 +1819,74 @@ mod tests {
         for p in SpringPreset::ALL {
             assert!(p.params().is_sound());
             assert_eq!(SpringPreset::from_name(&p.name().to_lowercase()), Some(p));
+        }
+    }
+
+    #[test]
+    fn a_bake_leaves_the_rest_pose_on_frame_0() {
+        let mut s = chain(1);
+        let params = SpringParams {
+            gravity: 25.0,
+            ..SpringParams::default()
+        };
+        bake_spring(&mut s, &[0], params, 24.0, 1, 48).unwrap();
+        assert!(angle_at(&s, 0, 48) > 0.05, "it sags");
+        assert!(angle_at(&s, 0, 0).abs() < 1e-6, "{}", angle_at(&s, 0, 0));
+    }
+
+    #[test]
+    fn the_last_frame_of_a_chain_is_the_one_a_longer_bake_has_there() {
+        let params = SpringParams {
+            gravity: 25.0,
+            stiffness: 70.0,
+            ..SpringParams::default()
+        };
+        let bake = |last| {
+            let mut s = chain(2);
+            bake_spring(&mut s, &[0, 1], params, 24.0, 1, last).unwrap();
+            angle_at(&s, 1, 12)
+        };
+        let (short, long) = (bake(12), bake(48));
+        assert!((short - long).abs() < 0.01, "{short} against {long}");
+    }
+
+    #[test]
+    fn gravity_still_pulls_down_after_the_layer_is_flipped() {
+        let mut s = chain(1);
+        let setup = SpringSetup {
+            params: SpringParams {
+                gravity: 25.0,
+                ..SpringParams::default()
+            },
+            ..SpringSetup::default()
+        };
+        let flips = |f: Frame| Affine2::from_scale(Vec2::new(if f < 30 { 1.0 } else { -1.0 }, 1.0));
+        bake_in(&mut s, &[0], &setup, 24.0, 1, 90, &flips).unwrap();
+        let settled = angle_at(&s, 0, 25);
+        assert!(settled > 0.05, "{settled}");
+        for f in 30..=90 {
+            let a = angle_at(&s, 0, f);
+            assert!((a - settled).abs() < 0.1, "{a} on {f}, was {settled}");
+        }
+    }
+
+    #[test]
+    fn a_floor_cannot_push_a_bone_past_its_limits() {
+        let mut s = chain(1);
+        s.bones[0].angle.base = 0.5;
+        s.bones[0].limits = Some([0.3, 0.8]);
+        let setup = SpringSetup {
+            params: SpringParams {
+                gravity: 25.0,
+                ..SpringParams::default()
+            },
+            floor: Some(5.0),
+            ..SpringSetup::default()
+        };
+        bake_in(&mut s, &[0], &setup, 24.0, 1, 48, &|_| Affine2::IDENTITY).unwrap();
+        for f in 1..=48 {
+            let a = angle_at(&s, 0, f);
+            assert!((0.3 - 1e-4..=0.8 + 1e-4).contains(&a), "{a} on {f}");
         }
     }
 }

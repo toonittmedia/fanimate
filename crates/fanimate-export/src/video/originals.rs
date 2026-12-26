@@ -212,7 +212,11 @@ impl Originals {
         doc: &Document,
         frame: Frame,
     ) -> Result<(), String> {
-        for (layer, video) in shown(doc, frame, frame) {
+        let clips = shown(doc, frame, frame);
+        // a clip that has gone by gives back its process and its picture
+        self.streams
+            .retain(|id, _| clips.iter().any(|(layer, _)| layer.id == *id));
+        for (layer, video) in clips {
             // the stream holds the picture for `next - 1` once it has read one
             let usable = self
                 .streams
@@ -222,7 +226,8 @@ impl Originals {
                 let stream = self.start(layer.id, video, doc.fps.max(1.0), frame)?;
                 self.streams.insert(layer.id, stream);
             }
-            let Some(stream) = self.streams.get_mut(&layer.id) else {
+            // out of the map while it is read, so another can be started
+            let Some(mut stream) = self.streams.remove(&layer.id) else {
                 continue;
             };
             while stream.next <= frame {
@@ -236,7 +241,19 @@ impl Originals {
                     // the last picture stands when the clip runs a frame short
                     Err(_) if !stream.picture.is_empty() => {}
                     Err(_) => {
-                        return Err(format!("FFmpeg could not read the video for \"{}\"", layer.name));
+                        // the file can end a little before its stated length:
+                        // read up to the end and keep the last picture
+                        let back = (doc.fps.max(1.0) as i32 * 2).min(frame - video.start);
+                        let mut again = self.start(layer.id, video, doc.fps.max(1.0), frame - back)?;
+                        while again.out.read_exact(&mut next).is_ok() {
+                            again.picture.clone_from(&next);
+                        }
+                        if again.picture.is_empty() {
+                            return Err(format!("FFmpeg could not read the video for \"{}\"", layer.name));
+                        }
+                        stream.picture = std::mem::take(&mut again.picture);
+                        self.serial += 1;
+                        stream.serial = self.serial;
                     }
                 }
                 stream.next += 1;
@@ -249,6 +266,7 @@ impl Originals {
                 stream.height,
                 &stream.picture,
             );
+            self.streams.insert(layer.id, stream);
         }
         Ok(())
     }

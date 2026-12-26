@@ -79,6 +79,11 @@ impl Notes {
     }
 }
 
+/// The size in pixels an SVG file comes in at, `None` when it cannot be read.
+pub fn svg_size(name: &str, bytes: &[u8]) -> Option<Vec2> {
+    read(name, bytes).ok().map(|(_, size, _, _)| size)
+}
+
 impl Editor {
     /// Import an SVG file as vector layers, centred on the canvas. One
     /// undo step. Returns the new layer.

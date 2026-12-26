@@ -1347,10 +1347,7 @@ fn import_dialog(shell: &mut Shell) {
     }
     let Some(paths) = rfd::FileDialog::new()
         .set_title("Import pictures, video, sound, or a Photoshop, OpenRaster or SVG file")
-        .add_filter(
-            "Pictures, video, sound, Photoshop, OpenRaster and SVG files",
-            &importable_extensions(),
-        )
+        .add_filter("Files to import", &importable_extensions())
         .pick_files()
     else {
         return;

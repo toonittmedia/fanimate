@@ -24,7 +24,7 @@ pub use editor::{
     AlignTo, AnimatorProp, BonePart, BoneRef, CaptionImport, ConvertTo, DrawStyle, Editor, Focus, Handle,
     HandleMods, Loss, MouthCue, Outcome, PAUSE_TO_EDIT, Placement, PointRef, PropValue, RadiusTarget,
     SOUND_EXTENSIONS, SelectMode, SelectionFrame, ShapeBuilderState, SoundInfo, StatusKind, TxError,
-    parse_rhubarb, path_from_svg, sound_info, sound_to_wav,
+    parse_rhubarb, path_from_svg, sound_info, sound_to_wav, svg_size,
 };
 pub use editor::{CameraKey, CameraMove, PresetReport, RunSettings, WalkSettings};
 pub use editor::{Clipboards, KeyRef, KeySelect, KeyTarget};

@@ -95,7 +95,7 @@ impl Attached {
                 "Attachment {id}: the layered picture \"{name}\", to look at. {note} Call place_picture with {id} only when the user asks for it on the canvas: its layers come in as separate image layers."
             ),
             Kind::Video(_) => format!(
-                "Attachment {id}: the video \"{name}\", a reference (inspect_attachment looks closer at a stretch). {note}"
+                "Attachment {id}: the video \"{name}\", a reference (inspect_attachment looks closer at a stretch). {note} Call place_video with {id} only when the user asks for it on the canvas."
             ),
         }
     }

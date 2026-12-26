@@ -210,8 +210,12 @@ impl Editor {
         }
         let name = bone.name.clone();
         let turn = angle - bone.angle.base;
+        let id = bone.id;
 
         self.checkpoint("Reparent bone");
+        if let Some(skeleton) = self.skeleton_mut(b.layer) {
+            skeleton.turn_remembered(id, turn);
+        }
         if let Some(bone) = self.skeleton_mut(b.layer).and_then(|s| s.bones.get_mut(b.bone)) {
             bone.parent = new_parent;
             bone.origin = local.translation;

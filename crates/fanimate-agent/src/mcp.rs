@@ -287,6 +287,7 @@ mod tests {
         assert!(list.iter().any(|t| t["name"] == "render_frame"));
         for name in [
             "place_picture",
+            "place_video",
             "inspect_attachment",
             "list_assets",
             "look_assets",

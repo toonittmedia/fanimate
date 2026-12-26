@@ -25,7 +25,9 @@ struct Drag {
     from_x: f32,
 }
 
-/// `keys` is the visible part of the row's frame area.
+/// `keys` is the visible part of the row's frame area, and `marked` the
+/// frames with a key on the row: the clip leaves those to the keys. Returns
+/// what answers the pointer, for the row's menu.
 pub fn show(
     ui: &mut egui::Ui,
     shell: &mut Shell,
@@ -33,15 +35,18 @@ pub fn show(
     keys: Rect,
     x_of: &impl Fn(f32) -> f32,
     frame_at: &impl Fn(f32) -> Frame,
-) {
+    marked: &[Frame],
+) -> Vec<egui::Response> {
+    let mut answers = Vec::new();
     let Some(layer) = shell.editor.doc.find(id) else {
-        return;
+        return answers;
     };
     let LayerKind::Video(v) = &layer.kind else {
-        return;
+        return answers;
     };
     let v = v.clone();
-    let (locked, label) = (layer.locked, crate::theme::label_color(layer.shown_label()));
+    let label = crate::theme::label_color(layer.shown_label());
+    let locked = shell.editor.is_locked(id);
     let fps = shell.editor.doc.fps.max(1.0);
     let p = shell.palette;
     let half = (x_of(1.0) - x_of(0.0)) / 2.0;
@@ -77,9 +82,16 @@ pub fn show(
         painter.vline(x, bar.y_range().shrink(3.0), Stroke::new(2.0, p.text));
     }
     if locked || shell.editor.playing {
-        return;
+        return answers;
     }
     let drag_id = Id::new(("tl-video", id));
+    let dragging = (0..3).any(|i| ui.ctx().is_being_dragged(drag_id.with(i)));
+    let on_key = ui.input(|i| i.pointer.interact_pos()).is_some_and(|at| {
+        (at.y - keys.center().y).abs() <= 7.0 && marked.iter().any(|f| (x_of(*f as f32) - at.x).abs() <= 6.0)
+    });
+    if on_key && !dragging {
+        return answers;
+    }
     let ends = vec2(END.min(bar.width() / 3.0), bar.height());
     let parts = [
         (Part::Body, bar),
@@ -92,7 +104,8 @@ pub fn show(
     // the ends are added after the body, so they win where they overlap
     for (i, (part, area)) in parts.into_iter().enumerate() {
         let area = area.intersect(keys);
-        if area.width() <= 0.0 {
+        // an end being dragged may leave the panel and must not be let go
+        if area.width() <= 0.0 && !ui.ctx().is_being_dragged(drag_id.with(i)) {
             continue;
         }
         let mut r = ui.interact(area, drag_id.with(i), Sense::click_and_drag());
@@ -119,18 +132,19 @@ pub fn show(
             };
             ui.data_mut(|d| d.insert_temp(drag_id, drag));
         }
-        if r.dragged()
+        if r.dragged_by(egui::PointerButton::Primary)
             && let Some(at) = r.interact_pointer_pos()
             && let Some(drag) = ui.data(|d| d.get_temp::<Drag>(drag_id))
         {
             let moved = ((at.x - drag.from_x) / (2.0 * half).max(0.01)).round() as Frame;
             apply(shell, id, &drag, moved);
         }
-        r.on_hover_text(match part {
+        answers.push(r.on_hover_text(match part {
             Part::Body => "Drag to move the clip",
             _ => "Drag to trim",
-        });
+        }));
     }
+    answers
 }
 
 /// Where a drag of a sound began: its start frame and the pointer.
@@ -191,7 +205,7 @@ pub fn sound(
         };
         ui.data_mut(|d| d.insert_temp(drag_id, drag));
     }
-    if r.dragged()
+    if r.dragged_by(egui::PointerButton::Primary)
         && let Some(at) = r.interact_pointer_pos()
         && let Some(mut drag) = ui.data(|d| d.get_temp::<SoundDrag>(drag_id))
     {

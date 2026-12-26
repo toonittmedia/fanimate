@@ -236,6 +236,7 @@ impl LibraryPose {
             actions: Vec::new(),
             controllers: Vec::new(),
             springs: Vec::new(),
+            gestures: Vec::new(),
         };
         // the rest pose is what the angles are measured from: freeze each bone's own keys away
         for bone in &mut rig.bones {

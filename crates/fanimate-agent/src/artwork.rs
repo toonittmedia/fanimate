@@ -38,7 +38,15 @@ pub struct Found {
 /// The address of a search.
 pub fn search_url(query: &str) -> String {
     let mut words = String::new();
-    for byte in query.trim().bytes().take(200) {
+    let words_asked = query.trim();
+    // whole letters only, so the address stays readable text
+    let end = words_asked
+        .char_indices()
+        .map(|(at, c)| at + c.len_utf8())
+        .take_while(|end| *end <= 200)
+        .last()
+        .unwrap_or(0);
+    for byte in words_asked[..end].bytes() {
         match byte {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' => words.push(char::from(byte)),
             _ => words.push_str(&format!("%{byte:02X}")),
@@ -98,13 +106,20 @@ pub fn parse(body: &str) -> Result<Vec<Found>, String> {
 
 /// Fetch `url` over HTTPS only (redirects too), at most `most` bytes.
 pub fn get(url: &str, most: u64) -> Result<Vec<u8>, String> {
+    get_within(url, most, 60)
+}
+
+/// [`get`], giving up after `seconds`.
+pub fn get_within(url: &str, most: u64, seconds: u32) -> Result<Vec<u8>, String> {
     let unreachable = || "The site could not be reached. Check your connection.".to_owned();
     if !url.starts_with("https://") {
         return Err("Only https addresses are opened.".to_owned());
     }
     let mut command = Command::new("curl");
     command
-        .args(["--silent", "--location", "--max-redirs", "5", "--max-time", "60"])
+        // an address with brackets in it is one address, not a pattern
+        .args(["--silent", "--globoff", "--location", "--max-redirs", "5"])
+        .args(["--max-time", &seconds.to_string()])
         .args(["--proto", "=https", "--proto-redir", "=https"])
         .args(["--user-agent", concat!("Fanimate/", env!("CARGO_PKG_VERSION"))])
         .args(["--max-filesize", &most.to_string()])
@@ -136,6 +151,10 @@ pub fn get(url: &str, most: u64) -> Result<Vec<u8>, String> {
         return Err("The file is too large.".to_owned());
     }
     let cut = out.iter().rposition(|b| *b == b'\n').ok_or_else(unreachable)?;
+    // a transfer that broke off or ran out of time still says 200
+    if !status.success() {
+        return Err(unreachable());
+    }
     let code = std::str::from_utf8(&out[cut + 1..])
         .unwrap_or("")
         .trim()
@@ -191,6 +210,14 @@ mod tests {
         assert_eq!(found[1].license, "Public domain");
         assert!(parse("<html>").is_err());
         assert!(parse("{}").is_err());
+    }
+
+    #[test]
+    fn a_long_query_is_cut_between_letters() {
+        let url = search_url(&"\u{6728}".repeat(100));
+        let words = url.split("?q=").nth(1).unwrap().split('&').next().unwrap();
+        // whole letters only: three bytes, nine characters each
+        assert_eq!(words.len() % 9, 0, "{}", words.len());
     }
 
     #[test]

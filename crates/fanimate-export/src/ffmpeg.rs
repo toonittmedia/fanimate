@@ -58,11 +58,26 @@ fn usual_places() -> Vec<PathBuf> {
     places
 }
 
+static PREFERRED: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Remember the program chosen in Preferences, for the work that is not
+/// handed it: single frames, sprite sheets and thumbnails of video layers.
+pub fn prefer(chosen: Option<&Path>) {
+    let mut preferred = PREFERRED.lock().unwrap_or_else(|e| e.into_inner());
+    if preferred.as_deref() != chosen {
+        *preferred = chosen.map(Path::to_path_buf);
+    }
+}
+
 /// The FFmpeg to use: `chosen` (from Preferences) if it exists, else the
 /// first on PATH, else one in the usual places.
 pub fn find(chosen: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = chosen {
         return p.is_file().then(|| p.to_path_buf());
+    }
+    let preferred = PREFERRED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(p) = preferred.filter(|p| p.is_file()) {
+        return Some(p);
     }
     let on_path = std::env::var_os("PATH")
         .map(|p| {

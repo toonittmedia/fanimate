@@ -242,9 +242,18 @@ pub fn locate(source: &str, fingerprint_wanted: &str, project: Option<&Path>) ->
         return Some(path.to_path_buf());
     }
     // a project moved to another computer with its footage next to it
-    let name = source.rsplit(['/', '\\']).next()?;
-    let beside = project?.parent()?.join(name);
-    same(&beside).then_some(beside)
+    // the file name alone: `C:clip.mp4` would leave the folder on Windows
+    let name = Path::new(source.rsplit(['/', '\\']).next()?).file_name()?;
+    let project = project?;
+    // `.` and `..` name the project's folder and have no parent to take
+    let folder = match project.file_name() {
+        Some(_) => project.parent()?.to_path_buf(),
+        None => project.join(".."),
+    };
+    let beside = folder.join(name);
+    // in full, also for a project opened by its bare file name: a name with
+    // no folder is not looked at again
+    same(&beside).then(|| std::path::absolute(&beside).unwrap_or(beside))
 }
 
 /// Read the files of the clips an import placed without reading them, for a
@@ -286,6 +295,29 @@ pub fn read_unread(doc: &mut Document, ffmpeg: &Path, project: Option<&Path>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_folder_given_as_dots_looks_beside_itself() {
+        let unread = fanimate_core::video::unread_fingerprint("Cargo.toml");
+        // beside `..` is two up from here, the workspace
+        let found = locate("Cargo.toml", &unread, Some(Path::new(".."))).unwrap();
+        assert_eq!(
+            found.canonicalize().unwrap(),
+            Path::new("../../Cargo.toml").canonicalize().unwrap()
+        );
+        if cfg!(windows) {
+            let found = locate("C:Cargo.toml", &unread, Some(Path::new("Cargo.toml")));
+            assert!(found.is_some_and(|f| f.is_absolute()));
+        }
+    }
+
+    #[test]
+    fn footage_beside_a_project_named_without_a_folder_is_found_in_full() {
+        // the tests run in the crate's folder
+        let unread = fanimate_core::video::unread_fingerprint("Cargo.toml");
+        let found = locate("Cargo.toml", &unread, Some(Path::new("Cargo.toml"))).unwrap();
+        assert!(found.is_absolute(), "{found:?}");
+    }
 
     const LISTING: &str = "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'file:a.mp4':
   Duration: 00:01:02.50, start: 0.000000, bitrate: 2000 kb/s

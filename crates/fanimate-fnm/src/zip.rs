@@ -59,6 +59,12 @@ fn u32_at(b: &[u8], at: usize) -> Option<usize> {
     Some(u32::from_le_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize)
 }
 
+/// Whether the four bytes at `at` are `signature`.
+fn signature_at(bytes: &[u8], at: usize, signature: &[u8; 4]) -> bool {
+    // the end record can state any offset, up to all of a 32-bit memory
+    at.checked_add(4).and_then(|end| bytes.get(at..end)) == Some(signature)
+}
+
 /// Whether `bytes` start like a ZIP archive.
 pub fn is_zip(bytes: &[u8]) -> bool {
     bytes.starts_with(LOCAL)
@@ -70,13 +76,13 @@ impl<'a> Archive<'a> {
         const CUT: &str = "the archive's table of contents is cut short";
         let end = bytes.windows(4).rposition(|w| w == END).ok_or(NO_TABLE)?;
         let mut at = u32_at(bytes, end + 16).ok_or(CUT)?;
-        if bytes.get(at..at + 4) != Some(CENTRAL) {
+        if !signature_at(bytes, at, CENTRAL) {
             // the stated offset is wrong: use the first directory entry
             at = bytes.windows(4).position(|w| w == CENTRAL).ok_or(NO_TABLE)?;
         }
         let mut entries = BTreeMap::new();
         let mut duplicates = Vec::new();
-        while bytes.get(at..at + 4) == Some(CENTRAL) {
+        while signature_at(bytes, at, CENTRAL) {
             let fields = (
                 u16_at(bytes, at + 10),
                 u32_at(bytes, at + 16),
@@ -366,6 +372,10 @@ impl<W: std::io::Write + std::io::Seek> Stream<W> {
             };
             entry.crc = crc32_add(entry.crc, &buf[..n]);
             entry.size += n as u64;
+            // said at once, not after gigabytes more
+            if entry.header + 30 + u64::from(name_len) + entry.size >= u64::from(u32::MAX) {
+                return Err(too_big());
+            }
             self.out.write_all(&buf[..n])?;
             if !step(n as u64) {
                 return Err(Error::new(ErrorKind::Interrupted, "cancelled"));
@@ -416,6 +426,10 @@ impl<W: std::io::Write + std::io::Seek> Stream<W> {
         let too_big = |_| std::io::Error::other("too large for a zip file (over 4 GB)");
         let at = u32::try_from(self.out.stream_position()?).map_err(too_big)?;
         let len = u32::try_from(self.central.len()).map_err(too_big)?;
+        // the whole file, end record and all, stays below the ZIP64 marker
+        if u64::from(at) + u64::from(len) + 22 >= u64::from(u32::MAX) {
+            return Err(std::io::Error::other("too large for a zip file (over 4 GB)"));
+        }
         self.out.write_all(&self.central)?;
         self.out.write_all(END)?;
         self.out.write_all(&[0; 4])?;
@@ -453,6 +467,51 @@ mod tests {
         let mut zip = Stream::new(std::io::Cursor::new(Vec::new()), "");
         let stopped = zip.add("x", &mut big.as_slice(), &mut |_| false).unwrap_err();
         assert_eq!(stopped.kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    /// A file that keeps nothing, already `at` bytes long.
+    struct Far(u64);
+
+    impl std::io::Write for Far {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len() as u64;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl std::io::Seek for Far {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            if let std::io::SeekFrom::Start(at) = to {
+                self.0 = at;
+            }
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn a_stream_never_ends_past_what_a_zip_can_say() {
+        let zip = Stream::new(Far(u64::from(u32::MAX) - 10), "");
+        assert!(zip.finish().is_err());
+
+        // and an entry that cannot fit stops as soon as that is known
+        let mut zip = Stream::new(Far(u64::from(u32::MAX) - 1000), "");
+        let mut told = 0;
+        let entry = vec![0u8; 1 << 20];
+        let big = zip.add("big", &mut entry.as_slice(), &mut |n| {
+            told += n;
+            true
+        });
+        assert!(big.is_err());
+        assert_eq!(told, 0);
+    }
+
+    #[test]
+    fn a_directory_offset_at_the_end_of_memory_is_not_a_panic() {
+        assert!(!signature_at(b"PK", usize::MAX, CENTRAL));
+        assert!(!signature_at(b"PK", usize::MAX - 2, CENTRAL));
     }
 
     #[test]

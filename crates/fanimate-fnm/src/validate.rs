@@ -658,6 +658,7 @@ impl Checker {
                 skeleton.actions = actions;
                 self.controllers(&mut skeleton.controllers, &loc, action_count, end);
                 self.springs(skeleton, &loc, end);
+                self.gestures(skeleton, &loc, end);
                 let siblings = children.len();
                 for child in children {
                     self.layer(child, end, Some(n), siblings);
@@ -705,6 +706,37 @@ impl Checker {
             );
             if self.repair {
                 skeleton.springs = sound;
+            }
+        }
+    }
+
+    /// Remembered talking gestures: a bone that is there, frames in order and
+    /// sound keys, and no more records than are kept.
+    fn gestures(&mut self, skeleton: &mut fanimate_core::Skeleton, loc: &str, end: i32) {
+        if skeleton.gestures.is_empty() {
+            return;
+        }
+        let ids: Vec<u32> = skeleton.bones.iter().map(|b| b.id).collect();
+        let mut sound = skeleton.gestures.clone();
+        sound.retain(|r| ids.contains(&r.bone) && r.start >= 0 && r.end >= r.start);
+        sound.drain(..sound.len().saturating_sub(fanimate_core::MAX_GESTURE_RECORDS));
+        for record in &mut sound {
+            for keys in [&mut record.before, &mut record.after] {
+                let mut channel = Channel::new(0.0);
+                channel.keys = std::mem::take(keys);
+                self.channel(&mut channel, loc, "talking gesture keys", end);
+                *keys = channel.keys;
+            }
+        }
+        if sound != skeleton.gestures {
+            self.issue(
+                Severity::Warning,
+                loc,
+                "saved talking gesture records name missing bones or bad values; they are tidied".into(),
+                true,
+            );
+            if self.repair {
+                skeleton.gestures = sound;
             }
         }
     }

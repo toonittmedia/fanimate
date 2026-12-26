@@ -5,6 +5,8 @@
 //! stream mixes every audible audio layer on the fly from the frame
 //! playback started at, so a long scene needs no big buffer. A loop or a
 //! jump moves the stream that is open: opening the device can take a second.
+//! It is opened on a thread of its own, which keeps every stream, so the
+//! window never waits for the device.
 //! A missing sound device is not an error: playback goes on silently, and
 //! the device is tried again at the next Play.
 //!
@@ -14,7 +16,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -102,12 +105,14 @@ struct Scrub {
     _stream: Output,
     cue: Arc<Cue>,
     /// What the stream was built to play (see [`signature`]).
-    built_for: Vec<(String, u64, u32, u64)>,
+    built_for: Signature,
     used: Instant,
 }
 
+type Signature = Vec<(String, u64, u32, (u64, u64))>;
+
 /// What would make a scrub stream stale: which sounds, where, how loud.
-fn signature(voices: &[Voice]) -> Vec<(String, u64, u32, u64)> {
+fn signature(voices: &[Voice]) -> Signature {
     voices
         .iter()
         .map(|v| {
@@ -115,7 +120,7 @@ fn signature(voices: &[Voice]) -> Vec<(String, u64, u32, u64)> {
                 v.heard.media.clone(),
                 v.start_seconds.to_bits(),
                 v.heard.volume.to_bits(),
-                v.heard.offset.to_bits() ^ v.heard.length.to_bits(),
+                (v.heard.offset.to_bits(), v.heard.length.to_bits()),
             )
         })
         .collect()
@@ -124,8 +129,15 @@ fn signature(voices: &[Voice]) -> Vec<(String, u64, u32, u64)> {
 /// Per timeline frame, the lowest and highest sample.
 pub type Peaks = Arc<Vec<(f32, f32)>>;
 
-/// An open output stream: held for its sound, dropping it closes the device.
-type Output = Box<dyn std::any::Any>;
+/// A stream the panel holds: dropping it closes the device.
+trait Held {
+    /// The device could not be opened.
+    fn failed(&self) -> bool {
+        false
+    }
+}
+
+type Output = Box<dyn Held>;
 type Opener = Box<dyn FnMut(Vec<Voice>, Source) -> Result<Output, String>>;
 
 pub struct Audio {
@@ -149,7 +161,7 @@ pub struct Audio {
 impl Default for Audio {
     fn default() -> Self {
         Self {
-            open: Box::new(|voices, source| Ok(Box::new(play(voices, source)?))),
+            open: on_sound_thread(open_device),
             decoded: HashMap::new(),
             clips: HashMap::new(),
             peaks: HashMap::new(),
@@ -218,6 +230,15 @@ impl Audio {
             self.failed = false;
         }
         self.was_playing = playing;
+        // the sound thread says later when the device would not open
+        if self.stream.as_ref().is_some_and(|s| s.0.failed()) {
+            self.stream = None;
+            self.failed = true;
+        }
+        if self.scrub.as_ref().is_some_and(|s| s._stream.failed()) {
+            self.scrub = None;
+            self.failed = true;
+        }
         if !playing {
             self.stream = None;
             if scrubbing && moved {
@@ -327,8 +348,150 @@ enum Source {
     Scrub(Arc<Cue>, f64),
 }
 
-/// Start a stream of `voices` on the default device.
-fn play(voices: Vec<Voice>, source: Source) -> Result<cpal::Stream, String> {
+/// An open stream that is not sounding yet.
+trait Ready {
+    fn start(&self) -> Result<(), String>;
+}
+
+impl Ready for cpal::Stream {
+    fn start(&self) -> Result<(), String> {
+        self.play().map_err(|e| e.to_string())
+    }
+}
+
+/// What the panel and the sound thread both know about one stream.
+#[derive(Default)]
+struct State {
+    closed: AtomicBool,
+    failed: AtomicBool,
+}
+
+enum Order {
+    Open {
+        id: u64,
+        voices: Vec<Voice>,
+        source: Source,
+        state: Arc<State>,
+        asked: Instant,
+    },
+    Close(u64),
+}
+
+struct Handle {
+    id: u64,
+    state: Arc<State>,
+    orders: Sender<Order>,
+}
+
+impl Held for Handle {
+    fn failed(&self) -> bool {
+        self.state.failed.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        self.state.closed.store(true, Ordering::Release);
+        let _ = self.orders.send(Order::Close(self.id));
+    }
+}
+
+/// An opener that hands the work to one thread, started at the first sound.
+/// Streams are made, held and dropped there, as not every system lets one
+/// move between threads.
+fn on_sound_thread<S: Ready + 'static>(device: fn(Vec<Voice>, Source) -> Result<S, String>) -> Opener {
+    let mut thread: Option<Sender<Order>> = None;
+    let mut next = 0;
+    Box::new(move |voices, source| {
+        if thread.is_none() {
+            let (orders, inbox) = channel::<Order>();
+            std::thread::Builder::new()
+                .name("fanimate-sound".into())
+                .spawn(move || {
+                    let mut open = HashMap::new();
+                    for order in inbox {
+                        match order {
+                            Order::Open {
+                                id,
+                                voices,
+                                source,
+                                state,
+                                asked,
+                            } => {
+                                if state.closed.load(Ordering::Acquire) {
+                                    continue;
+                                }
+                                match start(device, voices, source, &state, asked) {
+                                    Ok(Some(stream)) => {
+                                        open.insert(id, stream);
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        // no device or no permission: keep animating, silently
+                                        log::warn!("sound could not play: {e}");
+                                        state.failed.store(true, Ordering::Release);
+                                    }
+                                }
+                            }
+                            Order::Close(id) => {
+                                open.remove(&id);
+                            }
+                        }
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            thread = Some(orders);
+        }
+        let orders = thread.clone().ok_or("no sound thread")?;
+        next += 1;
+        let state = Arc::new(State::default());
+        orders
+            .send(Order::Open {
+                id: next,
+                voices,
+                source,
+                state: state.clone(),
+                asked: Instant::now(),
+            })
+            .map_err(|_| "the sound thread stopped")?;
+        Ok(Box::new(Handle {
+            id: next,
+            state,
+            orders,
+        }))
+    })
+}
+
+/// Open and start one stream, `None` when it was let go while opening.
+/// Playback has run on meanwhile, so its cue is moved on by as long.
+fn start<S: Ready>(
+    device: fn(Vec<Voice>, Source) -> Result<S, String>,
+    voices: Vec<Voice>,
+    source: Source,
+    state: &State,
+    asked: Instant,
+) -> Result<Option<S>, String> {
+    let cue = match &source {
+        Source::From(cue) => Some((cue.clone(), cue.number.load(Ordering::Acquire))),
+        Source::Scrub(..) => None,
+    };
+    let stream = device(voices, source)?;
+    if state.closed.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    // a loop or a jump while it opened has already moved it
+    if let Some((cue, number)) = cue
+        && cue.number.load(Ordering::Acquire) == number
+    {
+        let from = f64::from_bits(cue.from.load(Ordering::Relaxed));
+        cue.play(from + asked.elapsed().as_secs_f64());
+    }
+    stream.start()?;
+    Ok(Some(stream))
+}
+
+/// Open a stream of `voices` on the default device.
+fn open_device(voices: Vec<Voice>, source: Source) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or("no sound output device")?;
     let config = device.default_output_config().map_err(|e| e.to_string())?;
@@ -341,8 +504,18 @@ fn play(voices: Vec<Voice>, source: Source) -> Result<cpal::Stream, String> {
         cpal::SampleFormat::I32 => build::<i32>(&device, &config, voices, source),
         other => return Err(format!("sound output format {other} is not supported")),
     }?;
-    stream.play().map_err(|e| e.to_string())?;
     Ok(stream)
+}
+
+/// What output channel `i` of `channels` plays: both sides mixed on one
+/// speaker, and left and right in front only on a surround system.
+fn speaker(i: usize, channels: usize, l: f32, r: f32) -> f32 {
+    match i {
+        0 if channels == 1 => (l + r) / 2.0,
+        0 => l,
+        1 => r,
+        _ => 0.0,
+    }
 }
 
 fn build<T>(
@@ -379,7 +552,7 @@ where
                         }
                     }
                     for (i, s) in frame.iter_mut().enumerate() {
-                        let x = if i % 2 == 0 { l } else { r };
+                        let x = speaker(i, channels, l, r);
                         *s = T::from_sample(x.clamp(-1.0, 1.0));
                     }
                 }
@@ -431,6 +604,58 @@ mod tests {
         assert!(grain.next(&cue, rate).is_some());
         cue.play(3.0);
         assert_eq!(grain.next(&cue, rate).map(|(t, _)| t), Some(3.0));
+    }
+
+    impl Held for () {}
+
+    struct Silent;
+
+    impl Ready for Silent {
+        fn start(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn slow(_: Vec<Voice>, _: Source) -> Result<Silent, String> {
+        std::thread::sleep(Duration::from_millis(400));
+        Ok(Silent)
+    }
+
+    fn broken(_: Vec<Voice>, _: Source) -> Result<Silent, String> {
+        Err("no sound output device".into())
+    }
+
+    #[test]
+    fn play_does_not_wait_for_the_device_and_the_sound_catches_up() {
+        let mut audio = Audio {
+            open: on_sound_thread(slow),
+            ..Audio::default()
+        };
+        let doc = with_sound();
+        let asked = Instant::now();
+        audio.follow(&doc, true, false, 1.0);
+        assert!(
+            asked.elapsed() < Duration::from_millis(200),
+            "{:?}",
+            asked.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(700));
+        let (_, cue) = audio.stream.as_ref().expect("a stream");
+        let from = f64::from_bits(cue.from.load(Ordering::Relaxed));
+        assert!(from >= 0.1 + 0.39, "moved on by the time it took: {from}");
+    }
+
+    #[test]
+    fn a_device_that_will_not_open_is_noticed_later() {
+        let mut audio = Audio {
+            open: on_sound_thread(broken),
+            ..Audio::default()
+        };
+        let doc = with_sound();
+        audio.follow(&doc, true, false, 1.0);
+        std::thread::sleep(Duration::from_millis(200));
+        audio.follow(&doc, true, false, 2.0);
+        assert!(audio.failed && audio.stream.is_none());
     }
 
     /// An `Audio` on a device that only counts what is opened, and fails
@@ -489,6 +714,33 @@ mod tests {
         audio.follow(&doc, true, false, 2.0);
         assert_eq!(opened.get(), 2);
         assert!(audio.stream.is_some());
+    }
+
+    #[test]
+    fn one_speaker_hears_both_sides_and_surround_only_in_front() {
+        assert_eq!(speaker(0, 1, 1.0, 0.0), 0.5);
+        let six: Vec<f32> = (0..6).map(|i| speaker(i, 6, 0.5, 0.25)).collect();
+        assert_eq!(six, [0.5, 0.25, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_trim_changed_to_match_its_length_is_heard_anew() {
+        let trimmed = |offset: f64, length: f64| {
+            let doc = with_sound();
+            let mut heard = fanimate_export::sound::audible(&doc).remove(0);
+            (heard.offset, heard.length) = (offset, length);
+            let sound = Arc::new(Decoded {
+                rate: 100,
+                channels: 1,
+                samples: vec![0.0],
+            });
+            signature(&[Voice {
+                sound,
+                start_seconds: 0.0,
+                heard,
+            }])
+        };
+        assert_ne!(trimmed(1.0, 1.0), trimmed(2.0, 2.0));
     }
 
     #[test]

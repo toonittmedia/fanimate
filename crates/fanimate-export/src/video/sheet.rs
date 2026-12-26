@@ -87,7 +87,8 @@ pub fn sheet(ffmpeg: &Path, source: &Path, probe: &Probe, times: &[f32]) -> Resu
     })
 }
 
-/// The frame at `time`, scaled to a cell.
+/// The frame at `time`, scaled to a cell. The sound can run on past the last
+/// picture, so a time with none shows the last one before it.
 fn one(
     ffmpeg: &Path,
     source: &Path,
@@ -95,10 +96,29 @@ fn one(
     width: u32,
     height: u32,
 ) -> Result<image::RgbaImage, VideoError> {
+    let mut result = grab(ffmpeg, source, time, width, height, "");
+    for back in [1.0, 4.0, 16.0, 64.0] {
+        if result.is_ok() {
+            break;
+        }
+        // turned round, the first picture out is the last there is
+        result = grab(ffmpeg, source, (time - back).max(0.0), width, height, ",reverse");
+    }
+    result
+}
+
+fn grab(
+    ffmpeg: &Path,
+    source: &Path,
+    time: f32,
+    width: u32,
+    height: u32,
+    then: &str,
+) -> Result<image::RgbaImage, VideoError> {
     let mut cmd = command(ffmpeg);
     cmd.args(["-loglevel", "error", "-ss", &format!("{time:.3}")]);
     input(&mut cmd, source);
-    let scale = format!("scale={width}:{height},setsar=1");
+    let scale = format!("scale={width}:{height},setsar=1{then}");
     cmd.args(["-map", "0:V:0", "-frames:v", "1", "-vf", &scale]);
     cmd.args(["-f", "image2pipe", "-c:v", "png", "pipe:1"]);
     let mut child = cmd

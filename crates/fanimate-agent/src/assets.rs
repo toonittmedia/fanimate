@@ -93,7 +93,9 @@ pub fn resolve(folders: &[PathBuf], id: &str) -> Result<PathBuf, String> {
     let root = folders[at].canonicalize().map_err(|_| refused())?;
     let mut path = root.clone();
     for part in parts.filter(|p| !p.is_empty()) {
-        if part == "." || part == ".." || part.contains(['\\', ':', '\0']) {
+        // a colon or a backslash is part of an ordinary name except on Windows
+        let split = cfg!(windows) && part.contains(['\\', ':']);
+        if part == "." || part == ".." || split || part.contains('\0') {
             return Err(refused());
         }
         path.push(part);
@@ -104,10 +106,21 @@ pub fn resolve(folders: &[PathBuf], id: &str) -> Result<PathBuf, String> {
         }
     }
     let real = path.canonicalize().map_err(|_| refused())?;
-    if !real.starts_with(&root) {
+    // again with the real names: Windows also answers to a second, short
+    // name, which hides the dot a hidden file begins with
+    let Ok(below) = real.strip_prefix(&root) else {
         return Err(refused());
+    };
+    let mut step = root.clone();
+    for part in below.components() {
+        step.push(part);
+        let meta = std::fs::symlink_metadata(&step).map_err(|_| refused())?;
+        if hidden(&part.as_os_str().to_string_lossy(), &meta) {
+            return Err(refused());
+        }
     }
-    if real.is_file() && !kind_is_offered(&real.to_string_lossy()) {
+    // a folder, or a file of an offered kind: opening a pipe would never end
+    if !real.is_dir() && !(real.is_file() && kind_is_offered(&real.to_string_lossy())) {
         return Err(refused());
     }
     Ok(real)
@@ -289,6 +302,39 @@ mod tests {
         // removing the junction itself, never what it points at
         #[cfg(windows)]
         std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Windows gives a dot file a second, short name with no dot.
+    #[cfg(windows)]
+    #[test]
+    fn a_hidden_file_is_not_reached_by_its_short_name() {
+        let dir = tree("short");
+        std::fs::create_dir_all(dir.join("Props/.private")).unwrap();
+        std::fs::write(dir.join("Props/.private/key.png"), "k").unwrap();
+        let folders = [dir.join("Props")];
+        for short in ["Props/HIDDEN~1.PNG", "Props/PRIVAT~1/key.png"] {
+            // only on a drive that makes short names
+            let on_disk = dir.join(short);
+            if on_disk.exists() {
+                assert!(read(&folders, short).is_err(), "{short}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_not_a_file_to_open_and_a_colon_is_a_name() {
+        let dir = tree("pipe");
+        let folders = [dir.join("Props")];
+        let pipe = std::process::Command::new("mkfifo")
+            .arg(dir.join("Props/pipe"))
+            .status();
+        assert!(pipe.unwrap().success());
+        assert!(resolve(&folders, "Props/pipe").is_err());
+        std::fs::write(dir.join("Props/walk 1:2.png"), "w").unwrap();
+        assert!(read(&folders, "Props/walk 1:2.png").is_ok());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

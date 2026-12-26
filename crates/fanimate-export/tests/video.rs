@@ -24,6 +24,54 @@ fn clip(ffmpeg: &Path, out: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Sound that runs on past the last picture, as phones and screen recorders
+/// write it.
+#[test]
+fn a_clip_whose_sound_is_longer_than_its_picture_is_read_to_the_end() {
+    let (Some(tool), Ok(gpu)) = (ffmpeg::find(None), fanimate_render::Gpu::headless()) else {
+        eprintln!("no FFmpeg or no graphics adapter; skipping");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("fanimate-long-sound-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("long.mp4");
+    let made = ffmpeg::command(&tool)
+        .args(["-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "color=red:size=64x64:rate=10:duration=1"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=500:duration=2"])
+        .args(["-c:v", "mpeg4", "-c:a", "aac"])
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let probe = video::probe(&tool, &source).unwrap();
+    let times = video::sheet::times(&probe, None, None, video::sheet::FRAMES).unwrap();
+    video::sheet::sheet(&tool, &source, &probe, &times).expect("a sheet of the whole clip");
+
+    let mut doc = Document::new("v", 64.0, 64.0, 10.0);
+    let layer = doc.new_layer(
+        "take",
+        LayerKind::Video(Video {
+            source: source.display().to_string(),
+            fingerprint: video::fingerprint(&source).unwrap(),
+            width: 64.0,
+            height: 64.0,
+            pixels: [64, 64],
+            source_fps: 10.0,
+            duration: probe.duration,
+            start: 1,
+            trim_in: 0.0,
+            trim_out: probe.duration,
+            sound: true,
+            volume: 1.0,
+        }),
+    );
+    doc.layers.push(layer);
+    let shot = video::originals::render_to_rgba(&gpu, &doc, 19.0, 64, 64, None).expect("the last frames");
+    assert!(shot[0] > 200 && shot[2] < 60, "{:?}", &shot[..4]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn a_clip_is_read_proxied_and_exported_from_the_original() {
     let Some(tool) = ffmpeg::find(None) else {

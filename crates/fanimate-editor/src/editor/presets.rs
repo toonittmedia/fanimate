@@ -7,10 +7,10 @@
 
 use fanimate_core::anim::{Channel, KeyList};
 use fanimate_core::autorig::{Side, side_of};
-use fanimate_core::motion::{self, Motion, RunOptions, WalkOptions};
+use fanimate_core::motion::{self, Join, Motion, RunOptions, WalkOptions};
 use fanimate_core::{
-    Affine2, ChannelId, Color, Easing, Frame, Interpolation, Keying, Layer, LayerId, LayerKind, Path,
-    REST_FRAME, Shape, Skeleton, Stroke, Style, StylePreset, Vec2,
+    Affine2, ChannelId, Color, Easing, Frame, GestureRecord, Interpolation, Keying, Layer, LayerId,
+    LayerKind, MAX_GESTURE_RECORDS, Path, REST_FRAME, Shape, Skeleton, Stroke, Style, StylePreset, Vec2,
 };
 
 use std::f32::consts::{PI, TAU};
@@ -19,17 +19,6 @@ use super::{Editor, MouthCue, StatusKind};
 
 /// The longest movement one call writes, in frames.
 const MAX_PRESET_FRAMES: Frame = 2_400;
-
-/// The keys of an arm before and after a gesture was laid over a movement, so
-/// that the next gesture there can start from the movement again.
-#[derive(Clone, Debug)]
-pub(super) struct GestureKeys {
-    rig: LayerId,
-    bone: u32,
-    span: (Frame, Frame),
-    before: Vec<fanimate_core::Key<f32>>,
-    after: Vec<fanimate_core::Key<f32>>,
-}
 
 /// What a movement did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,28 +116,6 @@ fn clear_range<T: fanimate_core::anim::Animatable>(
     if let Some(value) = held {
         channel.write(first - 1, value, keying);
     }
-}
-
-/// Where an earlier movement that began on `first` ends, when it runs past
-/// `last`: the keys that follow on within `gap` frames of each other. A
-/// movement applied again clears that far, so nothing of the old one is left.
-fn run_end<T: fanimate_core::anim::Animatable>(
-    channel: &Channel<T>,
-    first: Frame,
-    last: Frame,
-    gap: Frame,
-) -> Frame {
-    if !channel.keys.iter().any(|k| k.frame == first) {
-        return last;
-    }
-    let mut end = last;
-    for key in channel.keys.iter().filter(|k| k.frame > last) {
-        if key.frame - end > gap {
-            break;
-        }
-        end = key.frame;
-    }
-    end
 }
 
 /// The fewest frames on end that are taken for a movement and not for keys
@@ -346,8 +313,18 @@ struct Entry {
     standing: Frame,
     /// By bone: its turn, move and length on the frame before the movement.
     bones: Vec<(usize, f32, Vec2, f32)>,
-    /// The rig's height there.
-    height: f32,
+    /// Where the rig is there, and how far sideways it came in that frame.
+    position: Vec2,
+    travel: f32,
+    /// The switches showing their walking drawing there.
+    walking: Vec<LayerId>,
+}
+
+/// How a movement is run on from the one before it.
+struct LeadIn {
+    entry: Option<Entry>,
+    /// Frames spent getting the feet into place, 0 when the rig cannot.
+    frames: Frame,
 }
 
 /// Ease the first frames of a movement out of the pose it was entered from.
@@ -391,6 +368,31 @@ fn walking_child(children: &[Layer]) -> Option<String> {
         .map(|c| c.name.clone())
 }
 
+/// The name of the drawing a switch shows on `frame`.
+fn shown_on(children: &[Layer], switch: &[fanimate_core::Key<String>], frame: Frame) -> Option<String> {
+    fanimate_core::scene::switch_choice(children, switch, frame.max(0) as f32)
+        .and_then(|i| children.get(i))
+        .map(|c| c.name.clone())
+}
+
+/// The drawing to come back to after `walking`: the one shown on `frame`, or
+/// else the last other one before it.
+fn standing_drawing(
+    children: &[Layer],
+    switch: &[fanimate_core::Key<String>],
+    frame: Frame,
+    walking: &str,
+) -> Option<String> {
+    shown_on(children, switch, frame)
+        .filter(|n| n != walking)
+        .or_else(|| {
+            switch
+                .iter()
+                .rfind(|k| k.frame <= frame && k.value != walking)
+                .map(|k| k.value.clone())
+        })
+}
+
 /// Switch layers below `layer` (itself included).
 fn switches(layer: &Layer, out: &mut Vec<LayerId>) {
     if matches!(layer.kind, LayerKind::Switch { .. }) {
@@ -398,6 +400,28 @@ fn switches(layer: &Layer, out: &mut Vec<LayerId>) {
     }
     for child in layer.kind.children().into_iter().flatten() {
         switches(child, out);
+    }
+}
+
+/// Whether a name is that of an eye, and not of an eyebrow.
+fn names_eyes(name: &str) -> bool {
+    has_word(
+        name,
+        &["eye", "eyes", "eyelid", "eyelids", "lid", "lids", "blink"],
+    )
+}
+
+/// Switch layers of eyes below `layer`: the switch, a layer it is in or one of
+/// its drawings is named for them. A mouth with closed teeth is not an eye.
+fn eye_switches(layer: &Layer, inside: bool, out: &mut Vec<LayerId>) {
+    let inside = inside || names_eyes(&layer.name);
+    if let LayerKind::Switch { children, .. } = &layer.kind
+        && (inside || children.iter().any(|c| names_eyes(&c.name)))
+    {
+        out.push(layer.id);
+    }
+    for child in layer.kind.children().into_iter().flatten() {
+        eye_switches(child, inside, out);
     }
 }
 
@@ -509,29 +533,23 @@ impl Editor {
         if !stride.is_finite() {
             return Err("The stride must be a number".into());
         }
+        let skeleton = self.rig_skeleton(rig, first)?;
+        let mut lead = self.lead_in(rig, &skeleton, first, 12.0, last - first);
+        if motion::reshaped(&skeleton, first) {
+            lead.frames = 0;
+        }
         let motion = motion::walk(
-            &self.rig_skeleton(rig, first)?,
+            &skeleton,
             WalkOptions {
                 first,
-                last,
+                last: last - lead.frames,
                 cycle,
                 stride,
                 in_place: settings.in_place,
             },
         )?;
-        self.checkpoint("Walk");
-        let mut notes = motion.notes.clone();
-        let entry = self.entry(rig, &motion.bones, first);
-        self.replace_movements(rig, &motion.bones, first, last);
-        self.stand_up(rig, &motion.bones, first, entry.as_ref());
-        self.write_motion(rig, &motion, Interpolation::Linear, true, last);
-        self.ease_in(rig, first, last, entry.as_ref());
-        // the standing drawing comes back once the walk is at rest
-        self.switch_to_walking(rig, first, last, motion.settled, last);
-        if let Some(note) = self.limit_note(rig, &motion) {
-            notes.push(note);
-        }
-        Ok(PresetReport { first, last, notes })
+        let travelling = !settings.in_place || motion.hips.is_none();
+        Ok(self.apply_body(rig, "Walk", &skeleton, motion, travelling, lead))
     }
 
     /// The rig's skeleton as a movement from `first` should find it.
@@ -570,20 +588,22 @@ impl Editor {
         if !stride.is_finite() {
             return Err("The stride must be a number".into());
         }
+        let skeleton = self.rig_skeleton(rig, first)?;
+        let mut lead = self.lead_in(rig, &skeleton, first, 10.0, last - first);
+        if motion::reshaped(&skeleton, first) {
+            lead.frames = 0;
+        }
         let motion = motion::run(
-            &self.rig_skeleton(rig, first)?,
+            &skeleton,
             RunOptions {
                 first,
-                last,
+                last: last - lead.frames,
                 cycle,
                 stride,
                 in_place: settings.in_place,
             },
         )?;
-        let done = self.apply_body(rig, "Run", &motion, true);
-        let last = done.last;
-        self.switch_to_walking(rig, first, last, motion.settled, last);
-        Ok(done)
+        Ok(self.apply_body(rig, "Run", &skeleton, motion, !settings.in_place, lead))
     }
 
     /// Jump on the spot from `start`. `height` is how high the feet go as a
@@ -601,8 +621,10 @@ impl Editor {
             return Err("A jump is 0.05 to 2 times as high as the legs are long".into());
         }
         let first = start.unwrap_or_else(|| self.current_frame()).max(1);
-        let motion = motion::jump(&self.rig_skeleton(rig, first)?, first, height, self.rate())?;
-        Ok(self.apply_body(rig, "Jump", &motion, false))
+        let skeleton = self.rig_skeleton(rig, first)?;
+        let motion = motion::jump(&skeleton, first, height, self.rate())?;
+        let lead = self.lead_in(rig, &skeleton, first, 10.0, MAX_PRESET_FRAMES);
+        Ok(self.apply_body(rig, "Jump", &skeleton, motion, false, lead))
     }
 
     /// Breathing and shifting weight from `start` to `end`, as a loop.
@@ -622,8 +644,10 @@ impl Editor {
         }
         let breath = breath * self.doc.fps;
         let (first, last) = self.preset_range(start, end, breath as Frame);
-        let motion = motion::idle(&self.rig_skeleton(rig, first)?, first, last, breath)?;
-        Ok(self.apply_body(rig, "Idle", &motion, false))
+        let skeleton = self.rig_skeleton(rig, first)?;
+        let motion = motion::idle(&skeleton, first, last, breath)?;
+        let lead = self.lead_in(rig, &skeleton, first, 10.0, last - first);
+        Ok(self.apply_body(rig, "Idle", &skeleton, motion, false, lead))
     }
 
     /// A hand gesture for a speaking character from `start`, marking `beats`
@@ -638,47 +662,149 @@ impl Editor {
         let rig = self.motion_rig(target)?;
         self.unlocked(rig)?;
         let first = start.unwrap_or_else(|| self.current_frame()).max(1);
+        let skeleton = self.rig_skeleton(rig, first)?;
         let motion = motion::talk(
-            &self.rig_skeleton(rig, first)?,
+            &skeleton,
             first,
             beats.unwrap_or(3),
             right.unwrap_or(true),
             self.rate(),
         )?;
-        Ok(self.apply_body(rig, "Talk gesture", &motion, false))
+        let lead = LeadIn {
+            entry: None,
+            frames: 0,
+        };
+        Ok(self.apply_body(rig, "Talk gesture", &skeleton, motion, false, lead))
+    }
+
+    /// The pose a movement is entered from and the frames the feet need to get
+    /// ready, about `frames` 24ths of a second, within `room`.
+    fn lead_in(&self, rig: LayerId, skeleton: &Skeleton, first: Frame, frames: f32, room: Frame) -> LeadIn {
+        let entry = self.entry(rig, &motion::body_bones(skeleton), first);
+        let frames = (frames * self.rate()).round() as Frame;
+        let can = entry.is_some() && motion::can_join(skeleton) && room >= frames + 8;
+        LeadIn {
+            entry,
+            frames: if can { frames } else { 0 },
+        }
     }
 
     /// Write a movement that has a key on every frame, as one undo step.
+    /// `skeleton` is the rig it was worked out from.
     fn apply_body(
         &mut self,
         rig: LayerId,
         label: &'static str,
-        motion: &Motion,
+        skeleton: &Skeleton,
+        mut motion: Motion,
         move_rig: bool,
+        lead: LeadIn,
     ) -> PresetReport {
         let first = motion.frames.first().map_or(1, |f| f.frame);
-        let last = motion.frames.last().map_or(first, |f| f.frame);
+        let mut last = motion.frames.last().map_or(first, |f| f.frame);
+        // a walk or a run shows the side-on drawing itself
+        let travels = matches!(label, "Walk" | "Run");
         self.checkpoint(label);
         if !motion.lead.is_empty() && self.moving_legs(rig, first, last) {
-            self.take_back_gestures(rig, motion, first, last);
-            self.write_gesture(rig, motion);
+            self.take_back_gestures(rig, &motion, first, last);
+            self.write_gesture(rig, &motion);
         } else {
             // a gesture moves only the upper body: the legs stay as they are
-            let entry = if motion.lead.is_empty() {
-                self.entry(rig, &motion.bones, first)
-            } else {
-                None
-            };
-            self.replace_movements(rig, &motion.bones, first, last);
-            self.stand_up(rig, &motion.bones, first, entry.as_ref());
-            self.write_motion(rig, motion, Interpolation::Linear, move_rig, last);
-            self.ease_in(rig, first, last, entry.as_ref());
+            let entry = lead.entry.as_ref();
+            // a walk or a run that is run on ends later than it was worked out
+            let until = last + if travels { lead.frames } else { 0 };
+            self.replace_movements(rig, &motion.bones, first, until);
+            self.stand_up(rig, &motion.bones, first, entry);
+            let joined = entry.filter(|_| lead.frames > 0).map(|e| {
+                let from = self.join_from(rig, skeleton, first, e);
+                let how = if travels { Join::Before } else { Join::Over };
+                (from, how)
+            });
+            if let Some((from, how)) = &joined {
+                motion = motion::join(skeleton, from, motion, *how, lead.frames as u32);
+                last = motion.frames.last().map_or(first, |f| f.frame);
+            }
+            let move_rig = move_rig || motion.frames.iter().any(|f| f.offset.length() > 0.5);
+            self.write_motion(rig, &motion, Interpolation::Linear, move_rig, last);
+            if joined.is_none() {
+                self.ease_in(rig, first, last, entry);
+            } else if !travels && let Some(entry) = entry {
+                // the side-on drawing stays until the feet are nearly together
+                self.keep_walking(&entry.walking, first, first + (lead.frames * 3) / 4);
+            }
+            if travels {
+                // a step is under way before the drawing turns side-on
+                let from = if joined.is_some() {
+                    first + (3.0 * self.rate()).round() as Frame
+                } else {
+                    first
+                };
+                // the standing drawing comes back as the weight settles, or a
+                // little before the feet are still
+                let early = (5.0 * self.rate()).round() as Frame;
+                let back = motion
+                    .swap
+                    .or(motion.settled.map(|at| (at - early).max(from + 1)));
+                self.switch_to_walking(rig, first, from, last, back);
+            }
         }
         let mut notes = motion.notes.clone();
-        if let Some(note) = self.limit_note(rig, motion) {
+        if let Some(note) = self.limit_note(rig, &motion) {
             notes.push(note);
         }
         PresetReport { first, last, notes }
+    }
+
+    /// `entry` as the movement maths reads it, against the rig standing as
+    /// `skeleton` has it on `first`.
+    fn join_from(&self, rig: LayerId, skeleton: &Skeleton, first: Frame, entry: &Entry) -> motion::Entry {
+        let at = first as f32;
+        let mut from = motion::Entry {
+            angles: skeleton.bones.iter().map(|b| b.angle.base).collect(),
+            stretch: vec![1.0; skeleton.bones.len()],
+            hips: Vec2::ZERO,
+            root: Vec2::ZERO,
+            speed: 0.0,
+        };
+        let parts = motion::rig_parts(skeleton);
+        let mut rest = Vec::new();
+        skeleton.rest_pose(&mut rest);
+        for &(b, angle, shift, stretch) in &entry.bones {
+            from.angles[b] = angle;
+            from.stretch[b] = stretch / skeleton.bones[b].stretch_at(at).max(1e-3);
+            if parts.hips == Some(b) {
+                let by = shift - skeleton.bones[b].shift_at(at);
+                let parent = skeleton.bones[b].parent.and_then(|p| rest.get(p));
+                from.hips = parent.map_or(by, |p| p.transform_vector2(by));
+            }
+        }
+        if let Some(layer) = self.doc.find(rig) {
+            let now = layer.transform.sample(at);
+            let turn = Affine2::from_scale_angle_translation(now.scale, now.rotation, Vec2::ZERO);
+            if turn.matrix2.determinant().abs() > 1e-6 {
+                let back = turn.inverse();
+                from.root = back.transform_vector2(entry.position - now.position);
+                from.speed = back.transform_vector2(Vec2::new(entry.travel, 0.0)).x;
+            }
+        }
+        from
+    }
+
+    /// Leave the walking drawing of `switches_shown` up from `first` until
+    /// `until`, where the drawing shown now comes back.
+    fn keep_walking(&mut self, switches_shown: &[LayerId], first: Frame, until: Frame) {
+        for &id in switches_shown {
+            let Some(LayerKind::Switch { children, switch }) = self.doc.find(id).map(|l| &l.kind) else {
+                continue;
+            };
+            let Some(walking) = walking_child(children) else {
+                continue;
+            };
+            let Some(now) = standing_drawing(children, switch, first, &walking) else {
+                continue;
+            };
+            self.write_switch(id, &[(first, walking), (until, now)], None);
+        }
     }
 
     /// The pose a movement from `first` starts in, when an earlier one left the
@@ -704,7 +830,22 @@ impl Editor {
                     )
                 })
                 .collect(),
-            height: layer.transform.sample(at).position.y,
+            position: layer.transform.sample(at).position,
+            travel: layer.transform.sample(at).position.x
+                - layer.transform.sample((first - 2).max(0) as f32).position.x,
+            walking: {
+                let mut found = Vec::new();
+                switches(layer, &mut found);
+                found.retain(|&id| {
+                    let Some(LayerKind::Switch { children, switch }) = self.doc.find(id).map(|l| &l.kind)
+                    else {
+                        return false;
+                    };
+                    walking_child(children).is_some()
+                        && shown_on(children, switch, first - 1) == walking_child(children)
+                });
+                found
+            },
         })
     }
 
@@ -746,7 +887,7 @@ impl Editor {
             }
         }
         let position = &mut layer.transform.position;
-        let height = entry.height;
+        let height = entry.position.y;
         let differs = (position.sample(first as f32).y - height).abs() > 0.5;
         ease_from(position, first, ramp, differs, |to: Vec2, t| {
             Vec2::new(to.x, height + (to.y - height) * t)
@@ -805,28 +946,32 @@ impl Editor {
                     None => channel.write(f.frame, value, keying),
                 }
             }
-            records.push(GestureKeys {
-                rig,
+            records.push(GestureRecord {
                 bone: id,
-                span,
+                start: span.0,
+                end: span.1,
                 before,
                 after: inside(channel),
             });
         }
-        self.gestures.extend(records);
+        skeleton.gestures.extend(records);
+        let over = skeleton.gestures.len().saturating_sub(MAX_GESTURE_RECORDS);
+        skeleton.gestures.drain(..over);
         self.dirty = true;
     }
 
     /// Give a movement back the arm an earlier gesture took over it, where the
-    /// keys are still as that gesture left them. Kept while the project is
-    /// open: the file records only the keys.
+    /// keys are still as that gesture left them. The record is kept in the
+    /// project (see [`GestureRecord`]).
     fn take_back_gestures(&mut self, rig: LayerId, motion: &Motion, first: Frame, last: Frame) {
         let Some(LayerKind::Bone { skeleton, .. }) = self.doc.find_mut(rig).map(|l| &mut l.kind) else {
             return;
         };
         // newest first, so gestures on top of each other come off in turn
-        for record in self.gestures.iter().rev() {
-            if record.rig != rig || record.span.1 < first || record.span.0 > last {
+        let mut records = std::mem::take(&mut skeleton.gestures);
+        for i in (0..records.len()).rev() {
+            let record = &records[i];
+            if record.end < first || record.start > last {
                 continue;
             }
             let Some(bone) = motion
@@ -838,7 +983,7 @@ impl Editor {
                 continue;
             };
             let channel = &mut skeleton.bones[bone].angle;
-            let inside = |k: &fanimate_core::Key<f32>| (record.span.0..=record.span.1).contains(&k.frame);
+            let inside = |k: &fanimate_core::Key<f32>| (record.start..=record.end).contains(&k.frame);
             if !channel.keys.iter().filter(|k| inside(k)).eq(record.after.iter()) {
                 continue;
             }
@@ -846,7 +991,9 @@ impl Editor {
             for key in &record.before {
                 fanimate_core::anim::set_key_in(&mut channel.keys, key.frame, key.value, key.interp);
             }
+            records.remove(i);
         }
+        skeleton.gestures = records;
     }
 
     /// Take away what earlier movements wrote over `first..=last`: the keys of
@@ -931,12 +1078,19 @@ impl Editor {
         };
         let mut motion = motion::wave(skeleton, first, swings.unwrap_or(3), right.unwrap_or(true), rate)?;
         let last = motion.frames.last().map_or(first, |f| f.frame);
-        // an earlier wave from here may have swung for longer
-        let gap = (12.0 * rate).ceil() as Frame + 1;
-        let over = motion
-            .bones
-            .first()
-            .map_or(last, |&b| run_end(&skeleton.bones[b].angle, first, last, gap));
+        // an earlier wave from here may have swung for longer: it is known by
+        // its keys being exactly where such a wave puts them
+        let mut over = last;
+        for longer in (swings.unwrap_or(3) + 1..=12).rev() {
+            let old = motion::wave(skeleton, first, longer, right.unwrap_or(true), rate)?;
+            let end = old.frames.last().map_or(first, |f| f.frame);
+            let keys = &skeleton.bones[old.bones[0]].angle.keys;
+            let there = keys.iter().map(|k| k.frame).filter(|f| (first..=end).contains(f));
+            if there.eq(old.frames.iter().map(|f| f.frame)) {
+                over = end;
+                break;
+            }
+        }
         // begin and end wherever the arm already is
         for (slot, &bone) in motion.bones.iter().enumerate() {
             let angle = &skeleton.bones[bone].angle;
@@ -1045,14 +1199,16 @@ impl Editor {
         (!held.is_empty()).then(|| format!("angle limits held back {}", held.join(", ")))
     }
 
-    /// Show the side-on drawing of every switch in the rig that has one.
+    /// Show the side-on drawing of every switch in the rig that has one, for
+    /// a movement over `first..=last`: from `from`, until `back` when the
+    /// figure comes to rest.
     fn switch_to_walking(
         &mut self,
         rig: LayerId,
         first: Frame,
+        from: Frame,
         last: Frame,
-        settled: Option<Frame>,
-        over: Frame,
+        back: Option<Frame>,
     ) {
         let mut found = Vec::new();
         if let Some(layer) = self.doc.find(rig) {
@@ -1065,27 +1221,27 @@ impl Editor {
             let Some(walking) = walking_child(children) else {
                 continue;
             };
-            let before = fanimate_core::scene::switch_choice(children, switch, (first - 1).max(0) as f32)
-                .and_then(|i| children.get(i))
-                .map(|c| c.name.clone());
+            let held = shown_on(children, switch, first - 1);
+            // coming out of another walk, the drawing to come back to is the
+            // one from before it
+            let before = if held.as_ref() == Some(&walking) {
+                standing_drawing(children, switch, first, &walking)
+            } else {
+                held.clone()
+            };
             let after = last < self.doc.end;
-            let mut keys = vec![(first, walking)];
+            let mut keys = vec![(from, walking)];
+            if let Some(held) = held.filter(|_| first > 0) {
+                keys.insert(0, (first - 1, held));
+            }
             if let Some(before) = before {
-                if first > 0 {
-                    keys.insert(0, (first - 1, before.clone()));
-                }
-                match settled {
-                    // a little before the feet are still, so that the change of
-                    // drawing is lost in the last step rather than seen on its own
-                    Some(at) if at > first => {
-                        let early = (5.0 * self.rate()).round() as Frame;
-                        keys.push(((at - early).max(first + 1), before));
-                    }
+                match back {
+                    Some(at) if at > from => keys.push((at, before)),
                     _ if after => keys.push((last + 1, before)),
                     _ => {}
                 }
             }
-            self.write_switch(id, &keys, Some((first, over)));
+            self.write_switch(id, &keys, Some((first, last)));
         }
     }
 
@@ -1169,7 +1325,17 @@ impl Editor {
             None => self.doc.layers.iter().collect(),
         };
         let mut found = Vec::new();
-        scope.iter().for_each(|l| switches(l, &mut found));
+        scope.iter().for_each(|l| eye_switches(l, false, &mut found));
+        // a switch pointed at is taken at its word
+        if let Some(id) = target
+            && self
+                .doc
+                .find(id)
+                .is_some_and(|l| matches!(l.kind, LayerKind::Switch { .. }))
+            && !found.contains(&id)
+        {
+            found.push(id);
+        }
         let closed: Vec<(LayerId, String, String)> = found
             .iter()
             .filter_map(|&id| {
@@ -1236,14 +1402,6 @@ impl Editor {
                 Some(id) => id,
                 None => self.add_lid(&eye),
             };
-            let mut shows: Vec<(LayerId, f32, f32)> = Vec::new();
-            for &id in &eye.units {
-                if let Some(layer) = self.doc.find(id) {
-                    let seen = layer.opacity.sample(first as f32);
-                    shows.push((id, seen, 0.0));
-                }
-            }
-            shows.push((lid, 0.0, 1.0));
             // where the lids already close in this range, from an earlier blink
             let old: Vec<Frame> = self.doc.find(lid).map_or_else(Vec::new, |l| {
                 l.opacity
@@ -1253,7 +1411,7 @@ impl Editor {
                     .map(|k| k.frame - 1)
                     .collect()
             });
-            for (id, open, shut_to) in shows {
+            for &id in eye.units.iter().chain([&lid]) {
                 let Some(layer) = self.doc.find_mut(id) else {
                     continue;
                 };
@@ -1261,6 +1419,13 @@ impl Editor {
                     .opacity
                     .keys
                     .retain(|k| !old.iter().any(|&t| (t..=t + shut).contains(&k.frame)));
+                // read with the earlier blink gone, or a start on a closed frame
+                // would keep the eyes shut for good
+                let (open, shut_to) = if id == lid {
+                    (0.0, 1.0)
+                } else {
+                    (layer.opacity.sample(first as f32), 0.0)
+                };
                 for &t in &times {
                     clear_range(&mut layer.opacity, t, t + shut, step);
                     layer.opacity.write(t, open, step);
@@ -2129,15 +2294,15 @@ mod tests {
         walk_over(1, 72)(&mut ed, rig_id);
         walk_over(20, 72)(&mut ed, rig_id);
         let y = |ed: &Editor, f: Frame| ed.doc.find(rig_id).unwrap().transform.sample(f as f32).position.y;
+        // past the half second that gathers the feet out of the first walk, it
+        // is the walk a standing figure makes, no lower
         let (mut fresh, ..) = rig();
-        walk_over(20, 72)(&mut fresh, rig_id);
-        // past the frames that ease out of the first walk, it is the walk a
-        // standing figure makes, no lower
+        walk_over(32, 72)(&mut fresh, rig_id);
         assert!(
-            (y(&ed, 30) - y(&fresh, 30)).abs() < 0.01,
+            (y(&ed, 40) - y(&fresh, 40)).abs() < 0.01,
             "{} sank from {}",
-            y(&ed, 30),
-            y(&fresh, 30)
+            y(&ed, 40),
+            y(&fresh, 40)
         );
         let wave = |swings| {
             move |ed: &mut Editor, rig| {
@@ -2296,7 +2461,9 @@ mod tests {
         assert_eq!(shown(&ed, legs, 20), "walking");
         assert_eq!(shown(&ed, legs, 50), "standing");
         assert!(x(&ed, 29) > x(&ed, 1) + 50.0);
-        assert!((x(&ed, 90) - x(&ed, 29)).abs() < 0.01);
+        // the body comes to rest over its front foot and stays there
+        assert!(x(&ed, 40) >= x(&ed, 29) - 0.01);
+        assert!((x(&ed, 90) - x(&ed, 40)).abs() < 0.01);
     }
 
     /// The keys of the rig's position and of one bone on `frames`.
@@ -2493,6 +2660,141 @@ mod tests {
         }
     }
 
+    /// A side-on rig with feet and toes, so where it stands can be measured.
+    fn footed() -> (Editor, LayerId) {
+        let (mut ed, rig_id) = whole_rig();
+        let Some(LayerKind::Bone { skeleton, .. }) = ed.doc.find_mut(rig_id).map(|l| &mut l.kind) else {
+            panic!("a rig");
+        };
+        for side in ["L", "R"] {
+            let shin = skeleton
+                .bones
+                .iter()
+                .position(|b| b.name == format!("shin {side}"));
+            let foot = skeleton.add(format!("foot {side}"), shin, Vec2::new(110.0, 0.0), 40.0, -0.9);
+            skeleton.add(
+                format!("toe {side}"),
+                Some(foot),
+                Vec2::new(40.0, 0.0),
+                20.0,
+                -0.67,
+            );
+        }
+        ed.doc.assign_ids();
+        (ed, rig_id)
+    }
+
+    /// Where the balls of the two feet are on the canvas.
+    fn balls(ed: &Editor, rig: LayerId, frame: Frame) -> Vec<Vec2> {
+        let Some(LayerKind::Bone { skeleton, .. }) = ed.doc.find(rig).map(|l| &l.kind) else {
+            panic!("a rig");
+        };
+        let points = fanimate_core::measure::bone_points(&ed.doc, rig, frame as f32).unwrap();
+        skeleton
+            .bones
+            .iter()
+            .zip(points)
+            .filter(|(b, _)| b.name.starts_with("toe"))
+            .map(|(_, p)| p.0)
+            .collect()
+    }
+
+    #[test]
+    fn no_planted_foot_slides_or_sinks_where_one_movement_runs_into_the_next() {
+        type Movement = fn(&mut Editor, LayerId, Frame);
+        let movements: [(&str, Movement); 5] = [
+            ("walk", |ed, rig, at| walk_over(at, at + 71)(ed, rig)),
+            ("run", |ed, rig, at| run_over(at, at + 71)(ed, rig)),
+            ("jump", |ed, rig, at| jump_at(at)(ed, rig)),
+            ("idle", |ed, rig, at| idle_over(at, at + 71)(ed, rig)),
+            ("talk", |ed, rig, at| {
+                ed.talk_gesture(Some(rig), Some(at), Some(2), None).unwrap();
+            }),
+        ];
+        let mut wrong = Vec::new();
+        for (from, first) in movements {
+            for (to, second) in movements {
+                // part way through, near the end and after it
+                for start in [9, 17, 24, 31, 40, 73, 90] {
+                    let (mut ed, rig_id) = footed();
+                    let ground = balls(&ed, rig_id, 0)[0].y;
+                    first(&mut ed, rig_id, 1);
+                    second(&mut ed, rig_id, start);
+                    let mut was = balls(&ed, rig_id, 1);
+                    let (mut slid, mut sunk) = (0.0f32, 0.0f32);
+                    for f in 2..=start + 90 {
+                        let now = balls(&ed, rig_id, f);
+                        for (a, b) in was.iter().zip(&now) {
+                            sunk = sunk.max(b.y - ground);
+                            if (a.y - ground).abs() < 1.0 && (b.y - ground).abs() < 1.0 {
+                                slid = slid.max((a.x - b.x).abs());
+                            }
+                        }
+                        was = now;
+                    }
+                    if slid > 1.5 || sunk > 1.5 {
+                        wrong.push(format!("{from} then {to} on {start}: slid {slid}, sunk {sunk}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_walk_settles_as_it_stops_and_the_drawing_changes_at_the_bottom() {
+        let (mut ed, rig_id) = footed();
+        let legs = ed.doc.find(rig_id).unwrap().kind.children().unwrap()[0].id;
+        walk_over(1, 72)(&mut ed, rig_id);
+        let hips = |ed: &Editor, f: Frame| {
+            let points = fanimate_core::measure::bone_points(&ed.doc, rig_id, f as f32).unwrap();
+            points[0].0.y
+        };
+        let swap = (2..=72)
+            .find(|&f| shown(&ed, legs, f) == "standing")
+            .expect("it stands again");
+        let rest = hips(&ed, 72);
+        assert!(hips(&ed, swap) > rest + 6.0, "no dip where the drawing changes");
+        assert!(hips(&ed, swap - 1) > rest + 2.0, "going down before it");
+        assert!(hips(&ed, swap + 1) > rest + 2.0, "and coming up after");
+        // the feet are still while it settles
+        for f in swap - 2..72 {
+            for (a, b) in balls(&ed, rig_id, f).iter().zip(balls(&ed, rig_id, f + 1)) {
+                assert!(a.distance(b) < 0.5, "a foot moves on {f}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_shorter_gesture_after_reopening_leaves_none_of_the_longer_one() {
+        let gesture = |ed: &mut Editor, rig, beats| {
+            ed.talk_gesture(Some(rig), Some(1), Some(beats), Some(true))
+                .unwrap();
+        };
+        let (mut ed, rig_id) = whole_rig();
+        walk_over(1, 144)(&mut ed, rig_id);
+        let mut once = Editor::untitled();
+        once.doc = ed.doc.clone();
+        gesture(&mut ed, rig_id, 5);
+
+        let dir = std::env::temp_dir().join(format!("fanimate-talk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("talk.fnm");
+        fanimate_fnm::save(&ed.doc, &path).unwrap();
+        let mut ed = Editor::untitled();
+        ed.doc = fanimate_fnm::load(&path).unwrap().0;
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        gesture(&mut ed, rig_id, 1);
+        gesture(&mut once, rig_id, 1);
+        for f in 1..=144 {
+            for name in ["arm L", "arm R", "forearm L", "forearm R"] {
+                let off = bone_at(&ed, rig_id, name, f).0 - bone_at(&once, rig_id, name, f).0;
+                assert!(off.abs() < 1e-4, "{name} on {f}: {off}");
+            }
+        }
+    }
+
     #[test]
     fn deleting_keys_is_one_undo_step_and_nothing_to_delete_records_none() {
         let mut ed = Editor::untitled();
@@ -2539,5 +2841,200 @@ mod tests {
                 .any(|c| c.value == "D" && (0.9..1.2).contains(&c.start))
         );
         assert_eq!(cues.last().unwrap().value, "X");
+    }
+
+    #[test]
+    fn a_blink_leaves_a_mouth_switch_alone() {
+        let mut ed = Editor::untitled();
+        let open = ed.doc.new_layer("Open", LayerKind::vector(Vec::new()));
+        let teeth = ed.doc.new_layer("Closed teeth", LayerKind::vector(Vec::new()));
+        let mouth = ed.doc.new_layer(
+            "Mouth",
+            LayerKind::Switch {
+                children: vec![open, teeth],
+                switch: Vec::new(),
+            },
+        );
+        let mouth_id = mouth.id;
+        ed.doc.layers.push(mouth);
+        let path = Path::rect(Vec2::new(100.0, 100.0), Vec2::new(60.0, 40.0), 8.0);
+        let white = Shape::new("white", path, Style::fill(Color::rgb(1.0, 1.0, 1.0)));
+        let eye = ed.doc.new_layer("eye", LayerKind::vector(vec![white]));
+        let eye_id = eye.id;
+        ed.doc.layers.push(eye);
+        ed.blink(None, Some(1), Some(100), Some(1.0)).unwrap();
+        let Some(LayerKind::Switch { switch, .. }) = ed.doc.find(mouth_id).map(|l| &l.kind) else {
+            panic!("a switch");
+        };
+        assert!(switch.is_empty(), "the mouth was keyed");
+        assert!((1..=100).any(|f| ed.doc.find(eye_id).unwrap().opacity.sample(f as f32) < 0.5));
+    }
+
+    #[test]
+    fn a_blink_started_on_a_closed_frame_still_opens_the_eyes() {
+        let mut ed = Editor::untitled();
+        let path = Path::rect(Vec2::new(100.0, 100.0), Vec2::new(60.0, 40.0), 8.0);
+        let white = Shape::new("white", path, Style::fill(Color::rgb(1.0, 1.0, 1.0)));
+        let eye = ed.doc.new_layer("eye", LayerKind::vector(vec![white]));
+        let id = eye.id;
+        ed.doc.layers.push(eye);
+        ed.blink(None, Some(1), Some(100), Some(1.0)).unwrap();
+        let seen = |ed: &Editor, f: Frame| ed.doc.find(id).unwrap().opacity.sample(f as f32);
+        let shut = (1..=100).find(|&f| seen(&ed, f) < 0.5).unwrap();
+        ed.blink(None, Some(shut), Some(100), Some(1.0)).unwrap();
+        let open = (shut..=100).filter(|&f| seen(&ed, f) > 0.5).count();
+        assert!(open > (100 - shut) as usize / 2, "open on {open} frames");
+    }
+
+    fn arm_angles(ed: &Editor, rig: LayerId, frames: std::ops::RangeInclusive<Frame>) -> Vec<f32> {
+        frames
+            .flat_map(|f| ["arm L", "arm R", "forearm L", "forearm R"].map(|n| bone_at(ed, rig, n, f).0))
+            .collect()
+    }
+
+    #[test]
+    fn a_wave_leaves_the_arm_keys_after_it() {
+        let (mut ed, rig_id) = whole_rig();
+        walk_over(1, 120)(&mut ed, rig_id);
+        let walked = arm_angles(&ed, rig_id, 80..=120);
+        ed.wave(Some(rig_id), Some(10), Some(1), None).unwrap();
+        assert_eq!(arm_angles(&ed, rig_id, 80..=120), walked);
+    }
+
+    #[test]
+    fn a_movement_on_the_spot_keeps_where_the_rig_was_put() {
+        type Movement = fn(&mut Editor, LayerId);
+        let movements: [(&str, Movement); 2] = [
+            ("walk", |ed, rig| {
+                let settings = WalkSettings {
+                    start: Some(1),
+                    end: Some(48),
+                    in_place: true,
+                    ..WalkSettings::default()
+                };
+                ed.walk(Some(rig), settings).unwrap();
+            }),
+            ("run", |ed, rig| {
+                let settings = RunSettings {
+                    start: Some(1),
+                    end: Some(48),
+                    in_place: true,
+                    ..RunSettings::default()
+                };
+                ed.run_cycle(Some(rig), settings).unwrap();
+            }),
+        ];
+        for (name, movement) in movements {
+            let (mut ed, rig_id) = whole_rig();
+            let keying = Keying::new(REST_FRAME, Interpolation::Linear);
+            let position = &mut ed.doc.find_mut(rig_id).unwrap().transform.position;
+            position.write(1, Vec2::ZERO, keying);
+            position.write(48, Vec2::new(470.0, -94.0), keying);
+            let before = position.clone();
+            movement(&mut ed, rig_id);
+            movement(&mut ed, rig_id);
+            let after = &ed.doc.find(rig_id).unwrap().transform.position;
+            for f in 1..=48 {
+                let (a, b) = (before.sample(f as f32), after.sample(f as f32));
+                assert!(a.distance(b) < 0.5, "{name}: at {b} not {a} on {f}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_walk_leaves_keyed_stretches_alone() {
+        let (mut ed, rig_id) = whole_rig();
+        let Some(LayerKind::Bone { skeleton, .. }) = ed.doc.find_mut(rig_id).map(|l| &mut l.kind) else {
+            panic!("a rig");
+        };
+        let thigh = skeleton.bones.iter_mut().find(|b| b.name == "thigh L").unwrap();
+        thigh.stretch.set_key(1, 1.2, Interpolation::Linear);
+        thigh.stretch.set_key(72, 1.1, Interpolation::Linear);
+        walk_over(1, 72)(&mut ed, rig_id);
+        let Some(LayerKind::Bone { skeleton, .. }) = ed.doc.find(rig_id).map(|l| &l.kind) else {
+            panic!("a rig");
+        };
+        let thigh = skeleton.bones.iter().find(|b| b.name == "thigh L").unwrap();
+        assert!(
+            (thigh.stretch_at(72.0) - 1.1).abs() < 1e-3,
+            "{}",
+            thigh.stretch_at(72.0)
+        );
+        assert!((thigh.stretch_at(36.0) - 1.15).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_walk_run_on_from_a_movement_replaces_one_that_starts_near_its_end() {
+        let (mut ed, rig_id) = whole_rig();
+        walk_over(1, 48)(&mut ed, rig_id);
+        idle_over(82, 140)(&mut ed, rig_id);
+        walk_over(30, 90)(&mut ed, rig_id);
+        let Some(LayerKind::Bone { skeleton, .. }) = ed.doc.find(rig_id).map(|l| &l.kind) else {
+            panic!("a rig");
+        };
+        let spine = skeleton.bones.iter().find(|b| b.name == "spine").unwrap();
+        let left: Vec<Frame> = spine
+            .angle
+            .keys
+            .iter()
+            .map(|k| k.frame)
+            .filter(|&f| f > 90)
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_swing_can_be_baked_again_after_a_bone_of_it_is_removed_or_reparented() {
+        use fanimate_core::physics::SpringParams;
+        let (mut ed, rig_id) = whole_rig();
+        let Some(LayerKind::Bone { skeleton, .. }) = ed.doc.find_mut(rig_id).map(|l| &mut l.kind) else {
+            panic!("a rig");
+        };
+        let tail = skeleton.add("tail", Some(0), Vec2::new(10.0, 0.0), 40.0, 1.0);
+        let tip = skeleton.add("tail tip", Some(tail), Vec2::new(40.0, 0.0), 40.0, 0.0);
+        skeleton.bones[tail].angle.set_key(1, 1.0, Interpolation::Linear);
+        skeleton.bones[tail].angle.set_key(30, 1.5, Interpolation::Linear);
+        ed.doc.assign_ids();
+        let skeleton = |ed: &Editor| match ed.doc.find(rig_id).map(|l| &l.kind) {
+            Some(LayerKind::Bone { skeleton, .. }) => skeleton.clone(),
+            _ => panic!("a rig"),
+        };
+        let ids = [skeleton(&ed).bones[tail].id, skeleton(&ed).bones[tip].id];
+        let world = |ed: &Editor, f: Frame| {
+            let points = fanimate_core::measure::bone_points(&ed.doc, rig_id, f as f32).unwrap();
+            let s = skeleton(ed);
+            points[s.index_of(ids[0]).unwrap()]
+        };
+        let keyed = world(&ed, 20);
+        ed.bake_spring(rig_id, &ids, SpringParams::default(), 1, 30)
+            .unwrap();
+
+        // under the spine, which points another way
+        let at = skeleton(&ed).index_of(ids[0]).unwrap();
+        let spine = skeleton(&ed)
+            .bones
+            .iter()
+            .position(|b| b.name == "spine")
+            .unwrap();
+        let bone = crate::BoneRef {
+            layer: rig_id,
+            bone: at,
+        };
+        assert!(ed.set_bone_parent(bone, Some(spine)));
+        ed.remove_spring(rig_id, &ids[..1]).unwrap();
+        let now = world(&ed, 20);
+        assert!((now.1 - now.0).angle_to(keyed.1 - keyed.0).abs() < 0.01, "turned");
+
+        let tip_at = skeleton(&ed).index_of(ids[1]).unwrap();
+        let Some(LayerKind::Bone { skeleton: live, .. }) = ed.doc.find_mut(rig_id).map(|l| &mut l.kind)
+        else {
+            panic!("a rig");
+        };
+        live.remove(tip_at);
+        assert!(
+            live.springs
+                .iter()
+                .all(|r| r.bones.iter().all(|b| b.bone != ids[1]))
+        );
     }
 }

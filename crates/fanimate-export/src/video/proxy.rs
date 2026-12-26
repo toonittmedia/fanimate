@@ -417,6 +417,18 @@ mod tests {
     }
 
     #[test]
+    fn a_proxy_being_played_can_still_be_replaced_and_removed() {
+        let d = dir("held");
+        let path = d.join("aa.fvp");
+        write_frames(jpeg(10).as_slice(), &path, 10.0, &mut |_| true).unwrap();
+        let _held = Reader::open(&path).unwrap();
+        write_frames(jpeg(200).as_slice(), &d.join("new"), 10.0, &mut |_| true).unwrap();
+        std::fs::rename(d.join("new"), &path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn a_damaged_cache_file_is_an_error_never_a_panic() {
         let d = dir("damaged");
         let path = d.join("aa.fvp");

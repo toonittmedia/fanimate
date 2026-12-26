@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use fanimate_core::anim::{Animatable, Key};
-use fanimate_core::bones::{Skin, auto_weights};
+use fanimate_core::bones::{MAX_STRETCH, MIN_STRETCH, Skin, auto_weights};
 use fanimate_core::video::{MAX_CLIP_FPS, MAX_CLIP_SECONDS, MAX_VIDEO_SIZE, unread_fingerprint};
 use fanimate_core::{
     Bone, Channel, Color, Document, Image, Interpolation, Layer, LayerKind, MediaFile, Path, Shape, Skeleton,
@@ -43,10 +43,6 @@ const ACTION: Kind = (
 );
 const AUDIO: Kind = ("sound layer left out", "sound layers left out");
 const BLEND: Kind = ("blend mode drawn as normal", "blend modes drawn as normal");
-const BONE_MOVE: Kind = (
-    "bone that moves or stretches kept at its rest length and place",
-    "bones that move or stretch kept at their rest length and place",
-);
 const CYCLE: Kind = ("cycle key held instead", "cycle keys held instead");
 const IMAGE_MISSING: Kind = (
     "picture not found beside the project",
@@ -57,13 +53,39 @@ const MOVIE_BONE: Kind = (
     "video that followed a bone left where it was",
     "videos that followed a bone left where they were",
 );
-const MOVIE_PLAY: Kind = (
-    "video that loops or plays backwards plays once, forwards",
-    "videos that loop or play backwards play once, forwards",
+const MOVIE_REVERSE: Kind = (
+    "video that plays backwards plays forwards",
+    "videos that play backwards play forwards",
 );
-const MOVIE_OFFSET: Kind = (
-    "video timing offset left out: it starts on frame 1",
-    "video timing offsets left out: they start on frame 1",
+const MOVIE_LENGTH: Kind = (
+    "looping video of unknown length plays once",
+    "looping videos of unknown length play once",
+);
+const MOVIE_ROUNDS: Kind = (
+    "video looping too many times stops early",
+    "videos looping too many times stop early",
+);
+const MOVIE_HOLD: Kind = (
+    "video held on its first or last frame shows only while it plays",
+    "videos held on their first or last frames show only while they play",
+);
+const MOVIE_EFFECT: Kind = ("video picture effect left out", "video picture effects left out");
+const MOVIE_SOUND: Kind = (
+    "change to a video's sound over time left out",
+    "changes to video sound over time left out",
+);
+const LAYER_OFFSET: Kind = ("layer timing offset left out", "layer timing offsets left out");
+const SPLIT: Kind = (
+    "value keyed separately in X and Y joined into one set of keys",
+    "values keyed separately in X and Y joined into one set of keys each",
+);
+const STRETCH_WIDTH: Kind = (
+    "stretching bone keeps its artwork's width",
+    "stretching bones keep their artwork's width",
+);
+const STRETCH_RANGE: Kind = (
+    "bone stretched past Fanimate's limits held at them",
+    "bones stretched past Fanimate's limits held at them",
 );
 const OTHER_LAYER: Kind = (
     "layer of a kind Fanimate lacks left out",
@@ -107,7 +129,8 @@ pub fn import(
         None => bytes.to_vec(),
     };
     let text = std::str::from_utf8(&json).map_err(|_| old_format())?;
-    let root: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| old_format())?;
+    let mut root: Value =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| old_format())?;
     if root.get("layers").and_then(Value::as_array).is_none() {
         return Err(old_format());
     }
@@ -128,7 +151,83 @@ pub fn import(
                 .or_else(|| beside(n))
         })
     };
-    Reader::new(&root, &find).read(name, &root)
+    let splits = join_splits(&mut root);
+    let mut reader = Reader::new(&root, &find);
+    for _ in 0..splits {
+        reader.notes.add(SPLIT);
+    }
+    reader.read(name, &root)
+}
+
+/// A channel keyed axis by axis holds its keys in `split`, one channel per
+/// axis, and its own `val` list is no longer used. Rewrite each such channel
+/// with a key wherever either axis has one, and say how many there were.
+fn join_splits(v: &mut Value) -> usize {
+    match v {
+        Value::Array(a) => a.iter_mut().map(join_splits).sum(),
+        Value::Object(o) => {
+            let mut found: usize = o.values_mut().map(join_splits).sum();
+            let Some(split) = o.get("split").and_then(Value::as_array) else {
+                return found;
+            };
+            let axes: Vec<Vec<(i64, f64, u64)>> = split
+                .iter()
+                .take(3)
+                .map(|axis| {
+                    let mut keys: Vec<_> = keys(Some(axis))
+                        .into_iter()
+                        .filter_map(|(w, v, im)| Some((w, v.as_f64()?, im)))
+                        .collect();
+                    keys.sort_by_key(|k| k.0);
+                    keys
+                })
+                .collect();
+            let mut frames: Vec<i64> = axes.iter().flatten().map(|k| k.0).collect();
+            frames.sort_unstable();
+            frames.dedup();
+            if axes.len() < 2 || frames.is_empty() {
+                return found;
+            }
+            // an axis without keys keeps what the channel held
+            let rest = o.get("val").and_then(|v| v.get(0)).cloned().unwrap_or_default();
+            let mut values = Vec::new();
+            let mut interps = Vec::new();
+            for &frame in &frames {
+                let mut value = serde_json::Map::new();
+                let mut im = None;
+                for (n, (axis, name)) in axes.iter().zip(["x", "y", "z"]).enumerate() {
+                    let next = axis.partition_point(|k| k.0 <= frame);
+                    let before = next.checked_sub(1).map(|i| axis[i]);
+                    let at = match (before, axis.get(next)) {
+                        (Some(a), _) if a.0 == frame => {
+                            im = im.or(Some(a.2));
+                            a.1
+                        }
+                        // a stepped axis holds until its next key
+                        (Some(a), Some(b)) if a.2 != 3 => {
+                            a.1 + (b.1 - a.1) * ((frame - a.0) as f64 / (b.0 - a.0) as f64)
+                        }
+                        (Some(a), _) => a.1,
+                        (None, Some(b)) => b.1,
+                        (None, None) => rest
+                            .get(["x", "y", "z"][n])
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0),
+                    };
+                    value.insert(name.to_owned(), at.into());
+                }
+                values.push(Value::Object(value));
+                interps.push(serde_json::json!({"im": im.unwrap_or(1)}));
+            }
+            o.remove("split");
+            o.insert("when".into(), frames.into());
+            o.insert("val".into(), values.into());
+            o.insert("interp".into(), interps.into());
+            found += 1;
+            found
+        }
+        _ => 0,
+    }
 }
 
 fn old_format() -> String {
@@ -136,6 +235,9 @@ fn old_format() -> String {
 }
 
 struct Reader<'a> {
+    /// The timing offsets of the layers being read, added up: a layer's own
+    /// comes on top of its parents'.
+    offset: i64,
     /// Pixels per Moho unit: half the project height.
     scale: f32,
     notes: Notes,
@@ -159,6 +261,40 @@ impl Rig {
             .ok()
             .and_then(|i| self.index.get(i).copied().flatten())
     }
+}
+
+/// The most times a looping video is repeated.
+const MAX_ROUNDS: usize = 500;
+
+/// How long an MP4 or MOV file says it is, in seconds, from its movie
+/// header. `None` for other files and damaged ones.
+fn movie_seconds(bytes: &[u8]) -> Option<f32> {
+    fn find<'a>(mut data: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+        loop {
+            let size = u32::from_be_bytes(data.get(0..4)?.try_into().ok()?) as u64;
+            let kind = data.get(4..8)?;
+            let (head, size) = match size {
+                0 => (8, data.len() as u64),
+                1 => (16, u64::from_be_bytes(data.get(8..16)?.try_into().ok()?)),
+                n => (8, n),
+            };
+            let size = usize::try_from(size).ok().filter(|s| *s >= head)?;
+            if kind == name {
+                return data.get(head..size.min(data.len()));
+            }
+            data = data.get(size..)?;
+        }
+    }
+    let header = find(find(bytes, b"moov")?, b"mvhd")?;
+    let word = |at: usize| Some(u32::from_be_bytes(header.get(at..at + 4)?.try_into().ok()?));
+    // version 1 has 64-bit times
+    let (scale, length) = if *header.first()? == 1 {
+        (word(20)?, (u64::from(word(24)?) << 32) | u64::from(word(28)?))
+    } else {
+        (word(12)?, u64::from(word(16)?))
+    };
+    let seconds = length as f64 / f64::from(scale.max(1));
+    (scale > 0 && seconds > 0.0 && seconds < f64::from(MAX_CLIP_SECONDS)).then_some(seconds as f32)
 }
 
 /// The movie an image layer holds, by the name of its file.
@@ -271,6 +407,7 @@ impl<'a> Reader<'a> {
             doc,
             styles,
             actions: Default::default(),
+            offset: 0,
         }
     }
 
@@ -287,6 +424,7 @@ impl<'a> Reader<'a> {
             return Err("the Moho project has no layers Fanimate can import".into());
         }
         self.doc.layers = out;
+        self.doc.assign_ids();
         for _ in &self.actions {
             self.notes.add(ACTION);
         }
@@ -333,6 +471,15 @@ impl<'a> Reader<'a> {
     }
 
     fn layer(&mut self, l: &'a Value, shift: Vec2, rig: Option<&Rig>) -> Option<Layer> {
+        let above = self.offset;
+        let own = l.get("timing_offset").and_then(f).unwrap_or(0.0).round() as i64;
+        self.offset = above.saturating_add(own);
+        let layer = self.offset_layer(l, shift, rig, own);
+        self.offset = above;
+        layer
+    }
+
+    fn offset_layer(&mut self, l: &'a Value, shift: Vec2, rig: Option<&Rig>, own: i64) -> Option<Layer> {
         let kind = l.get("type").and_then(Value::as_str).unwrap_or_default();
         let name = l
             .get("name")
@@ -342,6 +489,7 @@ impl<'a> Reader<'a> {
         let origin = self.px(l.get("origin").and_then(vec2).unwrap_or_default());
         let content = -origin;
         let mut picture = None;
+        let mut movie = false;
         let kind = match kind {
             "MeshLayer" => LayerKind::vector(self.mesh(l, content, rig)),
             "GroupLayer" | "ParticleLayer" => LayerKind::Group {
@@ -361,6 +509,7 @@ impl<'a> Reader<'a> {
                 LayerKind::Switch { children, switch }
             }
             "ImageLayer" => {
+                movie = movie_path(l).is_some();
                 let (kind, size) = match movie_path(l) {
                     Some(path) => self.movie(l, path),
                     None => self.image(l, rig)?,
@@ -390,6 +539,14 @@ impl<'a> Reader<'a> {
         // and Moho turns and sizes a picture about that origin
         layer.transform.pivot = picture.map(|size| size / 2.0 + origin);
         self.effects(l, &mut layer);
+        // a video's offset is applied to the clip; the layer's own keys, and
+        // any other layer's, stay on the frames they are stored on
+        let moved = ["translation", "rotation_z", "scale"]
+            .iter()
+            .any(|k| is_animated(l.get("transforms").and_then(|t| t.get(k))));
+        if (!movie && own != 0) || (movie && moved && self.offset != 0) {
+            self.notes.add(LAYER_OFFSET);
+        }
         for a in l.get("actions").and_then(Value::as_array).into_iter().flatten() {
             let name = a.get("name").and_then(Value::as_str).unwrap_or_default();
             self.actions.insert(name.to_owned());
@@ -501,18 +658,29 @@ impl<'a> Reader<'a> {
             }
         }
         let mut skeleton = Skeleton::default();
+        // each placed bone's scale in the rest pose
+        let mut rest_scales: Vec<f32> = Vec::new();
         for &i in &order {
             let b = &bones[i];
             let parent = parent_of(b)
                 .and_then(|p| index[p])
                 .filter(|p| *p < skeleton.bones.len());
-            let pos = keys(b.get("anim_pos"))
+            let rest_pos = keys(b.get("anim_pos"))
                 .first()
                 .and_then(|k| vec2(k.1))
                 .map(|p| self.px(p))
                 .unwrap_or_default();
+            let scale_of = |v: &Value| f(v).or_else(|| vec2(v).map(|s| s.x));
+            let rest_scale = keys(b.get("anim_scale"))
+                .first()
+                .and_then(|k| scale_of(k.1))
+                .filter(|s| *s > 0.0)
+                .unwrap_or(1.0);
+            // a child's joint is measured along its parent, scaled as it is
+            let along = Vec2::new(parent.map_or(1.0, |p| rest_scales[p]), 1.0);
+            let pos = rest_pos * along;
             let origin = if parent.is_some() { pos } else { pos + shift };
-            let length = b.get("length").and_then(f).unwrap_or(0.0).abs() * self.scale;
+            let length = b.get("length").and_then(f).unwrap_or(0.0).abs() * self.scale * rest_scale;
             let name = b.get("name").and_then(Value::as_str).unwrap_or("Bone");
             let mut bone = Bone::new(name, parent, origin, length, 0.0);
             bone.angle = self.channel(b.get("anim_angle"), 0.0, |_, v| f(v).map(|a| -a));
@@ -527,9 +695,34 @@ impl<'a> Reader<'a> {
             if let Some(s) = b.get("strength").and_then(f).filter(|s| *s > 0.0) {
                 bone.strength = Some(s * self.scale);
             }
-            if is_animated(b.get("anim_pos")) || is_animated(b.get("anim_scale")) {
-                self.notes.add(BONE_MOVE);
+            if is_animated(b.get("anim_pos")) {
+                let shift = self.channel(b.get("anim_pos"), Vec2::ZERO, |r, v| {
+                    vec2(v).map(|p| (r.px(p) - rest_pos) * along)
+                });
+                if shift.keys.iter().any(|k| k.value != Vec2::ZERO) {
+                    bone.shift = shift;
+                }
             }
+            if is_animated(b.get("anim_scale")) {
+                let mut held = false;
+                let mut stretch = self.channel(b.get("anim_scale"), 1.0, |_, v| {
+                    scale_of(v).map(|s| s / rest_scale)
+                });
+                for k in &mut stretch.keys {
+                    let value = k.value.clamp(MIN_STRETCH, MAX_STRETCH);
+                    held |= value != k.value;
+                    k.value = value;
+                }
+                stretch.base = 1.0;
+                if stretch.keys.iter().any(|k| k.value != 1.0) {
+                    bone.stretch = stretch;
+                    self.notes.add(STRETCH_WIDTH);
+                }
+                if held {
+                    self.notes.add(STRETCH_RANGE);
+                }
+            }
+            rest_scales.push(rest_scale);
             if is_animated(b.get("anim_parent")) {
                 self.notes.add(PARENT_SWITCH);
             }
@@ -556,13 +749,22 @@ impl<'a> Reader<'a> {
         };
         let size = Vec2::new(units("width", 320.0), units("height", 180.0));
         let length = (self.doc.frame_count() as f32 / self.doc.fps).clamp(0.04, MAX_CLIP_SECONDS);
-        let fps = l.get("interpreted_fps").and_then(f).unwrap_or(self.doc.fps);
+        // -1 is Moho's "as the file says"
+        let fps = l.get("interpreted_fps").and_then(f).filter(|v| *v > 0.0);
+        let fps = fps.unwrap_or(self.doc.fps);
         let flag = |k: &str| l.get(k).and_then(Value::as_bool) == Some(true);
-        if flag("movie_looping") || flag("reverse_movie") {
-            self.notes.add(MOVIE_PLAY);
+        if flag("reverse_movie") {
+            self.notes.add(MOVIE_REVERSE);
         }
-        if l.get("timing_offset").and_then(f).unwrap_or(0.0) != 0.0 {
-            self.notes.add(MOVIE_OFFSET);
+        if flag("persist_first_frame") || flag("persist_last_frame") {
+            self.notes.add(MOVIE_HOLD);
+        }
+        if flag("toon_effect") {
+            self.notes.add(MOVIE_EFFECT);
+        }
+        let jump = l.get("audio_jump");
+        if is_animated(l.get("audio_level")) || jump.map(rest).and_then(f).is_some_and(|j| j != 0.0) {
+            self.notes.add(MOVIE_SOUND);
         }
         if l.get("parent_bone")
             .and_then(Value::as_i64)
@@ -571,7 +773,7 @@ impl<'a> Reader<'a> {
             self.notes.add(MOVIE_BONE);
         }
         let volume = l.get("audio_level").map(rest).and_then(f).unwrap_or(1.0);
-        let video = Video {
+        let mut video = Video {
             source: path.to_owned(),
             fingerprint: unread_fingerprint(path),
             width: size.x,
@@ -588,7 +790,74 @@ impl<'a> Reader<'a> {
                 .is_some_and(|p| !p.is_empty()),
             volume: volume.clamp(0.0, 2.0),
         };
+        // Moho's offset is what is added to the project's frame to get the
+        // layer's: positive starts inside the clip, negative starts later
+        let offset = self.offset;
+        let first = i64::from(self.doc.start);
+        let begin = first.saturating_sub(offset).clamp(-10_000_000, 10_000_000);
+        if flag("movie_looping") {
+            match (self.find)(path).as_deref().and_then(movie_seconds) {
+                Some(seconds) => return (self.rounds(video, seconds, begin), size),
+                None => self.notes.add(MOVIE_LENGTH),
+            }
+        }
+        video.start = begin.max(first) as i32;
+        if begin < first {
+            video.trim_in = ((first - begin) as f32 / self.doc.fps)
+                .min(MAX_CLIP_SECONDS - length - 1.0)
+                .max(0.0);
+            video.trim_out = video.trim_in + length;
+            video.duration = video.trim_out;
+        }
         (LayerKind::Video(video), size)
+    }
+
+    /// A looping clip of `seconds`, begun on frame `begin`, as one video layer
+    /// for each time round until the project ends.
+    fn rounds(&mut self, video: Video, seconds: f32, begin: i64) -> LayerKind {
+        let fps = self.doc.fps.max(1.0);
+        let round = ((seconds * fps + 1e-3).floor() as i64).max(1);
+        let (first, end) = (i64::from(self.doc.start), i64::from(self.doc.end) + 1);
+        let mut at = begin + (first - begin).max(0) / round * round;
+        let mut clips = Vec::new();
+        while at < end {
+            if clips.len() == MAX_ROUNDS {
+                self.notes.add(MOVIE_ROUNDS);
+                break;
+            }
+            let from = at.max(first);
+            let trim_in = (from - at) as f32 / fps;
+            let trim_out = if at + round > end {
+                (end - at) as f32 / fps
+            } else {
+                seconds
+            };
+            clips.push(Video {
+                start: from as i32,
+                trim_in,
+                trim_out,
+                duration: seconds,
+                ..video.clone()
+            });
+            at += round;
+        }
+        match clips.len() {
+            // starts after the project ends: kept, at its place
+            0 => LayerKind::Video(Video {
+                start: at as i32,
+                duration: seconds,
+                trim_out: seconds,
+                ..video
+            }),
+            1 => LayerKind::Video(clips.remove(0)),
+            _ => LayerKind::Group {
+                children: clips
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, v)| self.doc.new_layer(format!("Loop {}", n + 1), LayerKind::Video(v)))
+                    .collect(),
+            },
+        }
     }
 
     /// An image layer's picture, and its size.
@@ -1115,7 +1384,7 @@ mod tests {
         let mut im = read(&v);
         let report = fanimate_fnm::repair(&mut im.doc);
         assert_eq!(report.repaired_count(), 0, "{report}");
-        assert_eq!(im.notes.len(), 3, "{:?}", im.notes);
+        assert_eq!(im.notes.len(), 2, "{:?}", im.notes);
     }
 
     #[test]
@@ -1125,5 +1394,179 @@ mod tests {
             "layers": [{"type": "GroupLayer", "name": "G", "origin": xy(0.2, 0.0), "layers": []}]});
         let im = read(&v);
         assert_eq!(im.doc.layers[0].transform.position.base, Vec2::new(60.0, 50.0));
+    }
+
+    /// A 24 fps project, 96 frames long, with one video layer.
+    fn footage(extra: Value, file: &[u8]) -> Imported {
+        let mut layer = serde_json::json!({"type": "ImageLayer", "name": "Plate",
+            "image_path": "a.mp4", "width": 1.0, "height": 1.0});
+        for (k, v) in extra.as_object().unwrap() {
+            layer[k.as_str()] = v.clone();
+        }
+        let v = serde_json::json!({"project_data": {"width": 100, "height": 100, "fps": 24,
+            "start_frame": 1, "end_frame": 96}, "layers": [layer]});
+        let file = file.to_vec();
+        import("v", v.to_string().as_bytes(), &move |_| Some(file.clone())).unwrap()
+    }
+
+    fn clips(layer: &Layer) -> Vec<(i32, f32, f32)> {
+        match &layer.kind {
+            LayerKind::Video(v) => vec![(v.start, v.trim_in, v.trim_out)],
+            LayerKind::Group { children } => children.iter().flat_map(clips).collect(),
+            _ => panic!("not a video"),
+        }
+    }
+
+    /// The start of an MP4 that says it is `seconds` long.
+    fn mp4(seconds: u32) -> Vec<u8> {
+        let mut mvhd = Vec::from(108u32.to_be_bytes());
+        mvhd.extend(b"mvhd");
+        mvhd.extend([0; 12]);
+        mvhd.extend(1000u32.to_be_bytes());
+        mvhd.extend((seconds * 1000).to_be_bytes());
+        mvhd.resize(108, 0);
+        let mut moov = Vec::from((8 + 108u32).to_be_bytes());
+        moov.extend(b"moov");
+        moov.extend(mvhd);
+        moov
+    }
+
+    #[test]
+    fn a_video_timing_offset_moves_or_trims_the_clip() {
+        // negative: the clip starts later
+        let later = footage(serde_json::json!({"timing_offset": -24}), b"");
+        assert_eq!(clips(&later.doc.layers[0]), [(25, 0.0, 4.0)]);
+        // positive: frame 1 is already a second into the clip
+        let into = footage(serde_json::json!({"timing_offset": 24}), b"");
+        assert_eq!(clips(&into.doc.layers[0]), [(1, 1.0, 5.0)]);
+        assert!(
+            later.notes.is_empty() && into.notes.is_empty(),
+            "{:?}",
+            later.notes
+        );
+    }
+
+    #[test]
+    fn a_looping_video_is_repeated_to_the_end() {
+        let im = footage(serde_json::json!({"movie_looping": true}), &mp4(1));
+        assert_eq!(
+            clips(&im.doc.layers[0]),
+            [(1, 0.0, 1.0), (25, 0.0, 1.0), (49, 0.0, 1.0), (73, 0.0, 1.0)]
+        );
+        assert!(im.notes.is_empty(), "{:?}", im.notes);
+        // with an offset the first round is cut and the last ends with the project
+        let im = footage(
+            serde_json::json!({"movie_looping": true, "timing_offset": 12}),
+            &mp4(2),
+        );
+        assert_eq!(
+            clips(&im.doc.layers[0]),
+            [(1, 0.5, 2.0), (37, 0.0, 2.0), (85, 0.0, 0.5)]
+        );
+        // a length that cannot be read is said
+        let im = footage(serde_json::json!({"movie_looping": true}), b"not an mp4");
+        assert_eq!(im.notes, ["1 looping video of unknown length plays once"]);
+    }
+
+    #[test]
+    fn video_settings_that_cannot_be_carried_are_noted() {
+        let im = footage(
+            serde_json::json!({"reverse_movie": true, "persist_last_frame": true, "toon_effect": true}),
+            b"",
+        );
+        assert_eq!(
+            im.notes,
+            [
+                "1 video picture effect left out",
+                "1 video held on its first or last frame shows only while it plays",
+                "1 video that plays backwards plays forwards",
+            ]
+        );
+    }
+
+    #[test]
+    fn bones_that_move_and_stretch_keep_their_motion() {
+        let v = serde_json::json!({"project_data": {"width": 200, "height": 100},
+            "layers": [{"type": "BoneLayer", "skeleton": {"bones": [
+                {"name": "A", "parent": -1, "length": 0.5,
+                 "anim_pos": animated(&[(0, xy(0.0, 0.0)), (10, xy(0.2, 0.4))]),
+                 "anim_scale": animated(&[(0, Value::from(2.0)), (10, Value::from(3.0))])},
+                {"name": "B", "parent": 0, "length": 0.5,
+                 "anim_pos": animated(&[(0, xy(0.5, 0.0)), (10, xy(0.6, 0.0))]),
+                 "anim_scale": animated(&[(0, Value::from(1.0))])}
+            ]}, "layers": []}]});
+        let mut im = read(&v);
+        let report = fanimate_fnm::repair(&mut im.doc);
+        assert_eq!(report.repaired_count(), 0, "{report}");
+        let LayerKind::Bone { skeleton, .. } = &im.doc.layers[0].kind else {
+            panic!("not a bone layer")
+        };
+        let [a, b] = &skeleton.bones[..] else {
+            panic!("two bones")
+        };
+        // the rest scale is part of the rest length
+        assert_eq!(a.length, 50.0);
+        assert_eq!(
+            (a.shift_at(10.0), a.stretch_at(10.0)),
+            (Vec2::new(10.0, -20.0), 1.5)
+        );
+        assert_eq!((a.shift_at(0.0), a.stretch_at(0.0)), (Vec2::ZERO, 1.0));
+        // a stretched parent carries its child's joint, moves and all
+        assert_eq!(b.origin, Vec2::new(50.0, 0.0));
+        assert!(b.shift_at(10.0).distance(Vec2::new(10.0, 0.0)) < 1e-4);
+        assert!(!b.stretch.is_animated());
+        // a parent's scale moves the joint and leaves the child's own length
+        assert_eq!(b.length, 25.0);
+        assert_eq!(im.notes, ["1 stretching bone keeps its artwork's width"]);
+    }
+
+    #[test]
+    fn a_timing_offset_on_other_layers_is_noted() {
+        let v = serde_json::json!({"project_data": {"width": 100, "height": 100},
+            "layers": [{"type": "GroupLayer", "timing_offset": -5, "layers": []}]});
+        assert_eq!(read(&v).notes, ["1 layer timing offset left out"]);
+    }
+
+    #[test]
+    fn timing_offsets_add_up_through_the_parent_layers() {
+        let v = serde_json::json!({"project_data": {"width": 100, "height": 100, "fps": 24,
+            "start_frame": 1, "end_frame": 96},
+            "layers": [{"type": "GroupLayer", "timing_offset": -24, "layers": [
+                {"type": "ImageLayer", "image_path": "a.mp4", "timing_offset": -12, "interpreted_fps": -1.0},
+                {"type": "ImageLayer", "image_path": "b.mp4"}]}]});
+        let im = read(&v);
+        assert_eq!(clips(&im.doc.layers[0]), [(37, 0.0, 4.0), (25, 0.0, 4.0)]);
+        // -1 means the file's own rate
+        let LayerKind::Group { children } = &im.doc.layers[0].kind else {
+            panic!("not a group")
+        };
+        let LayerKind::Video(video) = &children[0].kind else {
+            panic!("not a video")
+        };
+        assert_eq!(video.source_fps, 24.0);
+    }
+
+    #[test]
+    fn separate_x_and_y_keys_are_the_ones_read() {
+        let v = serde_json::json!({"project_data": {"width": 200, "height": 100},
+            "layers": [{"type": "BoneLayer", "skeleton": {"bones": [{"name": "A", "parent": -1, "length": 0.5,
+                "anim_pos": {"when": [0], "val": [xy(9.0, 9.0)], "split": [
+                    animated(&[(0, Value::from(0.0)), (10, Value::from(0.4))]),
+                    animated(&[(0, Value::from(0.0)), (20, Value::from(0.2))])]}}]}, "layers": []}]});
+        let im = read(&v);
+        let LayerKind::Bone { skeleton, .. } = &im.doc.layers[0].kind else {
+            panic!("not a bone layer")
+        };
+        let bone = &skeleton.bones[0];
+        assert_eq!(bone.shift_at(10.0), Vec2::new(20.0, -5.0));
+        assert_eq!(bone.shift_at(20.0), Vec2::new(20.0, -10.0));
+        assert_eq!(
+            im.notes,
+            ["1 value keyed separately in X and Y joined into one set of keys"]
+        );
+        // damaged splits are passed over
+        let odd = serde_json::json!({"layers": [{"type": "GroupLayer", "layers": [],
+            "transforms": {"translation": {"split": [5, {"when": [1e30], "val": ["x"]}]}}}]});
+        let _ = import("x", odd.to_string().as_bytes(), &|_| None);
     }
 }

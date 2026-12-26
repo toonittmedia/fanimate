@@ -19,15 +19,18 @@ Moho 12 and later save a project as JSON (`.mohoproj`), usually inside a ZIP arc
 | Group layers | Groups |
 | Bone layers and bones | Bone layers with the same bones, parents, lengths, angle limits and strength; bones are reordered so parents come first |
 | Bone angle animation | Bone keys, with the rest pose as the base value |
+| Bone movement and scaling | Bone move and stretch keys. A bone's scale in the rest pose becomes part of its length, and a scaled parent carries its children's joints |
 | Layer binding, point binding | Rigid binding to the bone, or per-point weights |
 | Flexible binding (no binding) | Smooth binding with automatic weights |
 | Switch layers | Switch layers with their keys |
 | Image layers | Image layers, when the picture is beside the project or in an `images` folder there |
-| Image layers holding a video | Video layers at the same place and size, from frame 1, with their sound and volume |
+| Image layers holding a video | Video layers at the same place and size, with their sound and volume. The timing offset, added to those of the layers above, moves the start later or begins partway into the clip |
+| Looping video (MP4, M4V, MOV) | A group with one video layer for each time round, to the end of the project |
 | Layer position, rotation, scale, flip, origin, opacity, visibility | The same; the origin becomes the pivot |
+| X and Y keyed separately | One set of keys, on every frame either axis has a key (listed after the import) |
 | Interpolation | Smooth, linear and step. Ease, Bézier and similar become smooth; noisy becomes linear |
 
-Left out, and listed after the import: actions and Smart Bones (their poses are not in the project's main data), bones that move or stretch (they keep their rest place and length), bones that change parent, bone targets, masks, blend modes, cycle keys (held), animated visibility, text, sound, particle settings, 3D layers, and a video's timing offset, loop, reverse and bone.
+Left out, and listed after the import: actions and Smart Bones (their poses are not in the project's main data), any change of a stretched bone's artwork in width, stretch beyond Fanimate's limits, bones that change parent, bone targets, masks, blend modes, cycle keys (held), animated visibility, text, sound, particle settings, 3D layers, a timing offset on the keys of any layer, and a video's reverse playback (it plays forwards), held first or last frame, picture effects, sound changes over time and bone. A looping video in another format, or one the import does not find, plays once.
 
 ## Adobe Animate (`.fla`, `.xfl`)
 
@@ -47,9 +50,9 @@ Since Flash CS5 a project is a folder of XML files (XFL); a `.fla` is that folde
 | Symbols inside drawings | Flattened into the drawing at their first frame |
 | Bitmaps | Image layers, from the library's original PNG or JPEG |
 | Alpha colour effect | Opacity |
-| Video instances | Video layers on their frames, at their place and size |
+| Video instances, on the timeline or inside symbols and groups | Video layers on their frames, at their place and size. A video leaves the stage, with its sound, when its symbol does |
 
-Left out, and listed after the import: text (convert to shapes first), gradients and bitmap fills (shown as solid colours), dashed and other styled lines (drawn solid), masks (the masked layers show unmasked), tint and brightness effects, filters, blend modes, skew, shape tweens and newer motion tweens (held at their keyframes), sounds, scripts, scenes after the first, pictures stored only in Animate's own format, videos inside drawings and tweens on videos.
+Left out, and listed after the import: text (convert to shapes first), gradients and bitmap fills (shown as solid colours), dashed and other styled lines (drawn solid), masks (the masked layers show unmasked), tint and brightness effects, filters, blend modes, skew, shape tweens and newer motion tweens (held at their keyframes), sounds, scripts, scenes after the first, pictures stored only in Animate's own format, tweens on videos, a video that starts partway through a symbol placed inside a drawing, repeats of a video in a looping symbol (it plays once), a symbol held on one frame (its video plays), and drawings over a video (they go under it).
 
 ## Videos in imported projects
 

@@ -59,7 +59,7 @@ pub use presets::{CameraKey, CameraMove, PresetReport, RunSettings, WalkSettings
 pub use sequence::{MAX_SEQUENCE_BYTES, MAX_SEQUENCE_PICTURES, SequencePicture, numbered};
 pub use shapesel::RadiusTarget;
 pub use sound::{MouthCue, SOUND_EXTENSIONS, SoundInfo, parse_rhubarb, sound_info, sound_to_wav};
-pub use svg::path_from_svg;
+pub use svg::{path_from_svg, svg_size};
 pub use text::{AnimatorProp, PropValue};
 pub use tools_e::ShapeBuilderState;
 pub use video::VideoFile;
@@ -225,8 +225,6 @@ pub struct Editor {
     /// The points `points_pivot` was placed for: it only counts while the
     /// choice is still exactly these, however the choice came to change.
     points_pivot_for: BTreeSet<PointRef>,
-    /// What gestures laid over movements replaced, for the next one there.
-    gestures: Vec<presets::GestureKeys>,
     /// The pivot picker is armed: the next canvas click places the pivot.
     pub pivot_pick: bool,
     /// How near (in document units) the picked pivot has to come to one of
@@ -331,7 +329,6 @@ impl Editor {
             points_drag: None,
             points_pivot: None,
             points_pivot_for: BTreeSet::new(),
-            gestures: Vec::new(),
             pivot_pick: false,
             pivot_snap: 8.0,
         }

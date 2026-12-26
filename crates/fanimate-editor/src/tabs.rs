@@ -25,6 +25,7 @@ struct Slot<S> {
     /// The parked document; `None` for the live one.
     state: Option<S>,
     info: TabInfo,
+    id: u64,
 }
 
 pub struct Tabs<S> {
@@ -32,6 +33,8 @@ pub struct Tabs<S> {
     /// The live document's slot; `None` when no document is open.
     active: Option<usize>,
     home: bool,
+    /// The last tab id handed out; ids are never used again.
+    last_id: u64,
 }
 
 impl<S> Default for Tabs<S> {
@@ -47,6 +50,7 @@ impl<S> Tabs<S> {
             slots: Vec::new(),
             active: None,
             home: true,
+            last_id: 0,
         }
     }
 
@@ -61,6 +65,18 @@ impl<S> Tabs<S> {
     /// The live document's tab.
     pub fn active(&self) -> Option<usize> {
         self.active
+    }
+
+    /// The id of the live document's tab. It stays the same however the
+    /// document is renamed, saved or moved along the strip, so work that
+    /// finishes later can find the project it was for.
+    pub fn active_id(&self) -> Option<u64> {
+        self.active.and_then(|a| self.slots.get(a)).map(|s| s.id)
+    }
+
+    /// Whether the tab with this id is still open.
+    pub fn contains_id(&self, id: u64) -> bool {
+        self.slots.iter().any(|s| s.id == id)
     }
 
     /// Whether the Home tab is in front (or there is nothing else to show).
@@ -109,7 +125,12 @@ impl<S> Tabs<S> {
         if let (Some(a), Some(state)) = (self.active, live) {
             self.slots[a].state = Some(state);
         }
-        self.slots.push(Slot { state: None, info });
+        self.last_id += 1;
+        self.slots.push(Slot {
+            state: None,
+            info,
+            id: self.last_id,
+        });
         self.active = Some(self.slots.len() - 1);
         self.home = false;
         self.slots.len() - 1
@@ -329,6 +350,22 @@ mod tests {
         assert_eq!(t.info(2).unwrap().title, "c*");
         t.set_active_info(info("c"));
         assert!(!t.any_dirty());
+    }
+
+    #[test]
+    fn a_tab_keeps_its_id_through_saving_and_moving() {
+        let mut t = three();
+        let c = t.active_id();
+        t.set_active_info(TabInfo {
+            title: "saved".into(),
+            path: Some(PathBuf::from("saved.fnm")),
+            dirty: false,
+        });
+        t.move_tab(2, 0);
+        assert_eq!(t.active_id(), c);
+        t.close_active();
+        t.open(None, info("d"));
+        assert_ne!(t.active_id(), c);
     }
 
     #[test]

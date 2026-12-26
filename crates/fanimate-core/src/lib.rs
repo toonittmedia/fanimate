@@ -51,7 +51,7 @@ pub mod video;
 
 pub use actions::RigAction;
 pub use anim::{Channel, Frame, Interpolation, Key, Keying, LoopMode, REST_FRAME};
-pub use bones::{Bone, Skeleton};
+pub use bones::{Bone, GestureRecord, MAX_GESTURE_RECORDS, Skeleton};
 pub use boolean::BoolOp;
 pub use brush::{BrushOptions, BrushSample, Stabiliser};
 pub use color::Color;

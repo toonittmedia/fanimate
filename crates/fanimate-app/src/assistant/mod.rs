@@ -12,7 +12,7 @@
 //! a tool in the file. Nothing here edits a project from another thread.
 
 mod agents;
-mod calls;
+pub(crate) mod calls;
 mod chats;
 mod host;
 mod keys;
@@ -214,8 +214,12 @@ pub struct Assistant {
     numbered: u32,
     /// The last artwork search's number.
     searches: u32,
+    /// How often Stop has been pressed, so work that finishes late knows.
+    pub(crate) stops: u32,
     /// The search whose answer the model waits for.
-    art_waiting: Option<(u32, Value, Sender<Option<String>>)>,
+    art_waiting: Vec<(u32, Value, Sender<Option<String>>)>,
+    /// Downloads waiting for their project to come to the front.
+    art_held: Vec<calls::ArtNews>,
     art_news: (Sender<calls::ArtNews>, Receiver<calls::ArtNews>),
     /// Messages written while one is being worked on, sent in turn.
     pub queued: Vec<Message>,
@@ -271,7 +275,9 @@ impl Default for Assistant {
             attached: Vec::new(),
             numbered: 0,
             searches: 0,
-            art_waiting: None,
+            stops: 0,
+            art_waiting: Vec::new(),
+            art_held: Vec::new(),
             art_news: mpsc::channel(),
             installed: Default::default(),
             agent: None,
@@ -313,6 +319,7 @@ impl Assistant {
             run.cancel.store(true, Ordering::Relaxed);
         }
         self.queued.clear();
+        self.stops += 1;
         self.stop_agent();
     }
 
@@ -335,7 +342,8 @@ impl Assistant {
         self.working = None;
         self.entries.clear();
         self.attached.clear();
-        self.art_waiting = None;
+        self.art_waiting.clear();
+        self.art_held.clear();
         self.history.clear();
         self.chat = None;
         self.kept_at = 0;

@@ -140,8 +140,9 @@ fn size(bytes: u64) -> String {
     }
 }
 
-/// Ask for the place to write. `None` when the user thinks better of it.
-fn choose(shell: &Shell, zip: bool, name: &str, project: Option<&Path>) -> Option<PathBuf> {
+/// Ask for the place to write: the name as typed and the path to use. `None`
+/// when the user thinks better of it.
+fn choose(shell: &Shell, zip: bool, name: &str, project: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
     let mut dialog = rfd::FileDialog::new();
     dialog = if zip {
         dialog
@@ -156,11 +157,24 @@ fn choose(shell: &Shell, zip: bool, name: &str, project: Option<&Path>) -> Optio
     if let Some(dir) = project.and_then(Path::parent).or_else(|| shell.places.latest()) {
         dialog = dialog.set_directory(dir);
     }
-    let mut path = dialog.save_file()?;
-    if zip && path.extension().is_none_or(|e| !e.eq_ignore_ascii_case("zip")) {
-        path.set_extension("zip");
+    let typed = dialog.save_file()?;
+    let path = if zip {
+        zip_name(typed.clone())
+    } else {
+        typed.clone()
+    };
+    Some((typed, path))
+}
+
+/// The zip file for the name typed.
+fn zip_name(mut path: PathBuf) -> PathBuf {
+    if path.extension().is_none_or(|e| !e.eq_ignore_ascii_case("zip")) {
+        // added, not swapped: "film.v2" is not "film"
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".zip");
+        path.set_file_name(name);
     }
-    Some(path)
+    path
 }
 
 /// Each frame: the dialog, the copy in hand and what became of it.
@@ -269,10 +283,11 @@ fn dialog(ctx: &egui::Context, shell: &mut Shell) {
     );
     if go && let Some(looked) = &form.looked {
         let name = looked.plan.name.clone();
-        if let Some(dest) = choose(shell, form.zip, &name, form.project.as_deref()) {
-            // a folder is only ever made fresh; the system's dialog has
-            // already asked about replacing a zip
-            if !form.zip && dest.exists() {
+        if let Some((typed, dest)) = choose(shell, form.zip, &name, form.project.as_deref()) {
+            // a folder is only ever made fresh. The system's dialog has asked
+            // about replacing a zip only if it saw the whole name
+            let asked = form.zip && typed == dest;
+            if !asked && dest.exists() {
                 form.problem = Some(format!(
                     "{} is already there. Choose another name.",
                     file_name(&dest)
@@ -280,7 +295,7 @@ fn dialog(ctx: &egui::Context, shell: &mut Shell) {
             } else if let Some(looked) = form.looked.take() {
                 let options = Options {
                     zip: form.zip,
-                    replace: form.zip,
+                    replace: asked,
                     fonts: form.fonts,
                     without_missing: form.without_missing,
                 };
@@ -352,6 +367,18 @@ fn finish(ctx: &egui::Context, shell: &mut Shell) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zip_is_added_to_the_name_as_typed() {
+        for (typed, file) in [
+            ("film", "film.zip"),
+            ("film.v2", "film.v2.zip"),
+            ("episode 1.2", "episode 1.2.zip"),
+            ("film.ZIP", "film.ZIP"),
+        ] {
+            assert_eq!(zip_name(PathBuf::from(typed)), PathBuf::from(file));
+        }
+    }
 
     #[test]
     fn sizes_read_as_people_say_them() {

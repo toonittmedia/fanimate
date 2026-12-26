@@ -14,7 +14,7 @@ use fanimate_agent::describe::{self, Step};
 use fanimate_agent::{artwork, assets};
 use fanimate_api::{Api, rpc};
 use fanimate_core::{Credit, LayerId};
-use fanimate_editor::Editor;
+use fanimate_editor::{Editor, VideoFile};
 use fanimate_export::snapshot::{self, Request, Snapshot};
 use fanimate_render::Gpu;
 use serde_json::{Value, json};
@@ -32,6 +32,7 @@ pub fn handles(method: &str) -> bool {
     matches!(
         method,
         "place_picture"
+            | "place_video"
             | "inspect_attachment"
             | "list_assets"
             | "look_assets"
@@ -52,7 +53,7 @@ fn missing(message: impl Into<String>) -> Failure {
 }
 
 /// The answer line for a result.
-fn line(request: &Value, result: Result<Value, Failure>) -> Option<String> {
+pub(crate) fn line(request: &Value, result: Result<Value, Failure>) -> Option<String> {
     match result {
         Ok(result) => {
             let id = request.get("id")?.clone();
@@ -107,6 +108,7 @@ pub fn handle(
     let title = looked(&method, &params);
     let result = match method.as_str() {
         "place_picture" => place_picture(shell, &params, origin),
+        "place_video" => return place_attached_video(shell, request, &params, origin, reply),
         "place_asset" => place_asset(shell, &params, origin),
         "search_artwork" => return search(ctx, shell, request, &params, reply),
         "inspect_attachment" => match inspect(ctx, shell, request, &params, &reply) {
@@ -217,6 +219,60 @@ fn place_picture(shell: &mut Shell, params: &Value, origin: Origin) -> Result<Va
         }
         _ => Err(bad(format!("attachment {id} is not a picture"))),
     }
+}
+
+/// Start putting an attached video on the canvas. Its proxy is made first, so
+/// the answer comes from there.
+fn place_attached_video(
+    shell: &mut Shell,
+    request: &Value,
+    params: &Value,
+    origin: Origin,
+    reply: Sender<Option<String>>,
+) {
+    let found = attachment(params).and_then(|id| {
+        let found = shell.assistant.attached.iter().find(|a| a.id == id);
+        match &*found.ok_or_else(|| no_attachment(id))?.kind {
+            Kind::Video(clip) => Ok(clip.path.clone()),
+            _ => Err(bad(format!("attachment {id} is not a video"))),
+        }
+    });
+    let path = match found {
+        Ok(path) => path,
+        Err(e) => {
+            let _ = reply.send(line(request, Err(e)));
+            return;
+        }
+    };
+    let ask = crate::videos::Ask {
+        name: params["name"].as_str().map(str::to_owned),
+        origin,
+        request: request.clone(),
+        reply: Some(reply),
+        stops: shell.assistant.stops,
+        since: std::time::Instant::now(),
+    };
+    if let Err((why, ask)) = crate::videos::place_for_assistant(shell, &path, ask)
+        && let Some(reply) = ask.reply
+    {
+        let _ = reply.send(line(request, Err(("unavailable", why))));
+    }
+}
+
+/// The video is ready: add its layer as one step. No provenance, as with a
+/// picture.
+pub(crate) fn place_video(
+    shell: &mut Shell,
+    file: VideoFile,
+    name: Option<&str>,
+    origin: Origin,
+) -> Result<Value, Failure> {
+    let name = name.map(str::to_owned);
+    edit(shell, origin, move |editor| {
+        let id = on_top(editor, |e| e.import_video(file)).map_err(bad)?;
+        let name = rename(editor, id, name.as_deref());
+        Ok((id, format!("Placed the video \"{name}\"")))
+    })
 }
 
 /// Put a PNG or JPEG on the canvas. No provenance: the artwork is not made by
@@ -337,13 +393,18 @@ fn list(folders: &[PathBuf], params: &Value) -> Result<Value, Failure> {
 }
 
 /// One file of the asset folders as a small picture.
-fn asset_picture(gpu: &Gpu, folders: &[PathBuf], id: &str) -> Result<image::RgbaImage, String> {
+fn asset_picture(gpu: &mut Option<Gpu>, folders: &[PathBuf], id: &str) -> Result<image::RgbaImage, String> {
     let (path, bytes) = assets::read(folders, id)?;
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    let still = |doc: &fanimate_core::Document| {
+    let mut still = |doc: &fanimate_core::Document| {
+        // only drawings and projects need the graphics adapter
+        if gpu.is_none() {
+            *gpu = Some(Gpu::headless().map_err(|e| format!("there is no graphics adapter: {e}"))?);
+        }
+        let gpu = gpu.as_ref().ok_or("there is no graphics adapter")?;
         let request = Request {
             size: Some(512.0),
             ..Request::default()
@@ -354,12 +415,18 @@ fn asset_picture(gpu: &Gpu, folders: &[PathBuf], id: &str) -> Result<image::Rgba
     };
     match ext.as_str() {
         "svg" => {
-            let mut editor = Editor::new(fanimate_core::Document::new("Asset", 512.0, 512.0, 24.0));
+            // a page of the drawing's own size, so none of it is cut off
+            let size = fanimate_editor::svg_size("asset.svg", &bytes)
+                .ok_or("the drawing could not be read")?
+                .clamp(fanimate_core::Vec2::ONE, fanimate_core::Vec2::splat(20_000.0));
+            let page = fanimate_core::Document::new("Asset", size.x, size.y, 24.0);
+            let mut editor = Editor::new(page);
             editor.import_svg("asset.svg", &bytes)?;
             still(&editor.doc)
         }
         "fnm" if references::is_project(&path) => {
-            let (doc, _) = fanimate_fnm::load(&path).map_err(|e| e.to_string())?;
+            // the bytes already read and measured, repaired as Open would
+            let (doc, _) = fanimate_fnm::load_archive(id, &bytes).map_err(|e| e.to_string())?;
             still(&doc)
         }
         _ => {
@@ -388,13 +455,13 @@ fn look(folders: &[PathBuf], params: &Value) -> Result<Value, Failure> {
     if ids.is_empty() || ids.len() > MOST_LOOKED {
         return Err(bad(format!("\"assets\" names 1 to {MOST_LOOKED} files")));
     }
-    let gpu = Gpu::headless().map_err(|e| ("unavailable", format!("there is no graphics adapter: {e}")))?;
+    let mut gpu = None;
     let columns = (ids.len() as f32).sqrt().ceil() as u32;
     let rows = (ids.len() as u32).div_ceil(columns);
     const CELL: u32 = 384;
     let mut sheet = image::RgbaImage::from_pixel(columns * CELL, rows * CELL, image::Rgba([255; 4]));
     for (i, id) in ids.iter().enumerate() {
-        let picture = asset_picture(&gpu, folders, id).map_err(missing)?;
+        let picture = asset_picture(&mut gpu, folders, id).map_err(missing)?;
         let small = image::DynamicImage::from(picture)
             .thumbnail(CELL - 16, CELL - 16)
             .into_rgba8();
@@ -461,7 +528,8 @@ pub enum ArtNews {
         u32,
         Result<Vec<(artwork::Found, Option<super::look::Drawn>)>, String>,
     ),
-    Picture(u32, usize, Result<Vec<u8>, String>),
+    /// A downloaded picture, and the tab it was asked for in.
+    Picture(u32, usize, Option<u64>, Result<Vec<u8>, String>),
 }
 
 /// Why artwork cannot be searched for now.
@@ -511,7 +579,7 @@ fn search(
     }));
     a.scroll_to_end = true;
     if allowed {
-        a.art_waiting = Some((id, request.clone(), reply));
+        a.art_waiting.push((id, request.clone(), reply));
         run_search(ctx, a, id, query);
     } else {
         refused(Ok(json!({
@@ -531,11 +599,18 @@ pub fn run_search(ctx: &egui::Context, a: &mut Assistant, id: u32, query: String
                 found
                     .into_iter()
                     .map(|f| {
-                        let small = artwork::get(&f.thumbnail, 2 * 1024 * 1024)
-                            .ok()
-                            .and_then(|bytes| drawn(&bytes));
+                        // all at once and not for long: the model is waiting
+                        let address = f.thumbnail.clone();
+                        let small = std::thread::spawn(move || {
+                            artwork::get_within(&address, 2 * 1024 * 1024, 15)
+                                .ok()
+                                .and_then(|bytes| drawn(&bytes))
+                        });
                         (f, small)
                     })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|(f, small)| (f, small.join().ok().flatten()))
                     .collect()
             });
             let _ = news.send(ArtNews::Results(id, found));
@@ -546,7 +621,22 @@ pub fn run_search(ctx: &egui::Context, a: &mut Assistant, id: u32, query: String
     }
 }
 
+/// The most pixels a picture from the web may hold: a small file can unpack
+/// into gigabytes.
+const MOST_PIXELS: u64 = 100_000_000;
+
+fn small_enough(bytes: &[u8]) -> bool {
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_dimensions().ok())
+        .is_some_and(|(w, h)| u64::from(w) * u64::from(h) <= MOST_PIXELS)
+}
+
 fn drawn(bytes: &[u8]) -> Option<super::look::Drawn> {
+    if !small_enough(bytes) {
+        return None;
+    }
     let picture = image::load_from_memory(bytes)
         .ok()?
         .thumbnail(320, 320)
@@ -589,6 +679,14 @@ pub fn add_artwork(ctx: &egui::Context, shell: &mut Shell, id: u32, at: usize) {
         shell.editor.set_status(fanimate_editor::StatusKind::Error, why);
         return;
     }
+    // the picture goes to the project that is in front now, whatever is in
+    // front when it arrives
+    if shell.docs.home_front() {
+        let why = "Open a project to add the picture to.";
+        shell.editor.set_status(fanimate_editor::StatusKind::Error, why);
+        return;
+    }
+    let tab = shell.docs.active_id();
     let a = &mut shell.assistant;
     let (news, ctx) = (a.art_news.0.clone(), ctx.clone());
     let Some(ArtSearch {
@@ -610,11 +708,12 @@ pub fn add_artwork(ctx: &egui::Context, shell: &mut Shell, id: u32, at: usize) {
     let started = std::thread::Builder::new()
         .name("fanimate-artwork".into())
         .spawn(move || {
-            let _ = news.send(ArtNews::Picture(id, at, artwork::get(&url, artwork::LARGEST)));
+            let got = artwork::get(&url, artwork::LARGEST);
+            let _ = news.send(ArtNews::Picture(id, at, tab, got));
             ctx.request_repaint();
         });
     if started.is_err() {
-        let _ = spare.send(ArtNews::Picture(id, at, Err("could not start".into())));
+        let _ = spare.send(ArtNews::Picture(id, at, tab, Err("could not start".into())));
     }
 }
 
@@ -635,13 +734,14 @@ fn results(found: &[(artwork::Found, Option<super::look::Drawn>)]) -> Value {
 
 /// Take what the search threads found. Called once a frame.
 pub fn art_news(ctx: &egui::Context, shell: &mut Shell) {
-    while let Ok(news) = shell.assistant.art_news.1.try_recv() {
+    let mut arrived = std::mem::take(&mut shell.assistant.art_held);
+    arrived.extend(std::iter::from_fn(|| shell.assistant.art_news.1.try_recv().ok()));
+    for news in arrived {
         match news {
             ArtNews::Results(id, found) => {
                 let a = &mut shell.assistant;
-                if a.art_waiting.as_ref().is_some_and(|w| w.0 == id)
-                    && let Some((_, request, reply)) = a.art_waiting.take()
-                {
+                if let Some(at) = a.art_waiting.iter().position(|w| w.0 == id) {
+                    let (_, request, reply) = a.art_waiting.remove(at);
                     let result = match &found {
                         Ok(found) => Ok(results(found)),
                         Err(why) => Err(("unavailable", why.clone())),
@@ -674,7 +774,22 @@ pub fn art_news(ctx: &egui::Context, shell: &mut Shell) {
                     a.scroll_to_end = true;
                 }
             }
-            ArtNews::Picture(id, at, bytes) => {
+            ArtNews::Picture(id, at, tab, mut bytes) => {
+                match tab {
+                    // its project is behind another: wait until it is in front
+                    Some(tab)
+                        if shell.docs.contains_id(tab)
+                            && (shell.docs.home_front() || shell.docs.active_id() != Some(tab)) =>
+                    {
+                        let held = ArtNews::Picture(id, at, Some(tab), bytes);
+                        shell.assistant.art_held.push(held);
+                        continue;
+                    }
+                    Some(tab) if !shell.docs.contains_id(tab) => {
+                        bytes = Err("Its project was closed.".to_owned());
+                    }
+                    _ => {}
+                }
                 let Some(ArtSearch {
                     state: ArtState::Found(items),
                     ..
@@ -712,6 +827,9 @@ fn on_top<T>(editor: &mut Editor, import: impl FnOnce(&mut Editor) -> T) -> T {
 
 /// Place a downloaded picture with where it came from, as one undo step.
 pub fn add_found(editor: &mut Editor, found: &artwork::Found, bytes: Vec<u8>) -> Result<(), String> {
+    if !small_enough(&bytes) {
+        return Err("The picture is too large, or could not be read.".to_owned());
+    }
     editor.playing = false;
     let credit = Credit {
         title: found.title.clone(),
@@ -719,7 +837,13 @@ pub fn add_found(editor: &mut Editor, found: &artwork::Found, bytes: Vec<u8>) ->
         license: found.license.clone(),
         source: found.source.clone(),
     };
-    let mut name: String = found.title.chars().take(60).collect();
+    // the editor takes a path, so a slash would cut the title short
+    let mut name: String = found
+        .title
+        .chars()
+        .take(60)
+        .map(|c| if matches!(c, '/' | '\\') { ' ' } else { c })
+        .collect();
     // the editor takes a file name and drops what follows the last dot
     name.push_str(".picture");
     on_top(editor, |e| e.import_credited_picture(&name, bytes, credit))?;
@@ -738,6 +862,42 @@ mod tests {
             .write_to(&mut out, image::ImageFormat::Png)
             .unwrap();
         out.into_inner()
+    }
+
+    fn oak(title: &str) -> artwork::Found {
+        artwork::Found {
+            title: title.into(),
+            creator: "A. Person".into(),
+            license: "CC0 1.0".into(),
+            source: "https://example.org/oak".into(),
+            url: "https://example.org/oak.png".into(),
+            thumbnail: "https://example.org/t".into(),
+        }
+    }
+
+    #[test]
+    fn a_title_with_a_slash_is_kept_whole() {
+        let mut editor = Editor::new(Document::new("Scene", 640.0, 480.0, 24.0));
+        add_found(&mut editor, &oak("Oak / Maple leaf"), png()).unwrap();
+        assert_eq!(editor.doc.layers[0].name, "Oak   Maple leaf");
+    }
+
+    #[test]
+    fn a_large_drawing_is_looked_at_whole() {
+        let mut gpu = Gpu::headless().ok();
+        if gpu.is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("fanimate-svg-look-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // only the far corner is painted
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1600"><rect x="1400" y="1400" width="200" height="200" fill="#ff0000"/></svg>"##;
+        std::fs::write(dir.join("big.svg"), svg).unwrap();
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let seen = asset_picture(&mut gpu, std::slice::from_ref(&dir), &format!("{name}/big.svg")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let corner = seen.get_pixel(seen.width() - 8, seen.height() - 8).0;
+        assert!(corner[0] > 200 && corner[1] < 60, "{corner:?}");
     }
 
     #[test]

@@ -375,6 +375,29 @@ mod tests {
         assert!(g[0] == g[1] && g[1] == g[2] && g[0] > 100 && g[0] < 250, "{g:?}");
     }
 
+    /// A picture from a museum or a panorama can be wider than a texture.
+    #[test]
+    fn a_picture_wider_than_a_texture_is_drawn_smaller() {
+        let Some(gpu) = gpu_or_skip() else { return };
+        let mut doc = fanimate_core::Document::new("p", 100.0, 100.0, 24.0);
+        let img = image::RgbaImage::from_pixel(20_000, 4, image::Rgba([0, 0, 255, 255]));
+        let mut bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        let name = fanimate_core::MediaFile::name_for(&bytes, "png");
+        doc.media.insert(
+            name.clone(),
+            std::sync::Arc::new(fanimate_core::MediaFile { bytes }),
+        );
+        let wide = doc.new_layer(
+            "wide",
+            fanimate_core::LayerKind::Image(fanimate_core::Image::new(name, 100.0, 100.0)),
+        );
+        doc.layers.push(wide);
+        let px = render_to_rgba(gpu, &doc, 0.0, 100, 100).unwrap();
+        assert_eq!(&px[(50 * 100 + 50) * 4..(50 * 100 + 50) * 4 + 3], [0, 0, 255]);
+    }
+
     // ---- gradients ----
 
     fn ramp_stops() -> Vec<fanimate_core::GradientStop> {

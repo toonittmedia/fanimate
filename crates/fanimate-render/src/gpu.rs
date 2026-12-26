@@ -439,7 +439,12 @@ impl Renderer {
         });
         if !fresh {
             match image::load_from_memory(&file.bytes) {
-                Ok(img) => {
+                Ok(mut img) => {
+                    // a panorama can be wider than a texture: draw it smaller
+                    let most = device.limits().max_texture_dimension_2d;
+                    if img.width() > most || img.height() > most {
+                        img = img.thumbnail(most, most);
+                    }
                     let rgba = img.to_rgba8();
                     let group = texture_bind_group(
                         device,

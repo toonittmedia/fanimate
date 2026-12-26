@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -16,8 +16,10 @@ use fanimate_editor::{StatusKind, VideoFile};
 use fanimate_export::sound::{Decoded, decode};
 use fanimate_export::video::player::Player;
 use fanimate_export::video::{self, VideoError, proxy};
+use serde_json::{Value, json};
 
 use crate::app::Shell;
+use crate::assistant::{self, Origin};
 
 /// How often the progress of a video being prepared is drawn.
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
@@ -25,13 +27,48 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// How often a missing file is looked for again.
 const LOOK_AGAIN: Duration = Duration::from_secs(3);
 
-/// The project a job belongs to, so its result lands in that one.
-#[derive(Clone, PartialEq, Eq)]
-struct Project(String, Option<PathBuf>);
+/// How long the Assistant's call waits for a clip before it is told that the
+/// video is still being prepared. Callers give up after two minutes.
+const ANSWER_BY: Duration = Duration::from_secs(90);
+
+/// The project a job belongs to, so its result lands in that one: its tab,
+/// which saving or renaming it does not change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Project(Option<u64>);
 
 impl Project {
     fn of(shell: &Shell) -> Self {
-        Self(shell.editor.doc.name.clone(), shell.editor.path.clone())
+        Self(shell.docs.active_id())
+    }
+}
+
+/// An attached video the Assistant was asked to put on the canvas.
+#[derive(Clone)]
+pub struct Ask {
+    pub name: Option<String>,
+    pub origin: Origin,
+    pub request: Value,
+    /// Gone once the call has been answered.
+    pub reply: Option<Sender<Option<String>>>,
+    /// How often Stop had been pressed when it was asked for.
+    pub stops: u32,
+    pub since: Instant,
+}
+
+impl Ask {
+    fn answer(&mut self, result: Result<Value, (&'static str, String)>) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(assistant::calls::line(&self.request, result));
+        }
+    }
+
+    /// Say that it is still on the way, once it has taken too long to wait for.
+    fn answer_if_slow(&mut self, now: Instant) {
+        if now.duration_since(self.since) >= ANSWER_BY {
+            self.answer(Ok(json!({
+                "preparing": "The video is still being prepared. It goes on the canvas by itself when it is ready. Do not place it again."
+            })));
+        }
     }
 }
 
@@ -39,13 +76,33 @@ impl Project {
 enum Purpose {
     /// Add a video layer.
     Import(Project),
+    /// Add one the Assistant was asked for, and answer it.
+    Asked(Project, Box<Ask>),
     /// Point a layer at another file.
     Relink(Project, LayerId),
     /// The cache is gone: build it again for a layer that is there.
-    Rebuild,
+    Rebuild(String),
     /// An importer placed the clip without reading it: read the file and
     /// give the waiting layers its facts.
     Read(String),
+}
+
+impl Purpose {
+    /// The project the result is for, when it is for one.
+    fn project(&self) -> Option<Project> {
+        match self {
+            Self::Import(p) | Self::Relink(p, _) | Self::Asked(p, _) => Some(*p),
+            Self::Rebuild(_) | Self::Read(_) => None,
+        }
+    }
+
+    /// The clip already in a project that this job is preparing.
+    fn placed(&self) -> Option<&str> {
+        match self {
+            Self::Rebuild(f) | Self::Read(f) => Some(f),
+            _ => None,
+        }
+    }
 }
 
 struct Order {
@@ -92,6 +149,11 @@ pub struct Videos {
     loading: Vec<(String, Receiver<Option<Arc<Decoded>>>)>,
     /// A finished import waiting for its project to come to the front.
     waiting: Vec<(Purpose, Built)>,
+    /// Files with no picture, to come in as sound once their project is in
+    /// front.
+    sound_only: Vec<(Project, PathBuf)>,
+    /// The front tab and chosen FFmpeg when a failed clip was last given up.
+    tried: (Option<u64>, Option<PathBuf>),
 }
 
 impl Videos {
@@ -137,7 +199,59 @@ impl Videos {
         if let Some(job) = &self.job {
             job.cancel.store(true, Ordering::Relaxed);
         }
-        self.queue.clear();
+        for mut order in self.queue.drain(..) {
+            if let Purpose::Asked(_, ask) = &mut order.purpose {
+                ask.answer(Err(("unavailable", "stopped by the user".into())));
+            }
+            give_up(&mut self.clips, &order.purpose, "Cancelled");
+        }
+    }
+
+    /// Drop the work for projects that have been closed.
+    fn drop_closed(&mut self, open: impl Fn(u64) -> bool) {
+        let gone = |p: Option<Project>| p.and_then(|p| p.0).is_some_and(|id| !open(id));
+        let closed = |purpose: &mut Purpose| {
+            let gone = gone(purpose.project());
+            if gone && let Purpose::Asked(_, ask) = purpose {
+                ask.answer(Err(("not_found", "the project was closed".into())));
+            }
+            gone
+        };
+        if let Some(job) = &mut self.job
+            && closed(&mut job.order.purpose)
+        {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.queue.retain_mut(|o| !closed(&mut o.purpose));
+        self.waiting.retain_mut(|w| !closed(&mut w.0));
+        self.sound_only.retain(|s| !gone(Some(s.0)));
+    }
+
+    /// A clip that failed is tried again when its project comes forward or
+    /// another FFmpeg is chosen.
+    fn retry_failed(&mut self, tried: (Option<u64>, Option<PathBuf>)) {
+        if self.tried != tried {
+            self.tried = tried;
+            self.clips.retain(|_, c| !matches!(c, Clip::Failed(_)));
+        }
+    }
+
+    fn answer_slow(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let purposes = self
+            .job
+            .iter_mut()
+            .map(|j| &mut j.order.purpose)
+            .chain(self.queue.iter_mut().map(|o| &mut o.purpose))
+            .chain(self.waiting.iter_mut().map(|w| &mut w.0));
+        for purpose in purposes {
+            if let Purpose::Asked(_, ask) = purpose
+                && ask.reply.is_some()
+            {
+                ask.answer_if_slow(now);
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+        }
     }
 
     /// Whether the clip's own file could not be found at the last look.
@@ -235,6 +349,23 @@ pub fn import(shell: &mut Shell, path: &Path) -> bool {
     true
 }
 
+/// Put an attached video on the canvas for the Assistant, answering its call
+/// when the layer is there. An error means nothing was started.
+pub fn place_for_assistant(shell: &mut Shell, path: &Path, ask: Ask) -> Result<(), (String, Ask)> {
+    if shell.videos.cache.is_none() {
+        return Err(("there is nowhere to prepare the video".into(), ask));
+    }
+    if fanimate_export::ffmpeg::find(shell.video.chosen.as_deref()).is_none() {
+        return Err((VideoError::NoFfmpeg.to_string(), ask));
+    }
+    let purpose = Purpose::Asked(Project::of(shell), Box::new(ask));
+    shell.videos.queue.push_back(Order {
+        path: path.to_path_buf(),
+        purpose,
+    });
+    Ok(())
+}
+
 /// Ask for the file of video layer `id` again.
 pub fn relink_dialog(shell: &mut Shell, id: LayerId) {
     if shell.editor.editing_blocked() || !has_ffmpeg(shell) {
@@ -271,9 +402,15 @@ pub fn has_source(source: &str, beside: Option<&Path>) -> bool {
 /// Once a frame: take in finished work, and see that every video layer of the
 /// front project has its proxy and sound.
 pub fn poll(ctx: &egui::Context, shell: &mut Shell) {
+    fanimate_export::ffmpeg::prefer(shell.video.chosen.as_deref());
+    let docs = &shell.docs;
+    shell.videos.drop_closed(|id| docs.contains_id(id));
     finish(shell);
     place(shell);
+    shell.videos.answer_slow(ctx);
     if !shell.docs.home_front() {
+        let tried = (shell.docs.active_id(), shell.video.chosen.clone());
+        shell.videos.retry_failed(tried);
         sync(shell);
     }
     let videos = &mut shell.videos;
@@ -340,7 +477,7 @@ fn sync(shell: &mut Shell) {
             let purpose = if is_unread(&video.fingerprint) {
                 Purpose::Read(video.fingerprint.clone())
             } else {
-                Purpose::Rebuild
+                Purpose::Rebuild(video.fingerprint.clone())
             };
             shell.videos.queue.push_back(Order { path, purpose });
             Clip::Preparing
@@ -390,6 +527,8 @@ fn finish(shell: &mut Shell) {
         return;
     };
     let result = match job.done.try_recv() {
+        // Cancel pressed while it was past the point of stopping
+        Ok(_) if job.cancel.load(Ordering::Relaxed) => Err(VideoError::Cancelled),
         Ok(r) => r,
         Err(std::sync::mpsc::TryRecvError::Empty) => return,
         Err(_) => Err(VideoError::Ffmpeg("the work stopped unexpectedly".into())),
@@ -397,7 +536,7 @@ fn finish(shell: &mut Shell) {
     let Some(job) = shell.videos.job.take() else {
         return;
     };
-    let Order { path, purpose } = job.order;
+    let Order { path, mut purpose } = job.order;
     let name = path
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
@@ -413,31 +552,28 @@ fn finish(shell: &mut Shell) {
                 shell.videos.sounds.insert(fingerprint.clone());
                 shell.audio.add_clip(fingerprint, sound.clone());
             }
-            if !matches!(purpose, Purpose::Rebuild) {
+            if !matches!(purpose, Purpose::Rebuild(_)) {
                 shell.videos.waiting.push((purpose, built));
             }
         }
         Err(VideoError::Cancelled) => {
-            forget_preparing(&mut shell.videos, "Cancelled");
+            if let Purpose::Asked(_, ask) = &mut purpose {
+                ask.answer(Err(("unavailable", "stopped by the user".into())));
+            }
+            give_up(&mut shell.videos.clips, &purpose, "Cancelled");
             shell.editor.set_status(StatusKind::Info, "Video cancelled");
         }
         // an MP4 holding only sound comes in as sound, and says so
         Err(VideoError::NoPicture) if matches!(purpose, Purpose::Import(_)) => {
-            let imported = std::fs::read(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|bytes| shell.editor.import_audio(&path.display().to_string(), bytes));
-            match imported {
-                Ok(_) => shell.editor.set_status(
-                    StatusKind::Warning,
-                    format!("{name} has no picture, so it came in as a sound layer"),
-                ),
-                Err(e) => shell
-                    .editor
-                    .set_status(StatusKind::Error, format!("Could not import {name}: {e}")),
+            if let Some(project) = purpose.project() {
+                shell.videos.sound_only.push((project, path));
             }
         }
         Err(e) => {
-            forget_preparing(&mut shell.videos, &e.to_string());
+            if let Purpose::Asked(_, ask) = &mut purpose {
+                ask.answer(Err(("unavailable", e.to_string())));
+            }
+            give_up(&mut shell.videos.clips, &purpose, &e.to_string());
             shell
                 .editor
                 .set_status(StatusKind::Error, format!("Could not import {name}: {e}"));
@@ -445,12 +581,39 @@ fn finish(shell: &mut Shell) {
     }
 }
 
-/// A rebuild that ended badly is not tried again until the project is
-/// reopened or relinked.
-fn forget_preparing(videos: &mut Videos, why: &str) {
-    for state in videos.clips.values_mut() {
-        if matches!(state, Clip::Preparing) && videos.queue.is_empty() {
-            *state = Clip::Failed(why.to_owned());
+/// A clip whose preparing ended badly says why, until it is tried again.
+fn give_up(clips: &mut HashMap<String, Clip>, purpose: &Purpose, why: &str) {
+    if let Some(fingerprint) = purpose.placed() {
+        clips.insert(fingerprint.to_owned(), Clip::Failed(why.to_owned()));
+    }
+}
+
+/// Bring in the files that held only sound.
+fn place_sounds(shell: &mut Shell) {
+    let here = Project::of(shell);
+    if shell.videos.sound_only.is_empty() || shell.docs.home_front() || shell.editor.playing {
+        return;
+    }
+    let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut shell.videos.sound_only)
+        .into_iter()
+        .partition(|s| s.0 == here);
+    shell.videos.sound_only = later;
+    for (_, path) in now {
+        let name = path
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let imported = std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| shell.editor.import_audio(&path.display().to_string(), bytes));
+        match imported {
+            Ok(_) => shell.editor.set_status(
+                StatusKind::Warning,
+                format!("{name} has no picture, so it came in as a sound layer"),
+            ),
+            Err(e) => shell
+                .editor
+                .set_status(StatusKind::Error, format!("Could not import {name}: {e}")),
         }
     }
 }
@@ -463,19 +626,33 @@ fn waits(purpose: &Purpose, playing: bool) -> bool {
 }
 
 fn place(shell: &mut Shell) {
+    place_sounds(shell);
     if shell.videos.waiting.is_empty() || shell.docs.home_front() {
         return;
     }
     let here = Project::of(shell);
     let mut rest = Vec::new();
     for (purpose, built) in std::mem::take(&mut shell.videos.waiting) {
-        if waits(&purpose, shell.editor.playing) {
+        // the Assistant's own edits stop playback, as its other calls do
+        if !matches!(purpose, Purpose::Asked(..)) && waits(&purpose, shell.editor.playing) {
             rest.push((purpose, built));
             continue;
         }
         let result = match &purpose {
             Purpose::Import(p) if *p == here => shell.editor.import_video(built.file).map(|_| ()),
             Purpose::Relink(p, id) if *p == here => shell.editor.relink_video(*id, built.file),
+            Purpose::Asked(p, ask) if *p == here => {
+                let mut ask = (**ask).clone();
+                let result = if ask.stops != shell.assistant.stops {
+                    Err(("unavailable", "stopped by the user".into()))
+                } else if let Some(why) = assistant::unavailable(shell) {
+                    Err(("permission_denied", why))
+                } else {
+                    assistant::calls::place_video(shell, built.file, ask.name.as_deref(), ask.origin)
+                };
+                ask.answer(result);
+                Ok(())
+            }
             // for whichever project is in front: another one asks again
             // when it comes forward
             Purpose::Read(waiting) => {
@@ -500,8 +677,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_failed_or_cancelled_clip_does_not_stay_preparing_or_take_others_with_it() {
+        let mut videos = Videos::default();
+        for f in ["a", "b"] {
+            videos.clips.insert(f.into(), Clip::Preparing);
+        }
+        videos.queue.push_back(Order {
+            path: "b.mp4".into(),
+            purpose: Purpose::Rebuild("b".into()),
+        });
+        give_up(&mut videos.clips, &Purpose::Rebuild("a".into()), "damaged");
+        assert!(matches!(videos.clips["a"], Clip::Failed(_)));
+        assert!(matches!(videos.clips["b"], Clip::Preparing));
+        videos.cancel();
+        assert!(matches!(videos.clips["b"], Clip::Failed(_)));
+        videos.retry_failed((Some(2), None));
+        assert!(videos.clips.is_empty());
+    }
+
+    #[test]
+    fn work_for_a_closed_project_is_dropped_and_answered() {
+        let (reply, answer) = channel();
+        let ask = Ask {
+            name: None,
+            origin: Origin::Assistant,
+            request: json!({"jsonrpc": "2.0", "id": 1, "method": "place_video"}),
+            reply: Some(reply),
+            stops: 0,
+            since: Instant::now(),
+        };
+        let mut videos = Videos::default();
+        videos.queue.push_back(Order {
+            path: "a.mp4".into(),
+            purpose: Purpose::Asked(Project(Some(1)), Box::new(ask)),
+        });
+        videos.sound_only.push((Project(Some(2)), "s.mp4".into()));
+        videos.drop_closed(|id| id == 2);
+        assert!(videos.queue.is_empty() && videos.sound_only.len() == 1);
+        assert!(answer.try_recv().unwrap().unwrap().contains("closed"));
+    }
+
+    #[test]
+    fn a_slow_video_is_answered_before_the_caller_gives_up() {
+        let (reply, answer) = channel();
+        let since = Instant::now();
+        let mut ask = Ask {
+            name: None,
+            origin: Origin::Assistant,
+            request: json!({"jsonrpc": "2.0", "id": 1, "method": "place_video"}),
+            reply: Some(reply),
+            stops: 0,
+            since,
+        };
+        ask.answer_if_slow(since + Duration::from_secs(5));
+        assert!(answer.try_recv().is_err());
+        ask.answer_if_slow(since + ANSWER_BY);
+        assert!(answer.try_recv().unwrap().unwrap().contains("preparing"));
+        assert!(ask.reply.is_none(), "answered once");
+    }
+
+    #[test]
     fn playback_holds_an_edit_and_not_the_reading_of_a_placed_clip() {
-        let project = Project("p".into(), None);
+        let project = Project(Some(1));
         assert!(waits(&Purpose::Import(project), true));
         assert!(!waits(&Purpose::Read("0-ab".into()), true));
     }

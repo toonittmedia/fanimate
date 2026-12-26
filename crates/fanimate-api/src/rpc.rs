@@ -85,6 +85,11 @@ pub const HOST_METHODS: &[Method] = &[
         "attachment: number, name: string (optional)",
         "Put a picture the person attached to this conversation on the canvas as an image layer, at its full size and quality. A PSD or ORA comes in as a group with one image layer for each of its layers. Only do this when they ask for it",
     ),
+    edit(
+        "place_video",
+        "attachment: number, name: string (optional)",
+        "Put a video the person attached to this conversation on the canvas as a video layer, starting on the current frame. A project shorter than the clip is lengthened to reach its end. Preparing a long clip takes a while. Only do this when they ask for it",
+    ),
     query(
         "inspect_attachment",
         "attachment: number, from: number (optional), to: number (optional), frames: [number] (optional), layer: number (optional)",

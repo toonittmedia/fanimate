@@ -247,6 +247,10 @@ fn decode(shared: &Shared, ready: impl Fn()) {
             }
         };
         if shared.lock().cache.contains_key(&key) {
+            // read ahead while the canvas was asking for it: say it is in
+            if wanted_now {
+                ready();
+            }
             continue;
         }
         let name = key.0.clone();
@@ -306,6 +310,28 @@ mod tests {
         s.keep((name.clone(), 9), picture(), 300);
         assert!(s.cache.contains_key(&(name.clone(), 2)));
         assert!(!s.cache.contains_key(&(name, 3)));
+    }
+
+    #[test]
+    fn a_frame_read_ahead_while_it_was_asked_for_is_still_announced() {
+        let (told, heard) = std::sync::mpsc::channel();
+        let player = Player::new(std::env::temp_dir().join("fanimate-no-cache"), move || {
+            let _ = told.send(());
+        });
+        let key: Key = ("aa".into(), 3);
+        let picture = Picture {
+            serial: 1,
+            width: 1,
+            height: 1,
+            rgba: vec![0; 4],
+        };
+        {
+            let mut s = player.shared.lock();
+            s.keep(key.clone(), Arc::new(picture), BUDGET);
+            s.now.push(key);
+        }
+        player.shared.wake.notify_one();
+        assert!(heard.recv_timeout(std::time::Duration::from_secs(2)).is_ok());
     }
 
     #[test]
