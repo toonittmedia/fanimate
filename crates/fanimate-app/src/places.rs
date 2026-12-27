@@ -42,6 +42,16 @@ impl Places {
             .collect()
     }
 
+    /// The remembered files that are still there, most recent first (the
+    /// same list, used for pictures instead of folders).
+    pub fn files(&self) -> Vec<&Path> {
+        self.0
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|p| p.is_file())
+            .collect()
+    }
+
     /// The most recent folder that is still there.
     pub fn latest(&self) -> Option<&Path> {
         self.existing().into_iter().next()

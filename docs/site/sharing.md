@@ -18,9 +18,11 @@ Want WebM, ProRes or other studio formats? Install the free [FFmpeg](https://ffm
 
 **File › Export This Frame as PNG**, with or without the background.
 
-## Outro and watermark
+## Watermark
 
-The export window can add an ending card or a corner mark: one of ours, or your own. Both are off unless you choose one.
+The export window can put a mark on your video: ours, or your own picture (PNG or JPG). It's off unless you choose it.
+
+Pictures you have used stay in the list. To place the mark, drag it on the preview or press one of the nine spots, then set its size. Both follow the frame, so the mark sits the same way at any resolution.
 
 ## For the web and games
 

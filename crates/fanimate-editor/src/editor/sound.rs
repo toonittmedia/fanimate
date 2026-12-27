@@ -48,6 +48,39 @@ const MAX_SAMPLES: usize = 48_000 * 2 * 600;
 /// depend on a decoder being there to be played.
 pub const SOUND_EXTENSIONS: [&str; 6] = ["wav", "mp3", "ogg", "flac", "m4a", "aac"];
 
+/// A layer's sound as lip sync should hear it: 16-bit WAV holding only what
+/// the layer plays, so the cues count from the layer's first frame.
+pub fn lip_sync_wav(bytes: &[u8], trim_in: f32, trim_out: Option<f32>) -> Result<Vec<u8>, String> {
+    let wav = sound_to_wav(bytes, "wav")?;
+    if trim_in <= 0.0 && trim_out.is_none() {
+        return Ok(wav);
+    }
+    let unreadable = |e: hound::Error| format!("the sound could not be cut: {e}");
+    let mut reader = hound::WavReader::new(std::io::Cursor::new(&wav)).map_err(unreadable)?;
+    let spec = reader.spec();
+    let at = |seconds: f32| (f64::from(seconds.max(0.0)) * f64::from(spec.sample_rate)) as u32;
+    let first = at(trim_in).min(reader.duration());
+    let end = trim_out.map_or(reader.duration(), at).min(reader.duration());
+    if end <= first {
+        return Err("the layer plays none of this sound".into());
+    }
+    reader
+        .seek(first)
+        .map_err(|e| format!("the sound could not be cut: {e}"))?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut writer = hound::WavWriter::new(&mut out, spec).map_err(unreadable)?;
+    for sample in reader
+        .samples::<i16>()
+        .take((end - first) as usize * usize::from(spec.channels))
+    {
+        writer
+            .write_sample(sample.map_err(unreadable)?)
+            .map_err(unreadable)?;
+    }
+    writer.finalize().map_err(unreadable)?;
+    Ok(out.into_inner())
+}
+
 /// Decode an MP3, Ogg Vorbis, FLAC or AAC (M4A) file into a 16-bit WAV file
 /// with the same sample rate and (up to two) channels. More than two channels
 /// are mixed down to one. `ext` (without the dot) helps tell the formats
@@ -539,6 +572,16 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lip_sync_hears_only_what_the_layer_plays() {
+        let seconds = |b: &[u8]| sound_info(b).unwrap().seconds;
+        let whole = lip_sync_wav(&wav(1.0), 0.0, None).unwrap();
+        assert!((seconds(&whole) - 1.0).abs() < 1e-3);
+        let cut = lip_sync_wav(&wav(1.0), 0.25, Some(0.75)).unwrap();
+        assert!((seconds(&cut) - 0.5).abs() < 1e-3);
+        assert!(lip_sync_wav(&wav(1.0), 2.0, None).is_err());
+    }
 
     #[test]
     fn an_added_mouth_set_is_ready_to_lip_sync() {

@@ -17,7 +17,7 @@ mod chats;
 mod coordinate;
 mod host;
 mod keys;
-mod look;
+pub(crate) mod look;
 mod message;
 mod notify;
 mod preview;
@@ -220,6 +220,9 @@ pub struct Assistant {
     kept_at: usize,
     /// Put the cursor in the message box on the next frame.
     pub focus_input: bool,
+    /// Another project came to the front: the message box lets go of the
+    /// keyboard, so Space plays it.
+    pub leave_input: bool,
     /// The picture being looked at large, if any.
     pub preview: Option<Preview>,
     /// Each agent's model list.
@@ -298,6 +301,7 @@ impl Default for Assistant {
             chat: None,
             kept_at: 0,
             focus_input: false,
+            leave_input: false,
             preview: None,
             lists: Default::default(),
             key_draft: String::new(),
@@ -336,7 +340,6 @@ impl Assistant {
     fn for_project(project: Option<u64>) -> Self {
         Self {
             project,
-            focus_input: true,
             ..Self::default()
         }
     }

@@ -329,7 +329,7 @@ fn open_chats(ui: &mut egui::Ui, shell: &mut Shell) {
         return;
     }
     ui.add_space(4.0);
-    ui.label(RichText::new("Running now").size(11.0).color(p.text_muted));
+    ui.label(RichText::new("Active").size(11.0).color(p.text_muted));
     let mut chosen = None;
     for chat in busy {
         let project = chat
@@ -1859,7 +1859,7 @@ fn layer_list(
         *row = if *row == 0 { last } else { *row - 1 };
     }
     let mut chosen = (enter || tab).then_some(*row);
-    egui::Frame::NONE
+    egui::Frame::popup(ui.style())
         .fill(p.raised)
         .stroke(Stroke::new(1.0, p.border))
         .corner_radius(6)
@@ -1867,7 +1867,7 @@ fn layer_list(
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("assistant-layers")
-                .max_height(150.0)
+                .max_height(240.0)
                 .show(ui, |ui| {
                     ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
                         for (i, layer) in layers.iter().enumerate() {
@@ -1889,7 +1889,6 @@ fn layer_list(
                     });
                 });
         });
-    ui.add_space(4.0);
     chosen
 }
 
@@ -1938,7 +1937,20 @@ fn name_a_layer(ui: &mut egui::Ui, shell: &mut Shell, id: Id, here: bool) {
         return;
     }
     let p = shell.palette;
-    if let Some(i) = layer_list(ui, &p, &layers, &mut shell.assistant.list_row) {
+    // a card floating over the chat: it takes no room, so nothing jumps
+    let (corner, width) = (ui.cursor().left_top(), ui.available_width());
+    let picked = egui::Area::new(Id::new("assistant-names"))
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .fixed_pos(corner - egui::vec2(0.0, 4.0))
+        // a new area is invisible for its first frame otherwise
+        .fade_in(false)
+        .show(&ctx, |ui| {
+            ui.set_width(width);
+            layer_list(ui, &p, &layers, &mut shell.assistant.list_row)
+        })
+        .inner;
+    if let Some(i) = picked {
         let to = put_name(&mut shell.assistant.draft, at, cursor, &layers[i]);
         if let Some(mut state) = state {
             let to = egui::text::CCursor::new(egui::text::CharIndex(to));
@@ -1964,6 +1976,9 @@ fn composer(ui: &mut egui::Ui, shell: &mut Shell) {
     let (focused, was) = ui.memory(|m| (m.has_focus(id), m.had_focus_last_frame(id)));
     if pasted_nothing(ui, &mut shell.assistant.v_seen) && focused {
         shell.assistant.add_pictures(&ctx, From::Clipboard, None);
+    }
+    if std::mem::take(&mut shell.assistant.leave_input) {
+        ui.memory_mut(|m| m.surrender_focus(id));
     }
     name_a_layer(ui, shell, id, focused || was);
     // Enter sends, Shift+Enter is a new line: take the key before the box sees it

@@ -345,6 +345,20 @@ pub fn status_bar(ui: &mut egui::Ui, shell: &mut Shell) {
                         }
                         ui.separator();
                     }
+                    if let Some(fraction) = shell.lipsync.as_ref().map(crate::lipsync::Job::fraction) {
+                        ui.add(
+                            egui::ProgressBar::new(fraction)
+                                .desired_width(70.0)
+                                .desired_height(6.0)
+                                .fill(p.accent),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("Lip sync {:>3.0}%", fraction * 100.0))
+                                .size(12.0)
+                                .color(p.text_muted),
+                        );
+                        ui.separator();
+                    }
                     if let Some((name, fraction)) = shell.renders.active.clone() {
                         let bar = egui::ProgressBar::new(fraction)
                             .desired_width(70.0)

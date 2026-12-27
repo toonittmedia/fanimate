@@ -56,23 +56,23 @@ fn palette(ui: &mut egui::Ui, shell: &mut Shell) {
     }
     let can_edit = !shell.editor.playing;
     let mut change = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-        for (i, e) in entries.iter().enumerate() {
-            let mut shown = to_color32(e.color);
-            let r = ui
-                .add_enabled_ui(can_edit, |ui| crate::colour_pick::colour_button(ui, &mut shown))
-                .inner;
-            let r = r.on_hover_text(format!(
-                "{} - used {} time{}. Change it to recolour everything that uses it.",
-                e.color.to_hex(),
-                e.count,
-                if e.count == 1 { "" } else { "s" }
-            ));
-            if r.changed() {
-                change = Some((i, e.color, from_color32(shown), r));
+    // disabled around the row, not per swatch: a child Ui per item does not wrap
+    ui.add_enabled_ui(can_edit, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            for (i, e) in entries.iter().enumerate() {
+                let mut shown = to_color32(e.color);
+                let r = crate::colour_pick::colour_button(ui, &mut shown).on_hover_text(format!(
+                    "{}, used {} time{}",
+                    e.color.to_hex(),
+                    e.count,
+                    if e.count == 1 { "" } else { "s" }
+                ));
+                if r.changed() {
+                    change = Some((i, e.color, from_color32(shown), r));
+                }
             }
-        }
+        });
     });
     if let Some((_, from, to, response)) = change {
         begin_edit(shell, &response, "Replace colour");
@@ -80,15 +80,7 @@ fn palette(ui: &mut egui::Ui, shell: &mut Shell) {
         // the swatch now shows the new colour: refresh at once so the next frame's `from` is right
         shell.ui.palette_cache = None;
     }
-    kit_note(ui, &p);
-}
-
-fn kit_note(ui: &mut egui::Ui, p: &crate::theme::Palette) {
-    crate::kit::note(
-        ui,
-        p,
-        "Colours here are the ones the artwork uses (fills, outlines, colour keys and the page; text is set in its own panel).",
-    );
+    crate::kit::note(ui, &p, "Change a colour to recolour all that uses it.");
 }
 
 /// Settings for what is drawn next. These are not part of the document, so

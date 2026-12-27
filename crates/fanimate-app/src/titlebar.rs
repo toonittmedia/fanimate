@@ -22,11 +22,12 @@ const MENU_PAD_X: f32 = 9.0;
 const MENU_BUTTON_HEIGHT: f32 = 26.0;
 
 type MenuContents = fn(&mut egui::Ui, &mut Shell);
-const MENUS: [(&str, MenuContents); 7] = [
+const MENUS: [(&str, MenuContents); 8] = [
     ("File", menus::file),
     ("Edit", menus::edit),
     ("Layer", menus::layer),
     ("Animation", menus::animation),
+    ("Keys", menus::keys),
     ("View", menus::view),
     ("Window", menus::window),
     ("Help", menus::help),

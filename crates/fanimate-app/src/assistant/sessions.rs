@@ -126,6 +126,7 @@ pub fn follow(shell: &mut Shell) {
             None => Assistant::for_project(front),
         };
         put_on_screen(shell, next);
+        shell.assistant.leave_input = true;
     }
     if shell.ui.assistant_shown {
         shell.assistant.unseen = false;

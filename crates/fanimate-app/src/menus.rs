@@ -357,13 +357,6 @@ pub fn animation(ui: &mut egui::Ui, shell: &mut Shell) {
     items(
         ui,
         shell,
-        &[Action::AddKey, Action::DeleteKey, Action::NewDrawing],
-    );
-    interpolation_items(ui, shell);
-    ui.separator();
-    items(
-        ui,
-        shell,
         &[
             Action::NewAction,
             Action::NewSmartBoneAction,
@@ -374,6 +367,17 @@ pub fn animation(ui: &mut egui::Ui, shell: &mut Shell) {
     );
     ui.separator();
     movement_menus(ui, shell);
+    items(ui, shell, &[Action::PinToScreen]);
+}
+
+/// Everything that works on keys, apart from moving between them.
+pub fn keys(ui: &mut egui::Ui, shell: &mut Shell) {
+    items(
+        ui,
+        shell,
+        &[Action::AddKey, Action::DeleteKey, Action::NewDrawing],
+    );
+    interpolation_items(ui, shell);
     ui.separator();
     items(
         ui,
@@ -382,7 +386,6 @@ pub fn animation(ui: &mut egui::Ui, shell: &mut Shell) {
             Action::SelectLayerKeys,
             Action::ClearKeys,
             Action::PasteCameraKeys,
-            Action::PinToScreen,
         ],
     );
 }

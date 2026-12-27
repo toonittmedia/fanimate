@@ -413,7 +413,10 @@ pub fn clear_keys(ctx: &egui::Context, shell: &mut Shell) {
         ui.add_space(8.0);
         ui.label(RichText::new("Which keyframes").color(p.text_muted));
         ui.radio_value(&mut form.span, ClearSpan::All, "All of them");
-        ui.radio_value(&mut form.span, ClearSpan::Before, format!("Before frame {now}"));
+        // frame 0 is the rest pose, so nothing comes before frame 1
+        ui.add_enabled_ui(now > 1, |ui| {
+            ui.radio_value(&mut form.span, ClearSpan::Before, format!("Before frame {now}"));
+        });
         ui.radio_value(&mut form.span, ClearSpan::After, format!("After frame {now}"));
         ui.horizontal(|ui| {
             ui.radio_value(&mut form.span, ClearSpan::Range, "Frames");

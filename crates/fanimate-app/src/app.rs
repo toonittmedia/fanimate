@@ -48,6 +48,10 @@ struct Settings {
     places: crate::places::Places,
     /// The folder the last export went to.
     last_export: Option<PathBuf>,
+    /// Pictures used as watermarks, for the Export Video drop-down.
+    watermarks: crate::places::Places,
+    /// Where the last watermark was put, and how big.
+    watermark_place: fanimate_editor::branding::Place,
     /// The saved documents that were open, and the one in front, for
     /// "reopen last session".
     session: Vec<PathBuf>,
@@ -114,6 +118,8 @@ impl Default for Settings {
             last_seen_version: String::new(),
             places: Default::default(),
             last_export: None,
+            watermarks: Default::default(),
+            watermark_place: Default::default(),
             session: Vec::new(),
             session_front: 0,
             grid: Default::default(),
@@ -331,6 +337,8 @@ pub struct UiState {
     pub mouths: Option<crate::lipsync::Ask>,
     /// What was matched for each switch layer, while the app is open.
     pub mouth_choices: std::collections::HashMap<fanimate_core::LayerId, fanimate_editor::MouthMap>,
+    /// The sound last lip synced to each switch layer.
+    pub mouth_sounds: std::collections::HashMap<fanimate_core::LayerId, fanimate_core::LayerId>,
     /// A shape being renamed in place in the Properties panel, and the text so far.
     pub shape_rename: Option<(LayerId, usize, String)>,
     /// Give the shape rename field focus on the next frame.
@@ -379,6 +387,8 @@ pub struct Shell {
     pub places: crate::places::Places,
     /// The folder the last export went to.
     pub last_export: Option<PathBuf>,
+    pub watermarks: crate::places::Places,
+    pub watermark_place: fanimate_editor::branding::Place,
     /// What opens when Fanimate starts.
     pub startup: Startup,
     /// Grid display and spacing settings.
@@ -558,6 +568,8 @@ impl FanimateApp {
                 recent: settings.recent.clone(),
                 places: settings.places.clone(),
                 last_export: settings.last_export.clone(),
+                watermarks: settings.watermarks.clone(),
+                watermark_place: settings.watermark_place,
                 startup: settings.startup,
                 grid: settings.grid.clone(),
                 snap: settings.snap.clone(),
@@ -675,6 +687,8 @@ impl eframe::App for FanimateApp {
         } else if let Some(job) = &shell.packaging {
             TaskbarProgress::Fraction(job.progress())
         } else if let Some(fraction) = shell.videos.progress() {
+            TaskbarProgress::Fraction(fraction)
+        } else if let Some(fraction) = shell.lipsync.as_ref().map(crate::lipsync::Job::fraction) {
             TaskbarProgress::Fraction(fraction)
         } else if matches!(
             shell.updater.state(),
@@ -863,6 +877,8 @@ impl eframe::App for FanimateApp {
                 last_seen_version: env!("CARGO_PKG_VERSION").to_owned(),
                 places: s.places.clone(),
                 last_export: s.last_export.clone(),
+                watermarks: s.watermarks.clone(),
+                watermark_place: s.watermark_place,
                 session,
                 session_front,
                 grid: s.grid.clone(),

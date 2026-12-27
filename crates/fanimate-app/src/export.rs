@@ -2,19 +2,23 @@
 //! progress shown in the status bar. The render itself runs in the render
 //! queue's own window, so the animator keeps working once it is queued.
 
-use fanimate_editor::branding::{self, Branding, Outro, Placement, Watermark};
+use fanimate_editor::branding::{self, Place, Watermark};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText, vec2};
 use fanimate_core::Frame;
+use fanimate_core::Vec2;
 use fanimate_editor::StatusKind;
 use fanimate_export::{Format, Queue, Settings, State};
 
 use crate::app::Shell;
+use crate::assistant::look::Painter;
 use crate::formats::{self, VideoTools};
 use crate::kit::{self, Backdrop};
 use crate::render_queue;
+use fanimate_export::snapshot::Request;
 
 /// The Export Video window's choices.
 pub struct ExportForm {
@@ -33,7 +37,119 @@ pub struct ExportForm {
     overwrite: bool,
     transparent: bool,
     /// Off unless chosen, every time the dialog opens.
-    branding: Branding,
+    watermark: Watermark,
+    place: Place,
+    preview: Preview,
+}
+
+/// A still of one frame as it will be exported, watermark and all. Clicking
+/// or dragging on it places the watermark.
+#[derive(Default)]
+struct Preview {
+    painter: Painter,
+    /// What the picture shows, or is being drawn for.
+    of: Option<(Watermark, Place, Frame)>,
+    drawing: Option<mpsc::Receiver<Result<egui::ColorImage, String>>>,
+    picture: Option<egui::TextureHandle>,
+    /// The watermark's size on the page, as last drawn.
+    mark: Vec2,
+    problem: Option<String>,
+}
+
+impl Preview {
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        shell: &Shell,
+        watermark: &Watermark,
+        place: &mut Place,
+        frame: Frame,
+    ) {
+        let wanted = (watermark.clone(), *place, frame);
+        // one drawing at a time: while dragging, the next starts when this ends
+        if self.drawing.is_none() && self.of.as_ref() != Some(&wanted) {
+            self.of = Some(wanted);
+            self.problem = None;
+            let doc = shell.editor.doc.mainline().into_owned();
+            match branding::mark(&doc, watermark, *place, doc.start, doc.end) {
+                Ok((doc, size)) => {
+                    self.mark = size;
+                    let (tx, rx) = mpsc::channel();
+                    let request = Request {
+                        frame: Some(f64::from(frame.max(0))),
+                        size: Some(640.0),
+                        ..Request::default()
+                    };
+                    let ctx = ui.ctx().clone();
+                    self.painter.draw(
+                        doc,
+                        request,
+                        frame,
+                        Box::new(move |result| {
+                            let image = result.map(|s| {
+                                egui::ColorImage::from_rgba_unmultiplied(
+                                    [s.width as usize, s.height as usize],
+                                    &s.rgba,
+                                )
+                            });
+                            let _ = tx.send(image);
+                            ctx.request_repaint();
+                        }),
+                    );
+                    self.drawing = Some(rx);
+                }
+                Err(e) => self.problem = Some(e),
+            }
+        }
+        if let Some(rx) = &self.drawing {
+            match rx.try_recv() {
+                Ok(Ok(image)) => {
+                    let options = egui::TextureOptions::LINEAR;
+                    self.picture = Some(ui.ctx().load_texture("export-preview", image, options));
+                    self.drawing = None;
+                    // the choice may have moved on while this was drawn
+                    ui.ctx().request_repaint();
+                }
+                Ok(Err(e)) => {
+                    self.problem = Some(e);
+                    self.drawing = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.drawing = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(why) = &self.problem {
+            ui.label(RichText::new(why).size(11.5).color(shell.palette.error));
+        } else if let Some(picture) = &self.picture {
+            let size = picture.size_vec2();
+            let scale = (ui.available_width() / size.x).min(200.0 / size.y).min(1.0);
+            let still = egui::Image::new((picture.id(), size * scale)).sense(egui::Sense::click_and_drag());
+            let shown = ui
+                .vertical_centered(|ui| ui.add(still))
+                .inner
+                .on_hover_cursor(egui::CursorIcon::Crosshair);
+            if (shown.clicked() || shown.dragged())
+                && let Some(pointer) = shown.interact_pointer_pos()
+            {
+                let page = shell.editor.doc.size();
+                let margin = Place::margin(page.x, page.y);
+                let t = (pointer - shown.rect.min) / shown.rect.size();
+                // the watermark's middle goes where the pointer is
+                let along = |t: f32, page: f32, mark: f32| {
+                    let room = page - margin * 2.0 - mark;
+                    if room > 1.0 {
+                        ((t * page - margin - mark / 2.0) / room).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                };
+                place.x = along(t.x, page.x, self.mark.x);
+                place.y = along(t.y, page.y, self.mark.y);
+            }
+        } else {
+            ui.spinner();
+        }
+    }
 }
 
 /// Why a render cannot be queued yet.
@@ -82,7 +198,9 @@ impl ExportForm {
             name: safe_name(&name),
             overwrite: false,
             transparent: false,
-            branding: Branding::default(),
+            watermark: Watermark::None,
+            place: shell.watermark_place,
+            preview: Preview::default(),
         }
     }
 
@@ -210,145 +328,208 @@ pub fn window(ctx: &egui::Context, shell: &mut Shell) {
     let mut queue_it = false;
     let doc_aspect = shell.editor.doc.width / shell.editor.doc.height.max(1.0);
     let (doc_start, doc_end) = (shell.editor.doc.start, shell.editor.doc.end);
+    let screen = ctx.content_rect().size();
+    let size = vec2((screen.x - 80.0).min(880.0), (screen.y - 90.0).min(504.0));
     let closed = kit::modal(
         ctx,
         &p,
         "export",
         "Export Video",
-        vec2(500.0, 600.0),
+        size,
         // a click beside the dialog must not throw away a typed name
         Backdrop::Ignored,
         |ui| {
-            kit::section(ui, &p, "Format", |ui| {
-                kit::form(ui, "export-format-form", |ui| {
-                    ui.label("Format");
-                    egui::ComboBox::from_id_salt("export-format")
-                        .selected_text(form.format.label())
-                        .width(260.0)
-                        // every format at once, without scrolling
-                        .height(560.0)
-                        .show_ui(ui, |ui| {
-                            for (i, (group, formats)) in formats::groups().into_iter().enumerate() {
-                                if i > 0 {
-                                    ui.separator();
-                                }
-                                ui.label(RichText::new(group).size(11.0).color(p.text_muted));
-                                for f in formats.iter().copied() {
-                                    // formats this computer cannot make yet stay listed,
-                                    // so choosing one explains what they need
-                                    let text = if shell.video.maker(f).is_ok() || shell.video.looking() {
-                                        RichText::new(f.label())
-                                    } else {
-                                        RichText::new(format!("{} (needs FFmpeg)", f.label()))
-                                            .color(p.text_muted)
-                                    };
-                                    ui.selectable_value(&mut form.format, f, text)
-                                        .on_hover_text(f.hint());
-                                }
-                            }
+            let body = (ui.available_height() - 34.0).max(0.0);
+            egui::ScrollArea::vertical()
+                .id_salt("export-body")
+                .max_height(body)
+                .min_scrolled_height(body)
+                .show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        let gap = 14.0;
+                        ui.spacing_mut().item_spacing.x = gap;
+                        let width = ui.available_width() - 8.0;
+                        let left = (width * 0.57).floor();
+                        ui.vertical(|ui| {
+                            ui.set_width(left);
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            kit::section(ui, &p, "Format", |ui| {
+                                kit::form(ui, "export-format-form", |ui| {
+                                    ui.label("Format");
+                                    egui::ComboBox::from_id_salt("export-format")
+                                        .selected_text(form.format.label())
+                                        .width(260.0)
+                                        // every format at once, without scrolling
+                                        .height(560.0)
+                                        .show_ui(ui, |ui| {
+                                            for (i, (group, formats)) in
+                                                formats::groups().into_iter().enumerate()
+                                            {
+                                                if i > 0 {
+                                                    ui.separator();
+                                                }
+                                                ui.label(RichText::new(group).size(11.0).color(p.text_muted));
+                                                for f in formats.iter().copied() {
+                                                    // formats this computer cannot make yet stay listed,
+                                                    // so choosing one explains what they need
+                                                    let text = if shell.video.maker(f).is_ok()
+                                                        || shell.video.looking()
+                                                    {
+                                                        RichText::new(f.label())
+                                                    } else {
+                                                        RichText::new(format!("{} (needs FFmpeg)", f.label()))
+                                                            .color(p.text_muted)
+                                                    };
+                                                    ui.selectable_value(&mut form.format, f, text)
+                                                        .on_hover_text(f.hint());
+                                                }
+                                            }
+                                        });
+                                    ui.end_row();
+                                });
+                                ui.add_space(4.0);
+                                kit::note(ui, &p, form.format.hint());
+                            });
+
+                            kit::section(ui, &p, "Size", |ui| {
+                                kit::form(ui, "export-size-form", |ui| {
+                                    kit::row(ui, "Picture size", |ui| {
+                                        let w = ui.add(
+                                            egui::DragValue::new(&mut form.width)
+                                                .range(2..=16384)
+                                                .suffix(" px"),
+                                        );
+                                        ui.label("×");
+                                        let h = ui.add(
+                                            egui::DragValue::new(&mut form.height)
+                                                .range(2..=16384)
+                                                .suffix(" px"),
+                                        );
+                                        if form.keep_aspect && w.changed() {
+                                            form.height =
+                                                (form.width as f32 / doc_aspect).round().max(2.0) as u32;
+                                        }
+                                        if form.keep_aspect && h.changed() {
+                                            form.width =
+                                                (form.height as f32 * doc_aspect).round().max(2.0) as u32;
+                                        }
+                                    });
+                                    kit::row(ui, "", |ui| {
+                                        ui.checkbox(&mut form.keep_aspect, "Keep shape");
+                                        for (label, scale) in [("100%", 1.0), ("50%", 0.5)] {
+                                            if ui.small_button(label).clicked() {
+                                                form.width =
+                                                    (shell.editor.doc.width * scale).round().max(2.0) as u32;
+                                                form.height =
+                                                    (shell.editor.doc.height * scale).round().max(2.0) as u32;
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+
+                            kit::section(ui, &p, "Frames", |ui| {
+                                kit::form(ui, "export-frames-form", |ui| {
+                                    kit::row(ui, "Frames", |ui| {
+                                        let last = form.end;
+                                        ui.add(egui::DragValue::new(&mut form.start).range(0..=last));
+                                        ui.label("to");
+                                        let first = form.start;
+                                        ui.add(egui::DragValue::new(&mut form.end).range(first..=Frame::MAX));
+                                        let whole = (form.start, form.end) == (doc_start, doc_end);
+                                        if ui
+                                            .add_enabled(!whole, egui::Button::new("Entire animation"))
+                                            .on_hover_text("The first to the last frame of the project")
+                                            .clicked()
+                                        {
+                                            form.start = doc_start;
+                                            form.end = doc_end;
+                                        }
+                                    });
+                                });
+                            });
+
+                            kit::section(ui, &p, "Output", |ui| {
+                                kit::form(ui, "export-output-form", |ui| {
+                                    kit::row(ui, "Folder", |ui| {
+                                        crate::places::folder_picker(
+                                            ui,
+                                            "export-folder",
+                                            &mut form.dir,
+                                            &shell.places,
+                                            shell.editor.path.as_deref().and_then(Path::parent),
+                                            "Export into",
+                                        );
+                                    });
+                                    kit::row(ui, "File name", |ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut form.name).desired_width(240.0),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(".{}", form.format.extension()))
+                                                .color(p.text_muted),
+                                        );
+                                    });
+                                    if form.format.has_alpha() {
+                                        kit::row(ui, "", |ui| {
+                                            ui.checkbox(&mut form.transparent, "Transparent background");
+                                        });
+                                    }
+                                    kit::row(ui, "", |ui| {
+                                        ui.checkbox(&mut form.overwrite, "Overwrite existing file");
+                                    });
+                                });
+                            });
                         });
-                    ui.end_row();
-                });
-                ui.add_space(4.0);
-                kit::note(ui, &p, form.format.hint());
-                if let Ok(maker) = shell.video.maker(form.format) {
-                    kit::note(ui, &p, maker);
-                }
-            });
-
-            kit::section(ui, &p, "Size", |ui| {
-                kit::form(ui, "export-size-form", |ui| {
-                    kit::row(ui, "Picture size", |ui| {
-                        let w = ui.add(
-                            egui::DragValue::new(&mut form.width)
-                                .range(2..=16384)
-                                .suffix(" px"),
-                        );
-                        ui.label("×");
-                        let h = ui.add(
-                            egui::DragValue::new(&mut form.height)
-                                .range(2..=16384)
-                                .suffix(" px"),
-                        );
-                        if form.keep_aspect && w.changed() {
-                            form.height = (form.width as f32 / doc_aspect).round().max(2.0) as u32;
-                        }
-                        if form.keep_aspect && h.changed() {
-                            form.width = (form.height as f32 * doc_aspect).round().max(2.0) as u32;
-                        }
-                    });
-                    kit::row(ui, "", |ui| {
-                        ui.checkbox(&mut form.keep_aspect, "Keep shape");
-                        for (label, scale) in [("100%", 1.0), ("50%", 0.5)] {
-                            if ui.small_button(label).clicked() {
-                                form.width = (shell.editor.doc.width * scale).round().max(2.0) as u32;
-                                form.height = (shell.editor.doc.height * scale).round().max(2.0) as u32;
-                            }
-                        }
-                    });
-                });
-            });
-
-            kit::section(ui, &p, "Frames", |ui| {
-                kit::form(ui, "export-frames-form", |ui| {
-                    kit::row(ui, "Frames", |ui| {
-                        let last = form.end;
-                        ui.add(egui::DragValue::new(&mut form.start).range(0..=last));
-                        ui.label("to");
-                        let first = form.start;
-                        ui.add(egui::DragValue::new(&mut form.end).range(first..=Frame::MAX));
-                        let whole = (form.start, form.end) == (doc_start, doc_end);
-                        if ui
-                            .add_enabled(!whole, egui::Button::new("Entire animation"))
-                            .on_hover_text("The first to the last frame of the project")
-                            .clicked()
-                        {
-                            form.start = doc_start;
-                            form.end = doc_end;
-                        }
-                    });
-                });
-            });
-
-            kit::section(ui, &p, "Outro and watermark", |ui| {
-                let back = shell.editor.doc.background;
-                let light = back.r + back.g + back.b > 1.5;
-                branding_form(ui, &mut form.branding, light);
-            });
-
-            kit::section(ui, &p, "Output", |ui| {
-                kit::form(ui, "export-output-form", |ui| {
-                    kit::row(ui, "Folder", |ui| {
-                        crate::places::folder_picker(
-                            ui,
-                            "export-folder",
-                            &mut form.dir,
-                            &shell.places,
-                            shell.editor.path.as_deref().and_then(Path::parent),
-                            "Export into",
-                        );
-                    });
-                    kit::row(ui, "File name", |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(240.0));
-                        ui.label(RichText::new(format!(".{}", form.format.extension())).color(p.text_muted));
-                    });
-                    if form.format.has_alpha() {
-                        kit::row(ui, "", |ui| {
-                            ui.checkbox(&mut form.transparent, "Transparent background");
+                        ui.vertical(|ui| {
+                            ui.set_width(width - left - gap);
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            kit::section(ui, &p, "Watermark", |ui| {
+                                let back = shell.editor.doc.background;
+                                let light = back.r + back.g + back.b > 1.5;
+                                if let Some(picked) =
+                                    watermark_form(ui, &mut form.watermark, light, &shell.watermarks)
+                                {
+                                    shell.watermarks.remember(&picked);
+                                }
+                                if form.watermark != Watermark::None {
+                                    ui.add_space(6.0);
+                                    let frame =
+                                        (shell.editor.frame.round() as Frame).clamp(form.start, form.end);
+                                    form.preview
+                                        .show(ui, shell, &form.watermark, &mut form.place, frame);
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        let at = Some((form.place.x, form.place.y));
+                                        if let Some((x, y)) = kit::anchor_grid(ui, &p, at, "Put it here") {
+                                            (form.place.x, form.place.y) = (x, y);
+                                        }
+                                        ui.add_space(8.0);
+                                        ui.label("Size");
+                                        ui.add(
+                                            egui::Slider::new(
+                                                &mut form.place.size,
+                                                Place::SMALLEST..=Place::LARGEST,
+                                            )
+                                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                            .custom_parser(|t| {
+                                                t.trim_end_matches('%')
+                                                    .trim()
+                                                    .parse::<f64>()
+                                                    .ok()
+                                                    .map(|v| v / 100.0)
+                                            }),
+                                        );
+                                    });
+                                    shell.watermark_place = form.place;
+                                }
+                            });
                         });
-                    }
-                    kit::row(ui, "", |ui| {
-                        ui.checkbox(&mut form.overwrite, "Overwrite existing file");
                     });
                 });
-            });
-
             let s = form.settings(None).sanitized();
             let seconds = s.frame_count() as f32 / shell.editor.doc.fps.max(1.0);
             let mut notes = vec![format!("{} frames, {seconds:.1} seconds", s.frame_count())];
-            if !matches!(form.branding.outro, Outro::None) {
-                notes.push("plus the outro".into());
-            }
             if form.format.has_sound() && !fanimate_export::sound::voices(&shell.editor.doc).is_empty() {
                 notes.push("with sound".into());
             } else if !form.format.has_sound() {
@@ -357,31 +538,34 @@ pub fn window(ctx: &egui::Context, shell: &mut Shell) {
             if (s.width, s.height) != (form.width, form.height) {
                 notes.push(format!("made {}x{} for video", s.width, s.height));
             }
-            kit::note(ui, &p, notes.join(", "));
             let problem = form
                 .problem(&shell.video)
                 .or_else(|| missing_video(shell, form.start, form.end));
-            if let Some(problem) = &problem {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(&problem.text).size(11.5).color(p.error));
-                    if problem.needs_ffmpeg && ui.small_button("Set up FFmpeg…").clicked() {
-                        shell.ui.show_preferences = true;
-                        shell.ui.prefs_page = crate::dialogs::PrefsPage::Video;
-                    }
-                });
-            } else if fanimate_export::existing_output(&form.output(), form.format).is_some() {
-                kit::note(ui, &p, "The file already there will be replaced.");
+            if problem.is_none() && fanimate_export::existing_output(&form.output(), form.format).is_some() {
+                notes.push("replaces the file already there".into());
             }
-            kit::footer(ui, |ui| {
-                let add = ui.add_enabled(problem.is_none(), kit::primary(&p, "Add to Render Queue"));
-                if add.clicked() {
-                    queue_it = true;
-                }
-                ui.label(
-                    RichText::new("Renders in its own window; you can keep working.")
-                        .size(11.5)
-                        .color(p.text_muted),
-                );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let add = ui.add_enabled(problem.is_none(), kit::primary(&p, "Add to Render Queue"));
+                    if add.clicked() {
+                        queue_it = true;
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        if let Some(problem) = &problem {
+                            if problem.needs_ffmpeg && ui.small_button("Set up FFmpeg…").clicked() {
+                                shell.ui.show_preferences = true;
+                                shell.ui.prefs_page = crate::dialogs::PrefsPage::Video;
+                            }
+                            ui.add(
+                                egui::Label::new(RichText::new(&problem.text).size(11.5).color(p.error))
+                                    .wrap(),
+                            );
+                        } else {
+                            kit::note(ui, &p, notes.join(", "));
+                        }
+                    });
+                });
             });
         },
     );
@@ -393,84 +577,64 @@ pub fn window(ctx: &egui::Context, shell: &mut Shell) {
     }
 }
 
-/// The two pickers for what is added around or over the video.
-fn branding_form(ui: &mut egui::Ui, branding: &mut Branding, light: bool) {
-    let designs = branding::designs();
-    let pick = |title: &str| rfd::FileDialog::new().set_title(title);
-    kit::form(ui, "export-branding-form", |ui| {
-        kit::row(ui, "Outro", |ui| {
-            let chosen = match &branding.outro {
-                Outro::None => "None".to_owned(),
-                Outro::Design(i, _) => designs.get(*i).map(|d| d.name.clone()).unwrap_or_default(),
-                Outro::Project(path) => file_name(path),
-            };
-            egui::ComboBox::from_id_salt("export-outro")
-                .width(200.0)
-                .height(360.0)
-                .selected_text(chosen)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut branding.outro, Outro::None, "None");
-                    for (place, heading) in [
-                        (Placement::After, "After the video"),
-                        (Placement::Over, "Over the last seconds"),
-                    ] {
-                        ui.separator();
-                        ui.label(RichText::new(heading).small().weak());
-                        for (i, d) in designs.iter().enumerate().filter(|(_, d)| d.placement == place) {
-                            let on = matches!(branding.outro, Outro::Design(chosen, _) if chosen == i);
-                            if ui.selectable_label(on, &d.name).clicked() {
-                                branding.outro = Outro::Design(i, 0);
-                            }
+/// Which watermark, if any. Gives a picture just picked from disk, to be
+/// remembered.
+fn watermark_form(
+    ui: &mut egui::Ui,
+    watermark: &mut Watermark,
+    light: bool,
+    used: &crate::places::Places,
+) -> Option<PathBuf> {
+    let colours = branding::colours();
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        let chosen = match watermark {
+            Watermark::None => "None".to_owned(),
+            Watermark::Design(_) => "Made with Fanimate".to_owned(),
+            Watermark::Picture(path) => file_name(path),
+        };
+        egui::ComboBox::from_id_salt("export-watermark")
+            .width(220.0)
+            .truncate()
+            .selected_text(chosen)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(watermark, Watermark::None, "None");
+                let on = matches!(watermark, Watermark::Design(_));
+                if ui.selectable_label(on, "Made with Fanimate").clicked() {
+                    // the white mark is lost on a pale page
+                    *watermark = Watermark::Design(usize::from(light));
+                }
+                let files = used.files();
+                if !files.is_empty() {
+                    ui.separator();
+                    for path in files {
+                        let on = matches!(watermark, Watermark::Picture(p) if p == path);
+                        if ui
+                            .add(egui::Button::selectable(on, file_name(path)).truncate())
+                            .on_hover_text(path.display().to_string())
+                            .clicked()
+                        {
+                            *watermark = Watermark::Picture(path.to_path_buf());
+                            picked = Some(path.to_path_buf());
                         }
                     }
                     ui.separator();
-                    if ui.selectable_label(false, "My own project…").clicked()
-                        && let Some(path) = pick("Outro project")
-                            .add_filter("Fanimate project", &["fnm"])
-                            .pick_file()
-                    {
-                        branding.outro = Outro::Project(path);
-                    }
-                });
-            if let Outro::Design(i, colour) = &mut branding.outro
-                && let Some(d) = designs.get(*i)
-                && !d.colours.is_empty()
-            {
-                colour_combo(ui, "export-outro-colour", &d.colours, colour);
-            }
-        });
-        kit::row(ui, "Watermark", |ui| {
-            let mark = designs.iter().find(|d| d.placement == Placement::Always);
-            let chosen = match &branding.watermark {
-                Watermark::None => "None".to_owned(),
-                Watermark::Design(_) => "Made with Fanimate".to_owned(),
-                Watermark::Picture(path) => file_name(path),
-            };
-            egui::ComboBox::from_id_salt("export-watermark")
-                .width(200.0)
-                .selected_text(chosen)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut branding.watermark, Watermark::None, "None");
-                    let on = matches!(branding.watermark, Watermark::Design(_));
-                    if mark.is_some() && ui.selectable_label(on, "Made with Fanimate").clicked() {
-                        // the white mark is lost on a pale page
-                        branding.watermark = Watermark::Design(usize::from(light));
-                    }
-                    if ui.selectable_label(false, "My own picture…").clicked()
-                        && let Some(path) = pick("Watermark picture")
-                            .add_filter("Picture", &["png", "jpg", "jpeg"])
-                            .pick_file()
-                    {
-                        branding.watermark = Watermark::Picture(path);
-                    }
-                });
-            if let Watermark::Design(colour) = &mut branding.watermark
-                && let Some(d) = mark
-            {
-                colour_combo(ui, "export-mark-colour", &d.colours, colour);
-            }
-        });
+                }
+                if ui.selectable_label(false, "Picture from a file…").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_title("Watermark picture")
+                        .add_filter("Picture", &["png", "jpg", "jpeg"])
+                        .pick_file()
+                {
+                    picked = Some(path.clone());
+                    *watermark = Watermark::Picture(path);
+                }
+            });
+        if let Watermark::Design(colour) = watermark {
+            colour_combo(ui, "export-mark-colour", &colours, colour);
+        }
     });
+    picked
 }
 
 fn colour_combo(ui: &mut egui::Ui, id: &str, colours: &[String], chosen: &mut usize) {
@@ -499,13 +663,10 @@ fn add_to_queue(shell: &mut Shell, form: &ExportForm) {
     // the queue runs from a copy of the project, so footage that moved with
     // the project is pointed at where it is
     fanimate_export::video::originals::locate_sources(&mut doc, shell.editor.path.as_deref());
-    let mut settings = form.settings(shell.video.chosen.as_deref());
-    if !form.branding.is_none() {
-        match branding::brand(&doc, &form.branding, form.start, form.end) {
-            Ok(branded) => {
-                settings.end = branded.end;
-                doc = branded;
-            }
+    let settings = form.settings(shell.video.chosen.as_deref());
+    if form.watermark != Watermark::None {
+        match branding::mark(&doc, &form.watermark, form.place, form.start, form.end) {
+            Ok((marked, _)) => doc = marked,
             Err(e) => {
                 shell.editor.set_status(StatusKind::Error, e);
                 return;
@@ -623,7 +784,9 @@ mod tests {
             dir: dir.to_path_buf(),
             name: name.into(),
             overwrite: false,
-            branding: Branding::default(),
+            watermark: Watermark::None,
+            place: Place::default(),
+            preview: Preview::default(),
         }
     }
 

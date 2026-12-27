@@ -152,8 +152,11 @@ impl<H: Http> Provider for Anthropic<H> {
                 message: error_message(&answer.body),
             });
         }
-        let value: Value = serde_json::from_str(&answer.body)
-            .map_err(|e| ProviderError::Transport(format!("the answer was not JSON: {e}")))?;
+        let value: Value = serde_json::from_str(&answer.body).map_err(|_| {
+            ProviderError::Transport(
+                "the server sent an answer Fanimate could not read. Check its address".into(),
+            )
+        })?;
         parse(&value)
     }
 }

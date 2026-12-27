@@ -182,15 +182,15 @@ fn layer(ui: &mut egui::Ui, shell: &mut Shell, id: fanimate_core::LayerId) {
             shell.editor.rename(id, &name);
         }
     });
-    prop_row_full(ui, if drawn { "Visible" } else { "Audible" }, |ui| {
-        if ui.checkbox(&mut visible, "").changed() {
+    let mut renders = !l_no_render;
+    prop_row_full(ui, "Show", |ui| {
+        let label = if drawn { "On canvas" } else { "In playback" };
+        if ui.checkbox(&mut visible, label).changed() {
             shell.editor.set_visible(id, visible);
         }
-    });
-    let mut renders = !l_no_render;
-    prop_row_full(ui, "In renders", |ui| {
+        ui.add_space(8.0);
         if ui
-            .checkbox(&mut renders, "")
+            .checkbox(&mut renders, "In renders")
             .on_hover_text("Untick for a reference: shown here, left out of exports")
             .changed()
         {
@@ -341,12 +341,7 @@ fn layer(ui: &mut egui::Ui, shell: &mut Shell, id: fanimate_core::LayerId) {
             vec![
                 ("Frame ".into(), false),
                 (rest.to_string(), true),
-                (
-                    " is the rest pose, for drawing and setting up: edits here change the layer \
-                     itself. Click a diamond to key a value."
-                        .into(),
-                    false,
-                ),
+                (" is the rest pose. Click a diamond to key a value.".into(), false),
             ]
         } else {
             vec![
@@ -407,31 +402,32 @@ fn layer(ui: &mut egui::Ui, shell: &mut Shell, id: fanimate_core::LayerId) {
             ui.label(RichText::new("Put one layer inside for each drawing to switch between.").color(muted));
         }
         // top of stack first, as in the Layers panel
-        for (row, n) in names.iter().enumerate() {
-            if ui
-                .selectable_label(shown == Some(row), n)
-                .on_hover_text("Show this layer from the current frame on")
-                .clicked()
-            {
-                shell.pending.push(Action::SetSwitch(count - 1 - row));
+        ui.horizontal_wrapped(|ui| {
+            for (row, n) in names.iter().enumerate() {
+                if ui
+                    .selectable_label(shown == Some(row), n)
+                    .on_hover_text("Show this layer from the current frame on")
+                    .clicked()
+                {
+                    shell.pending.push(Action::SetSwitch(count - 1 - row));
+                }
             }
-        }
+        });
         ui.add_space(4.0);
         if ui
             .button(Action::LipSync.label())
-            .on_hover_text(
-                "Keys this layer from a dialogue sound: name its layers A to H and X, \
-                 or MBP, etc, E, AI, O, U, FV, L and rest",
-            )
+            .on_hover_text("Key the mouth shapes from a sound")
             .clicked()
         {
             shell.pending.push(Action::LipSync);
         }
-        if shell.lipsync.is_some() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new("Listening to the sound…").color(muted));
-            });
+        if let Some(job) = &shell.lipsync {
+            ui.add(
+                egui::ProgressBar::new(job.fraction())
+                    .desired_height(14.0)
+                    .fill(shell.palette.accent)
+                    .text(format!("Listening {:.0}%", job.fraction() * 100.0)),
+            );
         }
     }
     if let Some(l) = shell.editor.doc.find(id)
@@ -607,45 +603,13 @@ pub fn part_picker(ui: &mut egui::Ui, shell: &mut Shell) {
 /// the one the pivot is on drawn solid. Returns the one clicked, as fractions
 /// across and down the box.
 fn pivot_grid(ui: &mut egui::Ui, shell: &Shell) -> Option<(f32, f32)> {
-    let p = shell.palette;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(46.0, 46.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 3.0, p.bg);
-    ui.painter().rect_stroke(
-        rect,
-        3.0,
-        egui::Stroke::new(1.0, p.border),
-        egui::StrokeKind::Inside,
-    );
     // working out where the pivot is draws the layer; not while playing
     let at = if shell.editor.playing {
         None
     } else {
         shell.editor.pivot_fraction()
     };
-    let mut clicked = None;
-    for row in 0..3 {
-        for col in 0..3 {
-            let (fx, fy) = (col as f32 / 2.0, row as f32 / 2.0);
-            let center = rect.min + egui::vec2(8.0 + col as f32 * 15.0, 8.0 + row as f32 * 15.0);
-            let spot = egui::Rect::from_center_size(center, egui::vec2(12.0, 12.0));
-            let r = ui.interact(
-                spot,
-                ui.id().with(("pivot-anchor", row, col)),
-                egui::Sense::click(),
-            );
-            let here = at.is_some_and(|a| (a.x - fx).abs() < 0.02 && (a.y - fy).abs() < 0.02);
-            if here {
-                ui.painter().circle_filled(center, 4.0, p.accent);
-            } else {
-                let c = if r.hovered() { p.text } else { p.text_muted };
-                ui.painter().circle_stroke(center, 3.0, egui::Stroke::new(1.0, c));
-            }
-            if r.on_hover_text("Put the pivot here").clicked() {
-                clicked = Some((fx, fy));
-            }
-        }
-    }
-    clicked
+    crate::kit::anchor_grid(ui, &shell.palette, at.map(|a| (a.x, a.y)), "Put the pivot here")
 }
 
 /// How much of the selected shape's stroke is drawn, with a key button: shown

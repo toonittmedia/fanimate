@@ -61,8 +61,8 @@ pub use presets::{CameraKey, CameraMove, PresetReport, RunSettings, WalkSettings
 pub use sequence::{MAX_SEQUENCE_BYTES, MAX_SEQUENCE_PICTURES, SequencePicture, numbered};
 pub use shapesel::RadiusTarget;
 pub use sound::{
-    MOUTH_SET_NAMES, MOUTH_SHAPES, MouthCue, MouthMap, MouthShape, SOUND_EXTENSIONS, SoundInfo, match_mouths,
-    parse_rhubarb, sound_info, sound_to_wav,
+    MOUTH_SET_NAMES, MOUTH_SHAPES, MouthCue, MouthMap, MouthShape, SOUND_EXTENSIONS, SoundInfo, lip_sync_wav,
+    match_mouths, parse_rhubarb, sound_info, sound_to_wav,
 };
 pub use svg::{path_from_svg, svg_size};
 pub use text::{AnimatorProp, PropValue};

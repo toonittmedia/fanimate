@@ -238,6 +238,35 @@ pub fn number_sized(ui: &mut Ui, width: f32, drag: egui::DragValue<'_>) -> egui:
     .inner
 }
 
+/// Nine spots in a square, for placing something by its corner, edge or
+/// middle. `at` marks the one in use; gives the one clicked, as fractions.
+pub fn anchor_grid(ui: &mut Ui, p: &Palette, at: Option<(f32, f32)>, hint: &str) -> Option<(f32, f32)> {
+    let (rect, _) = ui.allocate_exact_size(vec2(46.0, 46.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 3.0, p.bg);
+    ui.painter()
+        .rect_stroke(rect, 3.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    let mut clicked = None;
+    for row in 0..3 {
+        for col in 0..3 {
+            let (fx, fy) = (col as f32 / 2.0, row as f32 / 2.0);
+            let center = rect.min + vec2(8.0 + col as f32 * 15.0, 8.0 + row as f32 * 15.0);
+            let spot = egui::Rect::from_center_size(center, vec2(12.0, 12.0));
+            let r = ui.interact(spot, ui.id().with(("anchor", row, col)), egui::Sense::click());
+            let here = at.is_some_and(|a| (a.0 - fx).abs() < 0.02 && (a.1 - fy).abs() < 0.02);
+            if here {
+                ui.painter().circle_filled(center, 4.0, p.accent);
+            } else {
+                let c = if r.hovered() { p.text } else { p.text_muted };
+                ui.painter().circle_stroke(center, 3.0, Stroke::new(1.0, c));
+            }
+            if r.on_hover_text(hint).clicked() {
+                clicked = Some((fx, fy));
+            }
+        }
+    }
+    clicked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -24,9 +24,9 @@ A switch layer shows only one of its drawings at a time. That's what makes it pe
 ## Make it talk
 
 1. Select the mouth switch layer.
-2. Choose **Layer › Lip Sync from Sound…** and pick the voice.
-3. If some drawings have other names, say which drawing is each sound.
-4. Fanimate listens and sets a key for every mouth change.
+2. Choose **Layer › Lip Sync from Sound…**.
+3. Pick the voice under **Sound**. If some drawings have other names, say which drawing is each sound.
+4. Press **Lip sync**. A bar shows how far it is, then every mouth change gets a key.
 
 To mirror a mouth, a character or any other layer, use **Flip Horizontal** (**Alt+Shift+H**).
 
