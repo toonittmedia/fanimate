@@ -18,7 +18,7 @@ From Python: `host = fanimate.Host.connect(port, token)`.
 
 ## As MCP tools, for agents
 
-`fanimate-cli mcp` serves the same calls as [Model Context Protocol](https://modelcontextprotocol.io) tools over standard input and output, so an agent such as Claude Code, Codex or Antigravity can drive Fanimate. Each method of the table below is a tool (its parameter list becomes the tool's JSON Schema, and the full text stays in its description); `save`, `quit`, `shutdown` and `auth` are not tools, and the calls only the window answers (`place_picture`, `inspect_attachment`, `list_assets`, `look_assets`, `place_asset`, `search_artwork`) are offered only to the agents the Assistant runs. `fanimate-cli mcp --app` works on the project open in the running window (the user switches on "Let other programs control Fanimate" first), and `fanimate-cli mcp project.fnm [--save out.fnm] [--permissions read,edit]` works on a file. A failed call comes back as a tool result with `isError` and the API's code (`not_found: ...`), so the model can correct itself. See [assistant.md](assistant.md).
+`fanimate-cli mcp` serves the same calls as [Model Context Protocol](https://modelcontextprotocol.io) tools over standard input and output, so an agent such as Claude Code, Codex or Antigravity can drive Fanimate. Each method of the table below is a tool (its parameter list becomes the tool's JSON Schema, and the full text stays in its description); `save`, `quit`, `shutdown` and `auth` are not tools, and the calls only the window answers (`place_picture`, `inspect_attachment`, `list_assets`, `look_assets`, `place_asset`, `search_artwork`, `board`, `post_note`) are offered only to the agents the Assistant runs. `fanimate-cli mcp --app` works on the project open in the running window (the user switches on "Let other programs control Fanimate" first), and `fanimate-cli mcp project.fnm [--save out.fnm] [--permissions read,edit]` works on a file. A failed call comes back as a tool result with `isError` and the API's code (`not_found: ...`), so the model can correct itself. See [assistant.md](assistant.md).
 
 ## The protocol
 
@@ -138,6 +138,8 @@ A request without an `id` is a notification: it runs and nothing is answered. A 
 | `look_assets` | `assets` (up to 12) | One numbered sheet of those files, with `order`. Needs `files` |
 | `place_asset` | `asset`, optional `name` | Puts a PNG, JPEG or SVG from the asset folders on the canvas. Needs `files` |
 | `search_artwork` | `query` | Public domain and CC0 pictures from Openverse, shown to the person to add; the model cannot add them. Needs `network` |
+| `board` | none | The other chats on this project: state, note and the layers each holds |
+| `post_note` | `note` | Leaves a short note for the other chats and the person, replacing the last one |
 | `save` | optional `path` | Writes the project (this host only; needs the `save` permission) |
 | `quit` | | Ends the session (this host only) |
 
@@ -167,6 +169,9 @@ The range is the project's unless `start` and `end` say otherwise (at most 600 f
 | `camera` | optional `frame` | `x`, `y` (how far the middle of the picture is from the middle of the canvas), `zoom`, `roll` in degrees, and `keys` (frames) |
 | `set_camera_keys` | `keys` (each: `frame`, any of `x`, `y`, `zoom`, `roll`, optional `interp`) | How many keys. Zoom 1 sees the whole canvas, 2 half of it |
 | `set_switch_keys` | `layer`, `keys` (each: `frame`, `show` = a child layer's name) | How many keys. The switch shows that child from the frame on |
+| `add_mouth_set` | `set` (a name from the `mouths` guide) | The new switch layer's id. Nine drawings named A to H and X |
+| `flip_layer` | `id`, `axis` (`horizontal` or `vertical`), optional `frame` | Whether it flipped. On the first frame the whole animation is mirrored; later the layer turns on that frame |
+| `clear_keys` | `from`, `to`, optional `layer` | How many keys went, from the layer and what is inside it, or from the whole project and camera. Frame 0 stays |
 | `lip_sync` | `layer` (a switch of mouths named A to H and X, or MBP, etc, E, AI, O, U, FV, L, rest), `cues` (each: `time` in seconds, `shape`) or `audio` (a sound layer), optional `start` | How many cues had no mouth. With only `audio`, the mouth follows how loud the sound is, which is rough; the app's Lip Sync command reads the sounds with Rhubarb and is better |
 | `styles` | | The project's saved styles: `name`, `line`, `width`, `fill`, `outline` |
 | `apply_style` | `layer` (vector), `style` (a name), optional `index` | How many shapes took the style |

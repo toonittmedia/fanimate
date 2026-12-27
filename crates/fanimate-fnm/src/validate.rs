@@ -402,6 +402,25 @@ impl Checker {
     fn layer(&mut self, layer: &mut Layer, end: i32, bones: Option<usize>, siblings: usize) {
         let loc = format!("layer {} \"{}\"", layer.id.0, layer.name);
         self.channel(&mut layer.opacity, &loc, "opacity", end);
+        if let Some(clip) = layer.clip {
+            let mut fixed = clip;
+            if !matches!(layer.kind, LayerKind::Group { .. }) {
+                self.issue(Severity::Warning, &loc, "only a group can be a clip".into(), true);
+                if self.repair {
+                    layer.clip = None;
+                }
+            } else if fixed.sanitize() {
+                self.issue(
+                    Severity::Warning,
+                    &loc,
+                    "the clip's timing is out of range".into(),
+                    true,
+                );
+                if self.repair {
+                    layer.clip = Some(fixed);
+                }
+            }
+        }
         self.order(layer, &loc, end, siblings);
         if layer.opacity.base < 0.0 || layer.opacity.base > 1.0 {
             self.issue(

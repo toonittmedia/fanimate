@@ -685,6 +685,8 @@ mod tests {
             media: "media/s.wav".into(),
             start: 1,
             volume: 1.0,
+            trim_in: 0.0,
+            trim_out: None,
         });
         let layer = doc.new_layer("s", kind);
         doc.layers.push(layer);

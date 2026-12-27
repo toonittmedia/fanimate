@@ -5,6 +5,7 @@
 //! reorder or nest, rename in place with a double-click or F2, and an eye
 //! toggle that works with one click.
 
+use fanimate_agent::board::Target;
 use std::sync::Arc;
 
 use eframe::egui::{self, CursorIcon, Id, Rect, Sense, Stroke};
@@ -220,6 +221,25 @@ fn row(ui: &mut egui::Ui, shell: &mut Shell, id: LayerId, depth: usize) {
         {
             shell.editor.set_render(id, true);
         }
+    }
+
+    // a chat working on the layer shows, left of the other marks
+    let holder = shell.docs.active_id().and_then(|project| {
+        shell
+            .board
+            .holder(project, Target::Layer(id.0), u32::MAX)
+            .map(|(_, seat)| seat.title.clone())
+    });
+    if let Some(chat) = holder {
+        let at = mark_rect.translate(egui::vec2(if reference { -20.0 } else { 0.0 }, 0.0));
+        icons::paint(
+            &painter,
+            Rect::from_center_size(at.center(), egui::vec2(14.0, 14.0)),
+            Icon::Assistant,
+            p.accent,
+        );
+        ui.interact(at, Id::new(("held", id)), Sense::hover())
+            .on_hover_text(format!("Being worked on by \"{chat}\""));
     }
 
     // label colour swatch

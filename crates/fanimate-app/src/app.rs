@@ -201,6 +201,8 @@ pub struct UiState {
     pub palette: Option<dialogs::PaletteState>,
     /// An action waiting for "save changes?" to be answered.
     pub confirm_discard: Option<Discard>,
+    /// Waiting for "stop the agent?" to be answered.
+    pub confirm_stop: Option<StopsAgent>,
     /// The Home tab's section.
     pub home_section: crate::home::Section,
     /// A selection frame handle or a corner radius being dragged.
@@ -323,6 +325,12 @@ pub struct UiState {
     pub whats_new: Option<crate::whatsnew::WhatsNew>,
     /// A layer type change waiting for the answer to "this removes ...".
     pub confirm_convert: Option<(fanimate_editor::ConvertTo, String)>,
+    /// The Clear Keyframes dialog, while open.
+    pub clear_keys: Option<dialogs::ClearKeys>,
+    /// The mouth shapes being matched before a lip sync.
+    pub mouths: Option<crate::lipsync::Ask>,
+    /// What was matched for each switch layer, while the app is open.
+    pub mouth_choices: std::collections::HashMap<fanimate_core::LayerId, fanimate_editor::MouthMap>,
     /// A shape being renamed in place in the Properties panel, and the text so far.
     pub shape_rename: Option<(LayerId, usize, String)>,
     /// Give the shape rename field focus on the next frame.
@@ -338,6 +346,15 @@ pub struct UiState {
     pub snap_lines: Option<(SnapKey, fanimate_editor::snap::ShapeLines)>,
     /// The colour under the pointer for the pipette's loupe, and where it was read.
     pub pick_probe: Option<(egui::Pos2, egui::Color32)>,
+}
+
+/// What would end an agent's work, asked about first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopsAgent {
+    /// Closing the tab with this id.
+    Tab(u64),
+    /// Quitting, or installing an update.
+    Action(Action),
 }
 
 /// Unsaved changes are being asked about, before this happens.
@@ -432,7 +449,11 @@ pub struct Shell {
     /// The Assistant's settings, its API keys and its conversation.
     pub ai: crate::assistant::AiSettings,
     pub keys: crate::assistant::Keys,
+    /// Conversations that are not on screen, still working or waiting.
+    pub open_chats: Vec<crate::assistant::Assistant>,
     pub assistant: crate::assistant::Assistant,
+    /// Which chat holds which layers, and their notes.
+    pub board: fanimate_agent::board::Board,
     pub plugins: crate::plugins::Plugins,
     pub models_ui: crate::models::ModelsUi,
     /// The user's poses and actions kept outside any project (see `panels/pose_library.rs`).
@@ -569,6 +590,8 @@ impl FanimateApp {
                 offline: settings.offline,
                 ai: settings.ai.clone(),
                 keys: Default::default(),
+                open_chats: Vec::new(),
+                board: Default::default(),
                 assistant: Default::default(),
                 plugins: Default::default(),
                 models_ui: Default::default(),
@@ -641,8 +664,11 @@ fn load_icon(ctx: &egui::Context) -> egui::TextureHandle {
 impl eframe::App for FanimateApp {
     // here, not in `ui`: that is skipped while the window is minimised, which
     // is when the taskbar button matters most
-    fn logic(&mut self, _ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         use fanimate_oscodec::TaskbarProgress;
+        // agents go on working while the window is minimised
+        crate::videos::poll(ctx, &mut self.shell);
+        crate::assistant::pump(ctx, &mut self.shell);
         let shell = &self.shell;
         let wanted = if let Some((_, fraction)) = shell.renders.active {
             TaskbarProgress::Fraction(fraction)
@@ -685,10 +711,8 @@ impl eframe::App for FanimateApp {
             shell.editor.frame,
         );
         crate::lipsync::poll(&ctx, shell);
-        crate::videos::poll(&ctx, shell);
         crate::sequence::poll(shell);
         crate::web_export::poll(&ctx, shell);
-        crate::assistant::pump(&ctx, shell);
         crate::plugins::pump(&ctx, shell);
 
         handle_close_request(&ctx, shell);
@@ -732,6 +756,8 @@ impl eframe::App for FanimateApp {
         crate::preview::window(&ctx, shell);
         crate::whatsnew::window(&ctx, shell);
         dialogs::confirm_convert(&ctx, shell);
+        dialogs::clear_keys(&ctx, shell);
+        crate::lipsync::ask(&ctx, shell);
         {
             let Shell { renders, editor, .. } = shell;
             renders.poll(&ctx, &mut |kind, message| editor.set_status(kind, message));
@@ -906,7 +932,13 @@ pub fn any_unsaved(shell: &Shell) -> bool {
 
 /// Intercept closing the window when there are unsaved changes.
 fn handle_close_request(ctx: &egui::Context, shell: &mut Shell) {
-    if ctx.input(|i| i.viewport().close_requested()) && !shell.allow_close && any_unsaved(shell) {
+    if !ctx.input(|i| i.viewport().close_requested()) || shell.allow_close {
+        return;
+    }
+    if crate::assistant::busy(shell, None) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        shell.ui.confirm_stop = Some(StopsAgent::Action(Action::Quit));
+    } else if any_unsaved(shell) {
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         shell.ui.confirm_discard = Some(Discard::Action(Action::Quit));
     }
@@ -948,6 +980,7 @@ fn any_modal_open(shell: &Shell) -> bool {
     let u = &shell.ui;
     u.palette.is_some()
         || u.confirm_discard.is_some()
+        || u.confirm_stop.is_some()
         || u.show_welcome
         || u.show_preferences
         || u.show_shortcuts
@@ -959,6 +992,8 @@ fn any_modal_open(shell: &Shell) -> bool {
         || u.preview.is_some()
         || u.whats_new.is_some()
         || u.confirm_convert.is_some()
+        || u.clear_keys.is_some()
+        || u.mouths.is_some()
         || shell.assistant.preview.is_some()
         || shell.crash.is_some()
         || !shell.recovery.offered.is_empty()
@@ -968,11 +1003,11 @@ fn any_modal_open(shell: &Shell) -> bool {
 fn handle_input(ctx: &egui::Context, shell: &mut Shell) {
     // a text field has focus, or a dialog or menu is up: keys belong to it
     // (the pipette waiting for a click on the canvas takes Esc itself)
-    if ctx.egui_wants_keyboard_input()
-        || any_modal_open(shell)
-        || egui::Popup::is_any_open(ctx)
-        || crate::colour_pick::is_armed(ctx)
-    {
+    if any_modal_open(shell) || egui::Popup::is_any_open(ctx) || crate::colour_pick::is_armed(ctx) {
+        return;
+    }
+    if ctx.egui_wants_keyboard_input() {
+        typing_shortcuts(ctx, shell);
         return;
     }
     let (events, layers_chord) = ctx.input(|i| (i.events.clone(), i.modifiers.command && i.modifiers.shift));
@@ -1031,6 +1066,60 @@ fn handle_input(ctx: &egui::Context, shell: &mut Shell) {
     }
 }
 
+/// The shortcuts that still work while a text field has focus: those with
+/// Ctrl (Cmd) that mean nothing to text, such as Save. With the Assistant's
+/// box empty there is nothing to take back in it, so Undo and Redo are the
+/// project's.
+fn typing_shortcuts(ctx: &egui::Context, shell: &mut Shell) {
+    let empty_box = shell.assistant.draft.text.is_empty()
+        && ctx.memory(|m| m.has_focus(egui::Id::new("assistant-input")));
+    let events = ctx.input(|i| i.events.clone());
+    for event in events {
+        let egui::Event::Key {
+            key,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        if !modifiers.command {
+            continue;
+        }
+        let Some(action) = shell.keymap.lookup(chord_of(key, modifiers)) else {
+            continue;
+        };
+        if keeps_to_text(key) && !(empty_box && matches!(action, Action::Undo | Action::Redo)) {
+            continue;
+        }
+        shell.pending.push(action);
+    }
+}
+
+/// Keys that, with Ctrl, edit or move through text.
+fn keeps_to_text(key: Key) -> bool {
+    matches!(
+        key,
+        Key::A
+            | Key::C
+            | Key::X
+            | Key::V
+            | Key::Z
+            | Key::Y
+            | Key::Backspace
+            | Key::Delete
+            | Key::ArrowLeft
+            | Key::ArrowRight
+            | Key::ArrowUp
+            | Key::ArrowDown
+            | Key::Home
+            | Key::End
+            | Key::Enter
+    )
+}
+
 /// Whether the person has text selected in a label, which only the
 /// Assistant's chat allows. egui copies it by itself.
 pub(crate) fn text_is_selected(ctx: &egui::Context) -> bool {
@@ -1057,7 +1146,17 @@ pub fn dispatch(ctx: &egui::Context, shell: &mut Shell, action: Action) {
         dispatch(ctx, shell, Action::RemoveTextAnimator(index));
         return;
     }
-    // actions that would throw away unsaved work ask first
+    // actions that would end an agent's work ask first, then those that
+    // would throw away unsaved work
+    if action.closes_document() && crate::assistant::busy(shell, None) {
+        shell.ui.confirm_stop = Some(StopsAgent::Action(action));
+        return;
+    }
+    close_after_asking(ctx, shell, action);
+}
+
+/// The rest of an action once no agent is in its way.
+pub fn close_after_asking(ctx: &egui::Context, shell: &mut Shell, action: Action) {
     if action.closes_document() && any_unsaved(shell) {
         shell.ui.confirm_discard = Some(Discard::Action(action));
         return;
@@ -1121,6 +1220,7 @@ pub fn run_unchecked(ctx: &egui::Context, shell: &mut Shell, action: Action) {
                 }
             }
             Action::Import => import_dialog(shell),
+            Action::AddClip => add_clip_dialog(shell),
             Action::ImportSequence => crate::sequence::dialog(ctx, shell),
             Action::ImportCaptions => import_captions_dialog(shell),
             Action::RelinkVideo => {
@@ -1129,6 +1229,9 @@ pub fn run_unchecked(ctx: &egui::Context, shell: &mut Shell, action: Action) {
                 }
             }
             Action::ExportCaptions => export_captions_dialog(shell),
+            Action::ExportPng(transparent) => {
+                crate::web_export::start(shell, crate::web_export::Kind::Png { transparent })
+            }
             Action::ExportSvgFrame => crate::web_export::start(shell, crate::web_export::Kind::Svg),
             Action::ExportLottie => crate::web_export::start(shell, crate::web_export::Kind::Lottie),
             Action::ExportSpriteSheet => crate::web_export::start(shell, crate::web_export::Kind::Sheet),
@@ -1142,6 +1245,7 @@ pub fn run_unchecked(ctx: &egui::Context, shell: &mut Shell, action: Action) {
             Action::ExportVideo => {
                 shell.ui.export = Some(crate::export::ExportForm::new(shell, shell.export_format));
             }
+            Action::ClearKeys => shell.ui.clear_keys = Some(dialogs::ClearKeys::new(shell)),
             Action::RenderPreviewFrame => shell.ui.preview = Some(crate::preview::Preview::start(shell)),
             // the editor asks before throwing away a skeleton or a switch's choices
             Action::ConvertLayerType(to) => {
@@ -1380,6 +1484,29 @@ fn import_captions_bytes(
     }
     shell.editor.set_status(StatusKind::Success, message);
     Ok(made.layer)
+}
+
+/// Pick another project and copy it into this one as a clip.
+fn add_clip_dialog(shell: &mut Shell) {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Add project as clip")
+        .add_filter("Fanimate project", &["fnm"])
+        .pick_file()
+    else {
+        return;
+    };
+    let name = path
+        .file_stem()
+        .map_or_else(|| "Clip".to_owned(), |s| s.to_string_lossy().into_owned());
+    let added = fanimate_fnm::load_and_repair(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|(doc, _)| shell.editor.add_clip(&doc, &name));
+    if let Err(e) = added {
+        shell.editor.set_status(
+            fanimate_editor::StatusKind::Error,
+            format!("Could not add {name}: {e}"),
+        );
+    }
 }
 
 fn import_captions_dialog(shell: &mut Shell) {

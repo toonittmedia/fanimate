@@ -132,6 +132,16 @@ pub fn tick(ctx: &egui::Context, shell: &mut Shell) {
     }
 }
 
+/// Record a parked document an agent has just changed, so a crash does not
+/// lose the change while its tab is behind.
+pub fn tick_parked(shell: &mut Shell) {
+    if shell.recovery.session.journal.is_some()
+        && shell.recovery.session.recorded != Some(shell.editor.revision())
+    {
+        record(shell);
+    }
+}
+
 /// The app is closing normally: nothing to recover next time, from any tab.
 pub fn end(shell: &mut Shell) {
     std::mem::take(&mut shell.recovery.session).close();

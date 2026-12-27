@@ -22,11 +22,13 @@ mod bones;
 mod booleans;
 mod captions;
 mod clipboard_shapes;
+mod clips;
 mod compositing;
 mod construct;
 mod controllers;
 mod draw;
 mod exposure;
+mod flip;
 mod graph;
 mod handles;
 mod import;
@@ -58,7 +60,10 @@ pub use points::PointRef;
 pub use presets::{CameraKey, CameraMove, PresetReport, RunSettings, WalkSettings};
 pub use sequence::{MAX_SEQUENCE_BYTES, MAX_SEQUENCE_PICTURES, SequencePicture, numbered};
 pub use shapesel::RadiusTarget;
-pub use sound::{MouthCue, SOUND_EXTENSIONS, SoundInfo, parse_rhubarb, sound_info, sound_to_wav};
+pub use sound::{
+    MOUTH_SET_NAMES, MOUTH_SHAPES, MouthCue, MouthMap, MouthShape, SOUND_EXTENSIONS, SoundInfo, match_mouths,
+    parse_rhubarb, sound_info, sound_to_wav,
+};
 pub use svg::{path_from_svg, svg_size};
 pub use text::{AnimatorProp, PropValue};
 pub use tools_e::ShapeBuilderState;
@@ -137,6 +142,8 @@ pub struct Editor {
     /// How many [`Editor::transaction`]s are open (they nest). While one is,
     /// [`Editor::checkpoint`] records nothing: the transaction is one step.
     transaction_depth: u32,
+    /// The name of the first step inside the running transaction.
+    inner_label: Option<String>,
     /// Selected layers in click order; the last is the primary selection.
     pub selection: Vec<LayerId>,
     /// Selected points, for the point tools.
@@ -283,6 +290,7 @@ impl Editor {
             dirty: false,
             revision: 0,
             transaction_depth: 0,
+            inner_label: None,
             selection: Vec::new(),
             points: BTreeSet::new(),
             frame,
@@ -461,11 +469,20 @@ impl Editor {
     pub fn checkpoint(&mut self, label: &str) {
         // inside a transaction the whole run is one step, recorded by it
         if self.transaction_depth > 0 {
+            self.inner_label.get_or_insert_with(|| label.to_owned());
             return;
         }
         self.history.push(label, &self.doc, &self.selection);
         self.dirty = true;
         self.revision += 1;
+        if self.current_frame() > REST_FRAME
+            && self.primary().and_then(|p| self.retimed_clip_around(p)).is_some()
+        {
+            self.set_status(
+                StatusKind::Warning,
+                "This layer is in a moved or trimmed clip, so keys set here land elsewhere. Unpack the clip first.",
+            );
+        }
     }
 
     /// The colours the artwork uses, most used first (see `fanimate_core::palette`).
@@ -537,8 +554,10 @@ impl Editor {
         }
         // a transaction inside one is part of it; the outer one rolls back
         if self.transaction_depth > 0 {
+            self.inner_label.get_or_insert_with(|| label.to_owned());
             return f(self).map_err(TxError::Failed);
         }
+        self.inner_label = None;
         let before = self.doc.clone();
         let selection = self.selection.clone();
         self.transaction_depth += 1;
@@ -549,6 +568,12 @@ impl Editor {
                 // work that changed nothing is not an undo step, and does not
                 // make the project look edited
                 if self.doc != before || self.selection != selection {
+                    // one with no name of its own is named by the first step in it
+                    let inner = self.inner_label.take();
+                    let label = match inner.as_deref() {
+                        Some(inner) if label.is_empty() => inner,
+                        _ => label,
+                    };
                     self.history.push(label, &before, &selection);
                     self.dirty = true;
                     self.revision += 1;
@@ -696,6 +721,15 @@ impl Editor {
             SetSwitch(i) => {
                 self.set_switch(i);
             }
+            FlipHorizontal => {
+                self.flip_layers(true);
+            }
+            FlipVertical => {
+                self.flip_layers(false);
+            }
+            AddMouthSet(i) => {
+                self.add_mouth_set(usize::from(i));
+            }
             NewDrawing => {
                 self.new_drawing(false);
             }
@@ -765,6 +799,14 @@ impl Editor {
             SelectNone if self.tool.edits_points() => self.points.clear(),
             DeleteLayers => self.delete_selected(),
             SelectAll => self.select_all(),
+            SelectLayerKeys => self.select_layer_keys(),
+            ClearKeys => return Outcome::App(action),
+            PasteCameraKeys => {
+                self.paste_camera_keys_on_layer();
+            }
+            PinToScreen => {
+                self.pin_to_screen();
+            }
             SelectNone => self.selection.clear(),
             Rename => self.rename_request = self.primary(),
             SetLabel(label) => self.set_label(label),
@@ -885,13 +927,13 @@ impl Editor {
             }
             New | NewPreset(_) | Open | OpenFolder | OpenOther | OpenSample(_) | CloseDocument
             | CloseOtherDocuments | NextDocument | PreviousDocument | ShowHome | Save | SaveAs
-            | SaveAsFolder | PackageProject | Import | ImportSequence | ImportCaptions | RelinkVideo
-            | ExportCaptions | ExportSvgFrame | ExportLottie | ExportSpriteSheet | ExportAnimatedSvg
-            | ExportRuntime | ExportOtio | ExportOpenRaster | ExportVideo | RenderQueue
-            | RenderPreviewFrame | LipSync | CheckForUpdates | InstallUpdate | Workspace(_) | Quit
-            | ToggleOnionSkin | ToggleLightTable | LookThroughCamera | Preferences | CommandPalette
-            | AskAssistant | LayerProperties | ZoomIn | ZoomOut | FitView | ActualSize | RotateViewLeft
-            | RotateViewRight | ResetViewRotation => {
+            | SaveAsFolder | PackageProject | AddClip | Import | ImportSequence | ImportCaptions
+            | RelinkVideo | ExportCaptions | ExportPng(_) | ExportSvgFrame | ExportLottie
+            | ExportSpriteSheet | ExportAnimatedSvg | ExportRuntime | ExportOtio | ExportOpenRaster
+            | ExportVideo | RenderQueue | RenderPreviewFrame | LipSync | CheckForUpdates | InstallUpdate
+            | Workspace(_) | Quit | ToggleOnionSkin | ToggleLightTable | LookThroughCamera | Preferences
+            | CommandPalette | AskAssistant | LayerProperties | ZoomIn | ZoomOut | FitView | ActualSize
+            | RotateViewLeft | RotateViewRight | ResetViewRotation => {
                 return Outcome::App(action);
             }
         }
@@ -947,6 +989,7 @@ impl Editor {
             FinishAction => self.editing_action().is_some(),
             SetSwitch(_) => self.switch_layer().is_some(),
             LipSync => self.switch_layer().is_some(),
+            FlipHorizontal | FlipVertical => !self.selection.is_empty(),
             NewDrawing => self.primary().is_some_and(|id| {
                 matches!(self.doc.find(id).map(|l| &l.kind), Some(LayerKind::Frames { .. }))
             }),
@@ -1034,6 +1077,9 @@ impl Editor {
             ToggleLock | Align(_) | SetBlend(_) | SetMaskRole(_) | ToggleUnmasked | ToggleClip
             | ToggleFlatten => has_sel,
             ResetCamera => !self.doc.camera.is_default(),
+            SelectLayerKeys => has_sel,
+            PasteCameraKeys => has_sel && self.camera_keys_copied(),
+            PinToScreen => has_sel && !self.doc.camera.is_default(),
             DeleteShapes | DuplicateShapes => !self.selected_shapes().is_empty(),
             ConvertLayerType(to) | ConfirmConvertLayerType(to) => self
                 .primary()

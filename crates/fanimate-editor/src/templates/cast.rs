@@ -10,7 +10,7 @@ use fanimate_core::{Document, Frame, Interpolation, Key, Layer, LayerKind, Skele
 
 use super::art::{self, MouthStyle, vector_mouths};
 use crate::editor::labelled;
-use crate::editor::sound::mouth_keys;
+use crate::editor::sound::{match_mouths, mouth_keys};
 use crate::editor::{MouthCue, svg};
 
 macro_rules! looks {
@@ -190,7 +190,7 @@ impl Actor {
             let LayerKind::Switch { children, switch } = &mut layer.kind else {
                 continue;
             };
-            let (mut keys, _) = mouth_keys(children, cues, start, fps);
+            let (mut keys, _) = mouth_keys(&match_mouths(children), cues, start, fps);
             // keep the resting key of the start while the first cue comes later
             if keys.first().is_none_or(|k| k.frame > 1) {
                 keys.insert(

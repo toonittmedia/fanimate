@@ -14,6 +14,8 @@ A key is a note that says "on this frame, this is how things are". Fanimate fill
 - Hold **Alt** while dragging to copy keys.
 - **Ctrl+C** and **Ctrl+V** copy and paste keys.
 - Press **Space** to play.
+- **Ctrl+Shift+A** selects all the keys of the selected layers.
+- **Clear Keyframes** removes keys after a frame, before it or between two.
 
 ## How a key moves on
 
@@ -38,6 +40,8 @@ Got a rigged character? **Animation › Add Movement** animates it for you: **Wa
 - Add one after another and the feet stay planted where they join.
 
 ## The camera
+
+To use camera keys on a layer, copy them and choose **Paste Camera Keys onto Layer**. **Pin Layer to Screen** keeps a layer still while the camera moves.
 
 The **Camera** tools in the toolbar move, zoom and turn the camera. The camera takes keys like everything else.
 

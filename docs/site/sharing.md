@@ -14,6 +14,14 @@ Videos are made in their own window, so you can keep working, or even close Fani
 
 Want WebM, ProRes or other studio formats? Install the free [FFmpeg](https://ffmpeg.org) and Fanimate finds it on its own. **Edit › Preferences › Video formats** shows what your computer can make.
 
+## One picture
+
+**File › Export This Frame as PNG**, with or without the background.
+
+## Outro and watermark
+
+The export window can add an ending card or a corner mark: one of ours, or your own. Both are off unless you choose one.
+
 ## For the web and games
 
 **File › Export for Web and Games** has:
@@ -24,6 +32,10 @@ Want WebM, ProRes or other studio formats? Install the free [FFmpeg](https://ffm
 - **A single frame as SVG.**
 
 If something can't be carried into the format you chose, Fanimate tells you what it left out.
+
+## Use one project inside another
+
+**File › Add Project as Clip…** brings a project in as layers you can still edit. Move and trim it on the timeline.
 
 ## Share the project itself
 

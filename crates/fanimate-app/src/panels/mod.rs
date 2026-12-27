@@ -203,13 +203,50 @@ fn video_progress(ui: &mut egui::Ui, shell: &mut Shell) {
     ui.separator();
 }
 
+/// Why a command could not do its work, over the top of the window as well as
+/// in the status bar, where a small line at the bottom is easy to miss.
+fn notice(ctx: &egui::Context, shell: &mut Shell) {
+    let p = shell.palette;
+    let Some((kind @ (StatusKind::Error | StatusKind::Warning), message)) = &shell.editor.status else {
+        return;
+    };
+    let edge = if *kind == StatusKind::Error {
+        p.error
+    } else {
+        p.keyframe
+    };
+    let mut dismissed = false;
+    egui::Area::new(egui::Id::new("notice"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 72.0))
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style())
+                .stroke(egui::Stroke::new(1.5, edge))
+                .inner_margin(egui::Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_max_width(440.0);
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Label::new(RichText::new(message).color(p.text)).wrap());
+                        dismissed = icons::button(ui, Icon::Close, 18.0, false, true).clicked();
+                    });
+                });
+        });
+    if dismissed {
+        shell.editor.status = None;
+    }
+}
+
 pub fn status_bar(ui: &mut egui::Ui, shell: &mut Shell) {
     // expire messages after a few seconds
     let current = shell.editor.status.as_ref().map(|(_, m)| m.clone());
     match (&current, &shell.ui.status_since) {
         (Some(m), Some((seen, at))) if m == seen => {
             // the pivot picker's hint stays for as long as it is armed
-            if at.elapsed() > STATUS_TIMEOUT && !shell.editor.pivot_pick {
+            let stays = match shell.editor.status {
+                Some((StatusKind::Error | StatusKind::Warning, _)) => STATUS_TIMEOUT * 2,
+                _ => STATUS_TIMEOUT,
+            };
+            if at.elapsed() > stays && !shell.editor.pivot_pick {
                 shell.editor.status = None;
                 shell.ui.status_since = None;
             }
@@ -220,6 +257,8 @@ pub fn status_bar(ui: &mut egui::Ui, shell: &mut Shell) {
     if shell.editor.status.is_some() {
         ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
+
+    notice(ui.ctx(), shell);
 
     let p = shell.palette;
     egui::Panel::bottom("status")

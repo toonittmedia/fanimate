@@ -816,6 +816,7 @@ fn export(args: &[String]) -> CmdResult {
     fanimate_export::video::originals::locate_sources(&mut doc, Some(Path::new(path)));
     let (width, height) = output_size(&doc, a.get("--width")?, a.get("--height")?);
     let settings = Settings {
+        transparent: false,
         format,
         width,
         height,

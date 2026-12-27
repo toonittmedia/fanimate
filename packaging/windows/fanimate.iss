@@ -70,6 +70,8 @@ Source: "{#SourceDir}\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\rhubarb\*"; DestDir: "{app}\rhubarb"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 [Registry]
+; the name Windows puts on Fanimate's notifications
+Root: HKA; Subkey: "Software\Classes\AppUserModelId\Fanimate.Fanimate"; ValueType: string; ValueName: "DisplayName"; ValueData: "Fanimate"; Flags: uninsdeletekey
 ; .fnm files open in Fanimate and show its file icon. Written under HKA, so it
 ; is the current user's (no administrator needed) unless the installer was
 ; run for all users. Removed again on uninstall.

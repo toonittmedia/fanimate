@@ -18,10 +18,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use fanimate_core::anim::{Animatable, KeyList, sample_in, set_key_in};
 use fanimate_core::{
     Camera, Cel, Channel, ChannelId, Color, Document, Frame, Interpolation, Key, Layer, LayerId, LayerKind,
-    LoopMode, Path, REST_FRAME, Shape, Vec2,
+    LoopMode, Path, REST_FRAME, Shape, Transform, Vec2, camera_at,
 };
 
 use super::{Editor, StatusKind, plural};
+use crate::Focus;
 
 /// Where keys are parked while a gesture rearranges them, so a key moving
 /// onto another one that has not moved yet cannot overwrite it.
@@ -505,6 +506,9 @@ struct ClipKey {
     key: KeyValue,
 }
 
+/// The most frames a layer is keyed over to follow the camera.
+const MAX_PINNED_FRAMES: Frame = 20_000;
+
 /// Slots in the order layers are drawn, by index into the list, bottom
 /// first: a layer with Order keys sits at the value they hold on `frame`, any
 /// other at its place in the list; ties keep the list order. The same rule the
@@ -671,6 +675,246 @@ impl Editor {
         let mut rows: Vec<(Option<LayerId>, Option<ChannelId>)> = vec![(None, None)];
         self.doc.walk(|l| rows.push((Some(l.id), None)));
         self.select_keys_in(&rows, REST_FRAME, Frame::MAX, false);
+    }
+
+    /// Pick every key of the selected layers and of what is inside them, and
+    /// hand the keyboard to the timeline so Copy takes them.
+    pub fn select_layer_keys(&mut self) {
+        let rows = self.rows_of(&self.selected_roots());
+        if rows.is_empty() {
+            self.set_status(StatusKind::Warning, "Select a layer first");
+            return;
+        }
+        self.select_keys_in(&rows, REST_FRAME, Frame::MAX, false);
+        if self.selected_keys.is_empty() {
+            self.set_status(StatusKind::Warning, "The selected layers have no keyframes");
+            return;
+        }
+        self.set_focus(Focus::Timeline);
+        let n = self.operands().len();
+        self.set_status(StatusKind::Info, format!("Picked {n} keyframe{}", plural(n)));
+    }
+
+    /// A timeline row for each of `roots` and everything inside them.
+    fn rows_of(&self, roots: &[LayerId]) -> Vec<(Option<LayerId>, Option<ChannelId>)> {
+        fn add(layer: &Layer, rows: &mut Vec<(Option<LayerId>, Option<ChannelId>)>) {
+            rows.push((Some(layer.id), None));
+            for child in layer.kind.children().into_iter().flatten() {
+                add(child, rows);
+            }
+        }
+        let mut rows = Vec::new();
+        for id in roots {
+            if let Some(layer) = self.doc.find(*id) {
+                add(layer, &mut rows);
+            }
+        }
+        rows
+    }
+
+    /// Remove the keys from frame `from` to frame `to`, both included, of the
+    /// selected layers, or of every layer and the camera when
+    /// `whole_project`. The rest pose on frame 0 stays, and locked layers are
+    /// left alone. One undo step. Returns how many keys went.
+    pub fn clear_keys(&mut self, whole_project: bool, from: Frame, to: Frame) -> usize {
+        let (from, to) = (from.min(to).max(REST_FRAME + 1), from.max(to));
+        let mut rows = if whole_project {
+            let mut rows = vec![(None, None)];
+            self.doc.walk(|l| rows.push((Some(l.id), None)));
+            rows
+        } else {
+            self.rows_of(&self.selected_roots())
+        };
+        rows.retain(|(layer, _)| layer.is_none_or(|id| !self.is_locked(id)));
+        if to < from || rows.is_empty() {
+            self.set_status(StatusKind::Warning, "There is nothing to clear there");
+            return 0;
+        }
+        let before = std::mem::take(&mut self.selected_keys);
+        self.select_keys_in(&rows, from, to, false);
+        if self.selected_keys.is_empty() {
+            self.selected_keys = before;
+            self.set_status(StatusKind::Warning, "There are no keyframes to clear there");
+            return 0;
+        }
+        let n = self.remove_selected_keys("Clear keyframes");
+        self.set_status(StatusKind::Success, format!("Cleared {n} keyframe{}", plural(n)));
+        n
+    }
+
+    /// Whether the copied keys include any of the camera's.
+    pub fn camera_keys_copied(&self) -> bool {
+        self.key_clip
+            .as_ref()
+            .is_some_and(|c| c.keys.iter().any(|k| k.layer.is_none()))
+    }
+
+    /// Paste the copied camera keys onto the selected layer: position becomes
+    /// its position, zoom its scale and roll its rotation, with the earliest
+    /// key at the playhead.
+    pub fn paste_camera_keys_on_layer(&mut self) -> bool {
+        let Some(id) = self.primary().filter(|id| self.doc.find(*id).is_some()) else {
+            self.set_status(StatusKind::Warning, "Select the layer to paste onto");
+            return false;
+        };
+        if self.is_locked(id) {
+            self.set_status(StatusKind::Warning, "The layer is locked");
+            return false;
+        }
+        let at = self.current_frame();
+        let jobs: Vec<(ChannelId, Frame, KeyValue)> = self
+            .key_clip
+            .iter()
+            .flat_map(|c| &c.keys)
+            .filter(|k| k.layer.is_none())
+            .filter_map(|k| {
+                let (channel, value) = match (k.channel, k.key.clone()) {
+                    (ChannelId::CameraPosition, v @ KeyValue::Vec2(_)) => (ChannelId::Position, v),
+                    (ChannelId::CameraRoll, v @ KeyValue::Float(_)) => (ChannelId::Rotation, v),
+                    (ChannelId::CameraZoom, KeyValue::Float(z)) => (
+                        ChannelId::Scale,
+                        KeyValue::Vec2(Key {
+                            frame: z.frame,
+                            value: Vec2::splat(z.value),
+                            interp: z.interp,
+                        }),
+                    ),
+                    _ => return None,
+                };
+                Some((channel, at.saturating_add(k.rel).min(MAX_KEY_FRAME), value))
+            })
+            .collect();
+        if jobs.is_empty() {
+            self.set_status(StatusKind::Warning, "Copy the camera's keyframes first");
+            return false;
+        }
+        self.checkpoint("Paste camera keyframes");
+        self.selected_keys.clear();
+        let n = jobs.len();
+        for (channel, frame, value) in jobs {
+            if place_key(&mut self.doc, Some(id), channel, frame, value, false) {
+                self.selected_keys
+                    .insert(KeyRef::new(Some(id), Some(channel), frame));
+            }
+        }
+        self.set_status(
+            StatusKind::Success,
+            format!("Pasted {n} camera keyframe{} onto the layer", plural(n)),
+        );
+        true
+    }
+
+    /// Key the selected layer against the camera, so it stays in the same
+    /// place on screen while the camera moves. Every frame the camera is keyed
+    /// over gets a key, since the two would drift apart between keys.
+    pub fn pin_to_screen(&mut self) -> bool {
+        let Some(id) = self.primary().filter(|id| self.doc.find(*id).is_some()) else {
+            self.set_status(StatusKind::Warning, "Select the layer to pin");
+            return false;
+        };
+        if !self.doc.layers.iter().any(|l| l.id == id) {
+            self.set_status(
+                StatusKind::Warning,
+                "Only a layer outside every group can be pinned",
+            );
+            return false;
+        }
+        if self.is_locked(id) {
+            self.set_status(StatusKind::Warning, "The layer is locked");
+            return false;
+        }
+        let camera = &self.doc.camera;
+        let frames: Vec<Frame> = (camera.position.keys.iter().map(|k| k.frame))
+            .chain(camera.zoom.keys.iter().map(|k| k.frame))
+            .chain(camera.roll.keys.iter().map(|k| k.frame))
+            .collect();
+        let (first, last) = match (frames.iter().min(), frames.iter().max()) {
+            (Some(&a), Some(&b)) => (a.max(REST_FRAME + 1), b.max(REST_FRAME + 1)),
+            // a camera that is moved but never keyed still needs one key
+            _ if !camera.is_default() => (self.doc.start, self.doc.start),
+            _ => {
+                self.set_status(StatusKind::Warning, "The camera does not move");
+                return false;
+            }
+        };
+        if last.saturating_sub(first) > MAX_PINNED_FRAMES {
+            self.set_status(StatusKind::Warning, "The camera's movement is too long to pin to");
+            return false;
+        }
+        let Some(layer) = self.doc.find(id) else {
+            return false;
+        };
+        let mut pinned = Vec::new();
+        for frame in first..=last {
+            let f = frame as f32;
+            let Some(back) = camera_at(&self.doc, f).map(|m| m.inverse()) else {
+                pinned.push((frame, layer.transform.sample(f)));
+                continue;
+            };
+            let on_screen = layer.transform.sample(f);
+            let Some(moved) =
+                Transform::from_affine(back * on_screen.to_affine(), on_screen.pivot, &on_screen)
+            else {
+                self.set_status(StatusKind::Warning, "This layer's shape cannot follow the camera");
+                return false;
+            };
+            pinned.push((frame, moved));
+        }
+        self.checkpoint("Pin to screen");
+        if let Some(layer) = self.doc.find_mut(id) {
+            // frame 0 keeps the rest pose it had, as every first key does
+            let rest = layer.transform.sample(REST_FRAME as f32);
+            let keys = &mut layer.transform;
+            if keys.position.keys.iter().all(|k| k.frame != REST_FRAME) {
+                set_key_in(
+                    &mut keys.position.keys,
+                    REST_FRAME,
+                    rest.position,
+                    Interpolation::Linear,
+                );
+            }
+            if keys.rotation.keys.iter().all(|k| k.frame != REST_FRAME) {
+                set_key_in(
+                    &mut keys.rotation.keys,
+                    REST_FRAME,
+                    rest.rotation,
+                    Interpolation::Linear,
+                );
+            }
+            if keys.scale.keys.iter().all(|k| k.frame != REST_FRAME) {
+                set_key_in(
+                    &mut keys.scale.keys,
+                    REST_FRAME,
+                    rest.scale,
+                    Interpolation::Linear,
+                );
+            }
+            for (frame, t) in pinned {
+                set_key_in(
+                    &mut layer.transform.position.keys,
+                    frame,
+                    t.position,
+                    Interpolation::Linear,
+                );
+                set_key_in(
+                    &mut layer.transform.rotation.keys,
+                    frame,
+                    t.rotation,
+                    Interpolation::Linear,
+                );
+                set_key_in(
+                    &mut layer.transform.scale.keys,
+                    frame,
+                    t.scale,
+                    Interpolation::Linear,
+                );
+            }
+        }
+        self.set_status(
+            StatusKind::Success,
+            format!("Pinned to the screen from frame {first} to {last}"),
+        );
+        true
     }
 
     /// Let go of picked keys that are gone: their layer was deleted, or an
@@ -1108,7 +1352,7 @@ impl Editor {
             }
         }
         if jobs.is_empty() {
-            self.set_status(StatusKind::Info, "The copied keyframes don't fit here");
+            self.set_status(StatusKind::Warning, "The copied keyframes don't fit here");
             return false;
         }
         self.checkpoint("Paste keyframes");
@@ -1836,6 +2080,57 @@ mod tests {
         ed.run(Action::Undo);
         ed.run(Action::Undo);
         assert_eq!(frames(&ed, a, ChannelId::Rotation), [5, 8]);
+    }
+
+    #[test]
+    fn selected_layer_keys_are_picked_and_cleared_by_range() {
+        let mut ed = Editor::untitled();
+        let id = ed.doc.layers[0].id;
+        ed.select(id, crate::SelectMode::Replace);
+        let keys = &mut ed.doc.find_mut(id).unwrap().transform.rotation.keys;
+        for f in [0, 5, 10, 15] {
+            set_key_in(keys, f, 0.5, Interpolation::Linear);
+        }
+        ed.run(crate::Action::SelectLayerKeys);
+        assert!(ed.has_selected_keys());
+        assert_eq!(ed.focus, crate::editor::Focus::Timeline);
+        assert_eq!(ed.clear_keys(false, 6, i32::MAX), 2);
+        let frames = |ed: &Editor| -> Vec<Frame> {
+            let l = ed.doc.find(id).unwrap();
+            l.transform.rotation.keys.iter().map(|k| k.frame).collect()
+        };
+        assert_eq!(frames(&ed), [0, 5]);
+        assert_eq!(ed.clear_keys(true, 1, i32::MAX), 1);
+        assert_eq!(frames(&ed), [0], "the rest pose stays");
+        ed.run(crate::Action::Undo);
+        assert_eq!(frames(&ed), [0, 5]);
+    }
+
+    #[test]
+    fn camera_keys_paste_onto_a_layer_and_a_pinned_layer_holds_still() {
+        let mut ed = Editor::untitled();
+        let id = ed.doc.layers[0].id;
+        set_key_in(&mut ed.doc.camera.zoom.keys, 1, 1.0, Interpolation::Linear);
+        set_key_in(&mut ed.doc.camera.zoom.keys, 9, 2.0, Interpolation::Linear);
+        set_key_in(&mut ed.doc.camera.roll.keys, 9, 0.5, Interpolation::Linear);
+        ed.selected_keys
+            .insert(KeyRef::new(None, Some(ChannelId::CameraZoom), 9));
+        assert!(ed.copy_keys());
+        ed.select(id, crate::SelectMode::Replace);
+        assert!(ed.paste_camera_keys_on_layer());
+        let scale = &ed.doc.find(id).unwrap().transform.scale.keys;
+        assert_eq!(scale[0].value, Vec2::splat(2.0));
+        ed.run(crate::Action::Undo);
+
+        ed.select(id, crate::SelectMode::Replace);
+        assert!(ed.pin_to_screen());
+        let point = Vec2::new(100.0, 40.0);
+        for frame in [1.0, 5.0, 9.0] {
+            let layer = ed.doc.find(id).unwrap().transform.sample(frame).to_affine();
+            let seen = camera_at(&ed.doc, frame).unwrap_or(fanimate_core::Affine2::IDENTITY);
+            let at = (seen * layer).transform_point2(point);
+            assert!(at.distance(point) < 0.01, "frame {frame}: {at}");
+        }
     }
 
     #[test]

@@ -51,6 +51,8 @@ enum Line {
     You {
         text: String,
         pictures: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mentions: Vec<String>,
     },
     Reply(String),
     Work(u64),
@@ -193,6 +195,7 @@ fn title(text: &str, pictures: usize) -> String {
 fn to_line(entry: &Entry) -> Option<Line> {
     Some(match entry {
         Entry::You(said) => Line::You {
+            mentions: said.mentions.clone(),
             text: said.text.clone(),
             pictures: said.pictures.len() + said.lost,
         },
@@ -232,11 +235,17 @@ fn to_entry(line: Line) -> Entry {
             state,
             kind,
             picture: None,
+            open: false,
         })
     };
     match line {
-        Line::You { text, pictures } => Entry::You(Said {
+        Line::You {
             text,
+            pictures,
+            mentions,
+        } => Entry::You(Said {
+            text,
+            mentions,
             pictures: Vec::new(),
             lost: pictures,
         }),
@@ -298,7 +307,7 @@ impl Assistant {
         let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let id = self
             .chat
-            .get_or_insert_with(|| format!("{}-{}", since.as_millis(), std::process::id()))
+            .get_or_insert_with(|| format!("{}-{}-{}", since.as_millis(), std::process::id(), self.serial))
             .clone();
         // a chat stays with the project it began on
         let before = self.chats.list.iter().find(|c| c.id == id);
@@ -360,6 +369,7 @@ mod tests {
         let mut a = Assistant::default();
         a.entries.push(Entry::You(Said {
             text: "\nMake him wave\nslowly".into(),
+            mentions: Default::default(),
             pictures: Vec::new(),
             lost: 1,
         }));

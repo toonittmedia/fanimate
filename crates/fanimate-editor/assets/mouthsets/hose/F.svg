@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="180" viewBox="0 0 240 180">
+<g id="mouth F">
+<path id="inside" d="M102 86C103 83.7 104.7 75 108 72C111.3 69 117.2 67.8 122 68C126.8 68.2 133.8 69.8 137 73C140.2 76.2 140.3 84.7 141 87C140.3 90 140.2 101 137 105C133.8 109 127 111 122 111C117 111 110.3 109.2 107 105C103.7 100.8 102.8 89.2 102 86Z" fill="#3a0d16"/>
+<path id="outline" d="M102 86C103 83.7 104.7 75 108 72C111.3 69 117.2 67.8 122 68C126.8 68.2 133.8 69.8 137 73C140.2 76.2 140.3 84.7 141 87C140.3 90 140.2 101 137 105C133.8 109 127 111 122 111C117 111 110.3 109.2 107 105C103.7 100.8 102.8 89.2 102 86Z" fill="none" stroke="#14111a" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+<path id="crease left" d="M89 78C89.8 79.5 93.8 83.7 94 87C94.2 90.3 90.7 96.2 90 98" fill="none" stroke="#14111a" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+<path id="crease right" d="M154 77C153.2 78.7 149.2 83.3 149 87C148.8 90.7 152.3 97 153 99" fill="none" stroke="#14111a" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+</svg>

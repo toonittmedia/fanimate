@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="180" viewBox="0 0 240 180">
+<g id="mouth G">
+<path id="inside" d="M85.1 89.8C88.8 88.6 99.6 83.1 107.2 82.2C114.6 81.2 122 84.3 128.8 83.9C134.7 82.5 140.7 77.6 145.4 76.8C150 75.9 155.6 78.7 157.6 79C155.7 81.8 150.6 91.5 146 95.6C141.2 99.6 134.5 101.6 128 103C120.6 103.3 111.7 103.4 104.4 101.2C97 98.9 88.3 91.7 85.1 89.8Z" fill="#5d5b66"/>
+<path id="teeth" d="M93.5 87.3C96.6 86.5 105.3 82.8 111.4 82.2C117.4 81.7 123.2 84.3 128.8 83.9C133.7 82.8 138.8 78.4 142.7 77.7C146.5 76.8 151.3 79 152.9 79.2C151.3 89 146.5 91.6 142.7 93.7C138.8 95.6 133.7 98.8 128.8 99.9C123.2 100.3 117.4 98.9 111.4 98.2C105.3 97.6 96.6 96.5 93.5 96.1Z" fill="#f6f2ea" stroke="#3b3a40" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path id="sketch top" d="M82.2 91.7C86.8 89.8 101.6 81.8 109.1 80.2C116.4 78.5 119.4 81.7 126.5 82C132.7 81.7 141.9 79.2 146.6 78.4C151.1 77.5 154.5 77.9 156 77.7" fill="none" stroke="#9d9ba4" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path id="sketch bottom" d="M156 81.7C154.5 83.7 151.7 89.7 147.2 93.2C142.4 96.6 132.5 99.4 125.7 101.1C118 102 113.5 105.4 106.3 103.2C98.9 100.9 86.3 90.3 82.2 87.7" fill="none" stroke="#9d9ba4" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path id="top" d="M85.1 89.8C88.8 88.6 99.6 83.1 107.2 82.2C114.6 81.2 122 84.3 128.8 83.9C134.7 82.5 140.7 77.6 145.4 76.8C150 75.9 155.6 78.7 157.6 79" fill="none" stroke="#3b3a40" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path id="bottom" d="M157.6 79C155.7 81.8 150.6 91.5 146 95.6C141.2 99.6 134.5 101.6 128 103C120.6 103.3 111.7 103.4 104.4 101.2C97 98.9 88.3 91.7 85.1 89.8" fill="none" stroke="#3b3a40" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+</svg>

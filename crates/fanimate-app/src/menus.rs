@@ -152,8 +152,13 @@ pub fn file(ui: &mut egui::Ui, shell: &mut Shell) {
     ui.separator();
     item(ui, shell, Action::Import);
     item(ui, shell, Action::ImportSequence);
+    item(ui, shell, Action::AddClip);
     item(ui, shell, Action::ImportCaptions);
     item(ui, shell, Action::ExportCaptions);
+    ui.menu_button("Export This Frame as PNG", |ui| {
+        ui.set_min_width(MENU_MIN_WIDTH);
+        items(ui, shell, &[Action::ExportPng(false), Action::ExportPng(true)]);
+    });
     ui.menu_button("Export for Web and Games", |ui| {
         ui.set_min_width(MENU_MIN_WIDTH);
         items(
@@ -200,6 +205,8 @@ pub fn edit(ui: &mut egui::Ui, shell: &mut Shell) {
         shell,
         &[Action::Duplicate, Action::Delete, Action::DeleteLayers],
     );
+    ui.separator();
+    items(ui, shell, &[Action::FlipHorizontal, Action::FlipVertical]);
     ui.separator();
     items(ui, shell, &[Action::SelectAll, Action::SelectNone]);
     ui.separator();
@@ -286,6 +293,19 @@ pub fn layer(ui: &mut egui::Ui, shell: &mut Shell) {
             Action::NewTextLayer,
         ],
     );
+    ui.menu_button("Add Mouth Set", |ui| {
+        ui.set_min_width(MENU_MIN_WIDTH);
+        for i in 0..6 {
+            item(ui, shell, Action::AddMouthSet(i));
+        }
+        ui.separator();
+        ui.menu_button("Three-Quarter View", |ui| {
+            ui.set_min_width(MENU_MIN_WIDTH);
+            for i in 6..fanimate_editor::MOUTH_SET_NAMES.len() as u8 {
+                item(ui, shell, Action::AddMouthSet(i));
+            }
+        });
+    });
     text_menu(ui, shell);
     ui.separator();
     items(
@@ -354,6 +374,17 @@ pub fn animation(ui: &mut egui::Ui, shell: &mut Shell) {
     );
     ui.separator();
     movement_menus(ui, shell);
+    ui.separator();
+    items(
+        ui,
+        shell,
+        &[
+            Action::SelectLayerKeys,
+            Action::ClearKeys,
+            Action::PasteCameraKeys,
+            Action::PinToScreen,
+        ],
+    );
 }
 
 /// Ready-made movements and camera moves, one undo step each.
@@ -715,6 +746,8 @@ pub fn layer_context(ui: &mut egui::Ui, shell: &mut Shell) {
             Action::DeleteLayers,
         ],
     );
+    ui.separator();
+    items(ui, shell, &[Action::FlipHorizontal, Action::FlipVertical]);
     ui.separator();
     items(
         ui,

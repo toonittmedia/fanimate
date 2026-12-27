@@ -303,6 +303,7 @@ mod tests {
 
     fn settings(format: Format) -> Settings {
         Settings {
+            transparent: false,
             format,
             width: 640,
             height: 360,

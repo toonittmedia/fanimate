@@ -77,6 +77,19 @@ pub struct Parked {
 }
 
 impl Parked {
+    /// Trade the parked editor and journal for the given ones, to work on
+    /// this document without bringing its tab forward. Call again to trade
+    /// them back.
+    pub fn swap(&mut self, editor: &mut Editor, session: &mut Session) {
+        std::mem::swap(&mut self.editor, editor);
+        std::mem::swap(&mut self.session, session);
+    }
+
+    /// What its tab shows.
+    pub fn info(&self) -> TabInfo {
+        tab_info(&self.editor)
+    }
+
     /// End the document's journal: it was saved or deliberately closed.
     pub fn end(self) {
         self.session.close();
@@ -254,6 +267,17 @@ impl Shell {
 
     /// Close a tab, asking first if it has unsaved changes.
     pub fn request_close_tab(&mut self, tab: usize) {
+        if let Some(id) = self.docs.id_at(tab)
+            && crate::assistant::busy(self, Some(id))
+        {
+            self.ui.confirm_stop = Some(crate::app::StopsAgent::Tab(id));
+            return;
+        }
+        self.close_tab_after_asking(tab);
+    }
+
+    /// Close a tab once no agent is in the way, asking about unsaved changes.
+    pub fn close_tab_after_asking(&mut self, tab: usize) {
         let dirty = if self.docs.active() == Some(tab) {
             self.editor.dirty
         } else {
@@ -272,6 +296,7 @@ impl Shell {
     pub fn close_other_tabs(&mut self, keep: usize) {
         let mut keep = keep;
         let mut kept_dirty = 0;
+        let mut kept_busy = 0;
         // from the end, so the tabs still to look at keep their numbers
         for tab in (0..self.docs.len()).rev() {
             if tab == keep {
@@ -286,12 +311,25 @@ impl Shell {
                 kept_dirty += 1;
                 continue;
             }
+            let id = self.docs.id_at(tab);
+            if id.is_some() && crate::assistant::busy(self, id) {
+                kept_busy += 1;
+                continue;
+            }
             self.close_tab(tab);
             if tab < keep {
                 keep -= 1;
             }
         }
         self.switch_tab(keep);
+        if kept_busy > 0 {
+            let message = if kept_busy == 1 {
+                "A tab with a working agent was left open".to_owned()
+            } else {
+                format!("{kept_busy} tabs with working agents were left open")
+            };
+            self.editor.set_status(StatusKind::Info, message);
+        }
         if kept_dirty > 0 {
             let (s, were) = if kept_dirty == 1 {
                 ("", "was")

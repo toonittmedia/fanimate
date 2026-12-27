@@ -205,7 +205,7 @@ impl Codex {
                 };
             }
             "mcpToolCall" => format!("Use {}: {}", at(item, "/server"), at(item, "/tool")),
-            "commandExecution" => format!("Run a command: {}", short(at(item, "/command"), 160)),
+            "commandExecution" => format!("Run a command: {}", short(at(item, "/command"), 2000)),
             "fileChange" => {
                 let files: Vec<&str> = item["changes"]
                     .as_array()
@@ -220,7 +220,7 @@ impl Codex {
                 }
                 format!("Change {files}")
             }
-            "webSearch" => format!("Search the web: {}", short(at(item, "/query"), 160)),
+            "webSearch" => format!("Search the web: {}", short(at(item, "/query"), 2000)),
             _ => return Heard::default(),
         };
         let state = match (done, at(item, "/status")) {

@@ -238,7 +238,7 @@ impl Acp {
                             return Vec::new();
                         }
                         let (title, detail) = describe(update);
-                        let title = format!("{title}: {}", short(&detail, 160));
+                        let title = format!("{title}: {}", short(&detail, 2000));
                         self.steps.push((id.clone(), title.clone()));
                         vec![
                             Event::TextEnd,

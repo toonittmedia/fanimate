@@ -5,7 +5,7 @@
 //! `scripts/template-speech`; the documents are assembled here when a template
 //! is opened, never stored.
 
-mod art;
+pub(crate) mod art;
 mod basics;
 mod cast;
 mod football;
@@ -16,6 +16,17 @@ pub use football::{dressing_room, penalty_shootout, press_conference, pundits};
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_mouth_set_draws_all_nine_shapes() {
+        for (set, name) in super::art::SETS.iter().zip(crate::MOUTH_SET_NAMES) {
+            assert_eq!(set.name, name);
+            for (letter, svg) in super::art::LETTERS.iter().zip(set.svgs) {
+                let shapes = super::art::shapes_of(letter, svg);
+                assert!(!shapes.is_empty(), "{name} {letter}");
+            }
+        }
+    }
+
     use fanimate_core::{LayerKind, evaluate};
 
     use super::art::{LETTERS, STYLES, shapes_of};

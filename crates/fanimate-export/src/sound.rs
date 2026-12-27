@@ -97,7 +97,7 @@ pub fn audible(doc: &Document) -> Vec<Voice> {
 }
 
 fn collect_voices(doc: &Document, unrendered: bool) -> Vec<Voice> {
-    fn walk(layers: &[Layer], unrendered: bool, out: &mut Vec<Voice>) {
+    fn walk(layers: &[Layer], unrendered: bool, fps: f64, out: &mut Vec<Voice>) {
         for l in layers
             .iter()
             .filter(|l| l.visible && (unrendered || !l.no_render))
@@ -108,8 +108,8 @@ fn collect_voices(doc: &Document, unrendered: bool) -> Vec<Voice> {
                     video: false,
                     start: a.start,
                     volume: a.volume,
-                    offset: 0.0,
-                    length: f64::INFINITY,
+                    offset: f64::from(a.trim_in.max(0.0)),
+                    length: a.shown_seconds(),
                 }),
                 LayerKind::Video(v) if v.sound => out.push(Voice {
                     media: v.fingerprint.clone(),
@@ -121,15 +121,61 @@ fn collect_voices(doc: &Document, unrendered: bool) -> Vec<Voice> {
                 }),
                 kind => {
                     if let Some(children) = kind.children() {
-                        walk(children, unrendered, out);
+                        match l.clip {
+                            None => walk(children, unrendered, fps, out),
+                            Some(clip) => {
+                                let mut inner = Vec::new();
+                                walk(children, unrendered, fps, &mut inner);
+                                place_in_clip(&clip, fps, &inner, out);
+                            }
+                        }
                     }
                 }
             }
         }
     }
     let mut out = Vec::new();
-    walk(&doc.layers, unrendered, &mut out);
+    walk(&doc.layers, unrendered, f64::from(doc.fps.max(1.0)), &mut out);
     out
+}
+
+/// The most passes of a repeated clip that are given sound.
+const MOST_PASSES: i64 = 1000;
+
+/// Where the sounds inside a clip are heard on the project's timeline: once
+/// for each pass, cut to the clip's bar. A clip made at another frame rate
+/// starts its sounds at the right moments and plays them at their own speed.
+fn place_in_clip(clip: &fanimate_core::ClipTime, fps: f64, inner: &[Voice], out: &mut Vec<Voice>) {
+    let rate = f64::from(clip.rate);
+    let pass = f64::from(clip.cycle) / rate / fps;
+    let begin = f64::from(clip.start) / fps;
+    let end = begin + f64::from(clip.length) / fps;
+    let first_pass = begin - f64::from(clip.offset) / rate / fps;
+    for k in 0..MOST_PASSES {
+        let pass_at = first_pass + k as f64 * pass;
+        if pass_at >= end {
+            break;
+        }
+        for v in inner {
+            let at = pass_at + f64::from(v.start - clip.first) / rate / fps;
+            let from = at.max(begin).max(pass_at);
+            let to = (at + v.length).min(end).min(pass_at + pass);
+            if to <= from {
+                continue;
+            }
+            // placed to the frame: what is left of one goes into the offset
+            let start = (from * fps).ceil();
+            let late = start / fps - at;
+            out.push(Voice {
+                media: v.media.clone(),
+                video: v.video,
+                start: start as Frame,
+                volume: v.volume,
+                offset: v.offset + late,
+                length: (to - start / fps).max(0.0),
+            });
+        }
+    }
 }
 
 /// The sound of frames `start..=end`, as stereo samples at `rate`, or

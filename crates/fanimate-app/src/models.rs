@@ -120,9 +120,10 @@ pub fn page(ui: &mut egui::Ui, shell: &mut Shell) {
                     shell.editor.set_status(StatusKind::Success, "Model installed");
                 }
             }
-            if ui.button("Open models folder").clicked() {
-                let _ = std::fs::create_dir_all(store.dir());
-                crate::links::open(&store.dir().to_string_lossy());
+            if ui.button("Open models folder").clicked()
+                && let Err(why) = crate::links::open_folder(store.dir())
+            {
+                shell.editor.set_status(StatusKind::Error, why);
             }
         });
         if let Some((ok, text)) = &shell.models_ui.message {

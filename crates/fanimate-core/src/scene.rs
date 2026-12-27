@@ -348,11 +348,35 @@ impl Document {
     /// Give `layer` and everything inside it fresh ids from this document,
     /// for pasting or duplicating.
     pub fn reassign_ids(&mut self, layer: &mut Layer) {
+        let mut renamed = std::collections::HashMap::new();
+        self.renumber(layer, &mut renamed);
+        // a Smart Bone action names the layers whose points it moves
+        follow_renumbered(layer, &renamed);
+    }
+
+    fn renumber(&mut self, layer: &mut Layer, renamed: &mut std::collections::HashMap<LayerId, LayerId>) {
+        let old = layer.id;
         layer.id = self.new_layer_id();
+        renamed.insert(old, layer.id);
         if let Some(children) = layer.kind.children_mut() {
             for child in children {
-                self.reassign_ids(child);
+                self.renumber(child, renamed);
             }
+        }
+    }
+}
+
+fn follow_renumbered(layer: &mut Layer, renamed: &std::collections::HashMap<LayerId, LayerId>) {
+    if let LayerKind::Bone { skeleton, .. } = &mut layer.kind {
+        for keys in skeleton.actions.iter_mut().flat_map(|a| &mut a.shapes) {
+            if let Some(new) = renamed.get(&keys.layer) {
+                keys.layer = *new;
+            }
+        }
+    }
+    if let Some(children) = layer.kind.children_mut() {
+        for child in children {
+            follow_renumbered(child, renamed);
         }
     }
 }
@@ -457,6 +481,10 @@ pub struct Layer {
     /// do not know it keep the picture and drop the note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credit: Option<crate::provenance::Credit>,
+    /// The layer's contents play on their own timing (a project brought in as
+    /// a clip). Only a group reads it. Needs `clip@1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<crate::clip::ClipTime>,
     /// How the layer is combined with the others: blend, mask, clip, flatten
     /// (see [`crate::compositing`]). Plain unless set, and then not written.
     #[serde(default, skip_serializing_if = "Composite::is_plain")]
@@ -500,6 +528,7 @@ impl Layer {
             transform: AnimTransform::default(),
             provenance: None,
             credit: None,
+            clip: None,
             composite: Composite::default(),
             raster: None,
             kind,

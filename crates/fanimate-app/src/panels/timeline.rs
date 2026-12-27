@@ -1234,15 +1234,26 @@ fn row(
     if let Some((media, from, volume)) = sound
         && let Some(peaks) = shell.audio.peaks(&shell.editor.doc, &media)
     {
-        sound_frames = Some(peaks.len());
+        // the part of the recording that plays, as (frames cut off, frames shown, frames in all)
+        let fps = shell.editor.doc.fps.max(1.0);
+        let (cut, until) = match shell.editor.doc.find(id).map(|l| &l.kind) {
+            Some(LayerKind::Audio(a)) => (a.trim_in, a.trim_out),
+            _ => (0.0, None),
+        };
+        let skip = ((cut * fps).round().max(0.0) as usize).min(peaks.len());
+        let stop = until.map_or(peaks.len(), |t| {
+            ((t * fps).round().max(0.0) as usize).min(peaks.len())
+        });
+        let shown = stop.saturating_sub(skip);
+        sound_frames = Some((skip, shown, peaks.len()));
         // only the frames in view, one line each
         let clip = keys.intersect(keys_clip);
         let first = (frame_at(clip.left()) - from - 1).max(0) as usize;
-        let last = ((frame_at(clip.right()) - from + 1).max(0) as usize).min(peaks.len());
+        let last = ((frame_at(clip.right()) - from + 1).max(0) as usize).min(shown);
         let mid = rect.center().y;
         let reach = (ROW_HEIGHT / 2.0 - 3.0) * volume.min(1.0);
         let width = (2.0 * half - 1.0).clamp(1.0, 3.0);
-        for (i, (lo, hi)) in peaks.iter().enumerate().take(last).skip(first) {
+        for (i, (lo, hi)) in peaks.iter().skip(skip).enumerate().take(last).skip(first) {
             let x = x_of((from + i as Frame) as f32);
             let span = Rangef::new(mid - hi * reach, mid - lo * reach + 1.0);
             keys_painter.vline(x, span, Stroke::new(width, p.text.gamma_multiply(0.7)));
@@ -1369,10 +1380,19 @@ fn row(
         toggle_expanded(shell, id);
     }
     // after the key area, so the clip takes the drags that start on it
-    let clip = super::video_track::show(ui, shell, id, keys.intersect(keys_clip), x_of, frame_at, &marked);
-    if let Some(frames) = sound_frames {
-        super::video_track::sound(ui, shell, id, keys.intersect(keys_clip), x_of, frames);
+    let mut clip =
+        super::video_track::show(ui, shell, id, keys.intersect(keys_clip), x_of, frame_at, &marked);
+    if let Some(part) = sound_frames {
+        super::video_track::sound(ui, shell, id, keys.intersect(keys_clip), x_of, part);
     }
+    clip.extend(super::video_track::clip(
+        ui,
+        shell,
+        id,
+        keys.intersect(keys_clip),
+        x_of,
+        &marked,
+    ));
     // the row's menu opens over the clip too
     for response in std::iter::once(&key_resp).chain(&clip) {
         menus::context_menu(response, |ui| {
@@ -1381,6 +1401,17 @@ fn row(
             menus::item(ui, shell, Action::AddKey);
             menus::item(ui, shell, Action::DeleteKey);
             menus::interpolation_items(ui, shell);
+            if shell.editor.doc.find(id).is_some_and(|l| l.clip.is_some()) {
+                ui.separator();
+                let can = shell.editor.can_unpack_clip(id) && !shell.editor.playing;
+                if ui
+                    .add_enabled(can, egui::Button::new("Unpack Clip into Layers"))
+                    .clicked()
+                {
+                    shell.editor.unpack_clip(id);
+                    ui.close();
+                }
+            }
             if !loop_channels(shell, id).is_empty() || shell.editor.has_selected_keys() {
                 ui.separator();
                 let mode = loops.first().map_or(LoopMode::Off, |s| s.mode);
@@ -1402,6 +1433,11 @@ fn key_clipboard_items(ui: &mut egui::Ui, shell: &mut Shell) {
     key_item(ui, shell, Action::Cut, "Cut Keyframes");
     key_item(ui, shell, Action::Paste, "Paste Keyframes");
     key_item(ui, shell, Action::Delete, "Delete Keyframes");
+    ui.separator();
+    menus::item(ui, shell, Action::SelectLayerKeys);
+    menus::item(ui, shell, Action::ClearKeys);
+    menus::item(ui, shell, Action::PasteCameraKeys);
+    menus::item(ui, shell, Action::PinToScreen);
     ui.separator();
 }
 
@@ -2078,6 +2114,7 @@ fn camera_row(
         let mode = loops.first().map_or(LoopMode::Off, |s| s.mode);
         menus::loop_menu(ui, shell, mode);
         ui.separator();
+        menus::item(ui, shell, Action::ClearKeys);
         menus::item(ui, shell, Action::ResetCamera);
         menus::item(ui, shell, Action::LookThroughCamera);
     });

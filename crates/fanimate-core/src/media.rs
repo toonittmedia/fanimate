@@ -76,6 +76,16 @@ pub struct Audio {
     /// 1 is as recorded.
     #[serde(default = "full", skip_serializing_if = "is_full")]
     pub volume: f32,
+    /// Seconds cut from the beginning of the recording. Needs `sound-trim@1`.
+    #[serde(default, skip_serializing_if = "is_start")]
+    pub trim_in: f32,
+    /// Where in the recording it stops, in seconds; the end when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_out: Option<f32>,
+}
+
+fn is_start(v: &f32) -> bool {
+    *v <= 0.0
 }
 
 fn full() -> f32 {
@@ -92,7 +102,19 @@ impl Audio {
             media: media.into(),
             start: 0,
             volume: 1.0,
+            trim_in: 0.0,
+            trim_out: None,
         }
+    }
+
+    pub fn is_trimmed(&self) -> bool {
+        self.trim_in > 0.0 || self.trim_out.is_some()
+    }
+
+    /// Seconds of the recording that play, at most.
+    pub fn shown_seconds(&self) -> f64 {
+        self.trim_out
+            .map_or(f64::INFINITY, |out| f64::from((out - self.trim_in).max(0.0)))
     }
 }
 

@@ -460,9 +460,15 @@ impl Evaluator {
                     out.push(item);
                 }
             }
-            LayerKind::Group { children } => {
-                self.visit(children, frame, world, opacity, rig, out);
-            }
+            LayerKind::Group { children } => match layer.clip {
+                None => self.visit(children, frame, world, opacity, rig, out),
+                // outside its bar a clip shows nothing
+                Some(clip) => {
+                    if let Some(own) = clip.local(frame) {
+                        self.visit(children, own, world, opacity, rig, out);
+                    }
+                }
+            },
             LayerKind::Switch { children, switch } => {
                 let peeked = if self.peek.is_empty() {
                     None

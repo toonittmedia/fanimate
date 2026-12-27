@@ -5,7 +5,7 @@
 use eframe::egui::{self, Id, Key, RichText, vec2};
 use fanimate_editor::{Action, KeymapKind};
 
-use crate::app::{Discard, Shell, run_unchecked, save};
+use crate::app::{Discard, Shell, StopsAgent, close_after_asking, run_unchecked, save};
 use crate::kit::{self, Backdrop};
 use crate::theme::Theme;
 
@@ -30,6 +30,9 @@ pub fn show(ctx: &egui::Context, shell: &mut Shell) {
     }
     if shell.ui.show_welcome {
         welcome(ctx, shell);
+    }
+    if shell.ui.confirm_stop.is_some() {
+        confirm_stop(ctx, shell);
     }
     if shell.ui.confirm_discard.is_some() {
         confirm_discard(ctx, shell);
@@ -351,6 +354,116 @@ fn unsaved_names(shell: &Shell, pending: Discard) -> Vec<String> {
 }
 
 /// "Change “Rig” to a group? This removes 12 bones and 3 actions."
+/// Which keys the Clear Keyframes dialog is set to remove.
+#[derive(Clone, Copy, PartialEq)]
+pub enum ClearSpan {
+    All,
+    Before,
+    After,
+    Range,
+}
+
+/// What the Clear Keyframes dialog holds while it is open.
+#[derive(Clone)]
+pub struct ClearKeys {
+    whole_project: bool,
+    span: ClearSpan,
+    from: i32,
+    to: i32,
+}
+
+impl ClearKeys {
+    pub fn new(shell: &Shell) -> Self {
+        let doc = &shell.editor.doc;
+        Self {
+            whole_project: shell.editor.selection.is_empty(),
+            span: ClearSpan::All,
+            from: doc.start,
+            to: doc.end,
+        }
+    }
+}
+
+pub fn clear_keys(ctx: &egui::Context, shell: &mut Shell) {
+    let Some(mut form) = shell.ui.clear_keys.clone() else {
+        return;
+    };
+    let p = shell.palette;
+    let now = shell.editor.current_frame();
+    let selected = shell.editor.selection.len();
+    let mut answer: Option<bool> = None;
+    let modal = egui::Modal::new(Id::new("clear-keys")).show(ctx, |ui| {
+        ui.set_width(360.0);
+        ui.label(RichText::new("Clear keyframes").size(16.0).strong());
+        ui.add_space(8.0);
+        ui.label(RichText::new("From").color(p.text_muted));
+        ui.add_enabled_ui(selected > 0, |ui| {
+            let layers = match selected {
+                1 => "The selected layer".to_owned(),
+                n if n > 1 => format!("The {n} selected layers"),
+                _ => "Selected layers (none selected)".to_owned(),
+            };
+            ui.radio_value(&mut form.whole_project, false, layers);
+        });
+        ui.radio_value(
+            &mut form.whole_project,
+            true,
+            "The whole project, camera included",
+        );
+        ui.add_space(8.0);
+        ui.label(RichText::new("Which keyframes").color(p.text_muted));
+        ui.radio_value(&mut form.span, ClearSpan::All, "All of them");
+        ui.radio_value(&mut form.span, ClearSpan::Before, format!("Before frame {now}"));
+        ui.radio_value(&mut form.span, ClearSpan::After, format!("After frame {now}"));
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut form.span, ClearSpan::Range, "Frames");
+            let from = ui.add(egui::DragValue::new(&mut form.from).range(1..=100_000));
+            ui.label("to");
+            let to = ui.add(egui::DragValue::new(&mut form.to).range(1..=100_000));
+            if from.changed() || to.changed() {
+                form.span = ClearSpan::Range;
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(RichText::new("The rest pose on frame 0 stays.").color(p.text_muted));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.add(kit::primary(&p, "Clear")).clicked() {
+                answer = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    if modal.should_close() {
+        answer = Some(false);
+    }
+    match answer {
+        None => shell.ui.clear_keys = Some(form),
+        Some(clear) => {
+            shell.ui.clear_keys = None;
+            if clear {
+                let (from, to) = match form.span {
+                    ClearSpan::All => (1, i32::MAX),
+                    ClearSpan::Before => (1, now - 1),
+                    ClearSpan::After => (now + 1, i32::MAX),
+                    ClearSpan::Range => (form.from, form.to),
+                };
+                // "before frame 1" holds no frame, and must not turn around
+                if to >= from {
+                    shell.editor.clear_keys(form.whole_project, from, to);
+                } else {
+                    shell.editor.set_status(
+                        fanimate_editor::StatusKind::Warning,
+                        "There are no keyframes before that frame",
+                    );
+                }
+            }
+        }
+    }
+}
+
 pub fn confirm_convert(ctx: &egui::Context, shell: &mut Shell) {
     let Some((to, lost)) = shell.ui.confirm_convert.clone() else {
         return;
@@ -393,6 +506,53 @@ pub fn confirm_convert(ctx: &egui::Context, shell: &mut Shell) {
         }
         Some(false) => shell.ui.confirm_convert = None,
         None => {}
+    }
+}
+
+fn confirm_stop(ctx: &egui::Context, shell: &mut Shell) {
+    let Some(pending) = shell.ui.confirm_stop else {
+        return;
+    };
+    let (title, go) = match pending {
+        StopsAgent::Tab(_) => ("The Assistant is still working", "Stop and Close"),
+        StopsAgent::Action(Action::Quit) => ("The Assistant is still working", "Stop and Quit"),
+        StopsAgent::Action(_) => ("The Assistant is still working", "Stop and Continue"),
+    };
+    let mut stop = false;
+    let mut cancel = false;
+    let modal = egui::Modal::new(Id::new("confirm-stop")).show(ctx, |ui| {
+        ui.set_width(340.0);
+        ui.label(RichText::new(title).size(16.0).strong());
+        ui.label(
+            RichText::new("Edits it has made so far stay in the project.").color(shell.palette.text_muted),
+        );
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            stop = ui
+                .add(
+                    egui::Button::new(RichText::new(go).color(shell.palette.on_button))
+                        .fill(shell.palette.button),
+                )
+                .clicked();
+            cancel = ui.button("Cancel").clicked();
+        });
+    });
+    if cancel || modal.should_close() {
+        shell.ui.confirm_stop = None;
+        return;
+    }
+    if !stop {
+        return;
+    }
+    shell.ui.confirm_stop = None;
+    // closing the tab or the program ends its chats, and their agents with them
+    match pending {
+        StopsAgent::Tab(id) => {
+            if let Some(tab) = shell.docs.tab_of(id) {
+                shell.close_tab_after_asking(tab);
+            }
+        }
+        StopsAgent::Action(action) => close_after_asking(ctx, shell, action),
     }
 }
 

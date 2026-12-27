@@ -127,6 +127,13 @@ pub fn export(
         None
     };
     let route = route(s.format, system, ffmpeg.as_ref())?;
+    let clear;
+    let doc = if s.transparent && s.format.has_alpha() {
+        clear = without_page(doc);
+        &clear
+    } else {
+        doc
+    };
     // placed video comes from its own files, all of which must be there
     // before anything is rendered
     let clips =
@@ -189,6 +196,38 @@ pub fn export(
     }
     progress(total, total);
     Ok(())
+}
+
+/// The project with nothing behind its artwork.
+fn without_page(doc: &Document) -> Document {
+    let mut doc = doc.clone();
+    doc.background.a = 0.0;
+    doc
+}
+
+/// One frame at the project's size, as straight-alpha RGBA pixels with their
+/// width and height. `transparent` leaves the page colour out.
+pub fn still(doc: &Document, frame: i32, transparent: bool) -> Result<(Vec<u8>, u32, u32)> {
+    let clear;
+    let doc = if transparent {
+        clear = without_page(doc);
+        &clear
+    } else {
+        doc
+    };
+    let size = Settings::for_doc(doc, Format::Png);
+    let clips = Originals::open(doc, frame, frame, None, None).map_err(ExportError::Source)?;
+    let gpu = Gpu::headless().map_err(|e| ExportError::Render(e.to_string()))?;
+    let mut frames = Frames {
+        gpu: &gpu,
+        target: Offscreen::new(&gpu, size.width, size.height),
+        doc,
+        clips,
+        start: frame,
+    };
+    let pixels = frames.get(0)?;
+    let (w, h) = frames.target.size();
+    Ok((pixels, w, h))
 }
 
 /// Renders frames one after another into the same target.
@@ -491,6 +530,7 @@ mod tests {
 
     fn small(format: Format, frames: i32) -> Settings {
         Settings {
+            transparent: false,
             format,
             width: 64,
             height: 36,

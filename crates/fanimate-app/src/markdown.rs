@@ -426,26 +426,32 @@ pub fn show(ui: &mut Ui, p: &Palette, blocks: &[Block]) {
                 // fills the dialog (a wrapped cell in a grid otherwise sizes
                 // itself to a sliver)
                 let widths = column_widths(header, rows, ui.available_width(), GAP);
-                egui::Grid::new(("markdown-table", n))
-                    .striped(true)
-                    .spacing([GAP, 5.0])
+                // too many columns for a narrow panel scroll sideways inside
+                // the table, and never push the rest of the chat out of view
+                egui::ScrollArea::horizontal()
+                    .id_salt(("markdown-table-scroll", n))
                     .show(ui, |ui| {
-                        for (cell, width) in header.iter().zip(&widths) {
-                            ui.scope(|ui| {
-                                ui.set_width(*width);
-                                show_spans(ui, p, cell, 12.5, true);
+                        egui::Grid::new(("markdown-table", n))
+                            .striped(true)
+                            .spacing([GAP, 5.0])
+                            .show(ui, |ui| {
+                                for (cell, width) in header.iter().zip(&widths) {
+                                    ui.scope(|ui| {
+                                        ui.set_width(*width);
+                                        show_spans(ui, p, cell, 12.5, true);
+                                    });
+                                }
+                                ui.end_row();
+                                for row in rows {
+                                    for (cell, width) in row.iter().zip(&widths) {
+                                        ui.scope(|ui| {
+                                            ui.set_width(*width);
+                                            show_spans(ui, p, cell, 12.5, false);
+                                        });
+                                    }
+                                    ui.end_row();
+                                }
                             });
-                        }
-                        ui.end_row();
-                        for row in rows {
-                            for (cell, width) in row.iter().zip(&widths) {
-                                ui.scope(|ui| {
-                                    ui.set_width(*width);
-                                    show_spans(ui, p, cell, 12.5, false);
-                                });
-                            }
-                            ui.end_row();
-                        }
                     });
                 ui.add_space(6.0);
             }

@@ -26,5 +26,6 @@ Like a brush look? Save it as a style and use it in every project. The **…** m
 ## Layers
 
 - Drag layers to reorder them or drop one into a group.
+- **Flip Horizontal** and **Flip Vertical** mirror a layer, a group or a whole character.
 - Click the eye to hide or show a layer. Double-click a name to rename it.
 - **Layer › Compositing** sets masks, clipping and blend modes like Multiply and Screen.

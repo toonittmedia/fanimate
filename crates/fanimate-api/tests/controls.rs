@@ -356,3 +356,33 @@ fn blinks_bounces_and_camera_moves_write_keys() {
     .unwrap();
     assert!(answer.contains("permission_denied"), "{answer}");
 }
+
+#[test]
+fn a_mouth_set_is_added_flipped_and_its_keys_cleared() {
+    let mut editor = Editor::untitled();
+    let mut api = Api::new(&mut editor);
+    let mouth = id(call(
+        &mut api,
+        "add_mouth_set",
+        json!({"set": "pencil, three-quarter"}),
+    ));
+    assert_eq!(
+        call(&mut api, "flip_layer", json!({"id": mouth, "axis": "horizontal"})),
+        json!(true)
+    );
+    assert!(refused(&mut api, "add_mouth_set", json!({"set": "none"})).contains("Ink brush"));
+    call(
+        &mut api,
+        "set_switch_keys",
+        json!({"layer": mouth, "keys": [{"frame": 5, "show": "D"}]}),
+    );
+    let cleared = id(call(
+        &mut api,
+        "clear_keys",
+        json!({"layer": mouth, "from": 2, "to": 9}),
+    ));
+    assert_eq!(cleared, 1);
+    for topic in ["Ink brush, three-quarter", "Cut paper"] {
+        id(call(&mut api, "add_mouth_set", json!({"set": topic})));
+    }
+}

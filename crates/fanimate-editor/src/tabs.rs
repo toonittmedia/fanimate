@@ -74,6 +74,29 @@ impl<S> Tabs<S> {
         self.active.and_then(|a| self.slots.get(a)).map(|s| s.id)
     }
 
+    /// The id of the tab at `tab`.
+    pub fn id_at(&self, tab: usize) -> Option<u64> {
+        self.slots.get(tab).map(|s| s.id)
+    }
+
+    /// Where the tab with this id is now.
+    pub fn tab_of(&self, id: u64) -> Option<usize> {
+        self.slots.iter().position(|s| s.id == id)
+    }
+
+    /// Lend out a background tab's state; give it back with
+    /// [`Tabs::put_parked_state`] before anything else touches the tabs.
+    pub fn take_parked_state(&mut self, tab: usize) -> Option<S> {
+        self.slots.get_mut(tab)?.state.take()
+    }
+
+    pub fn put_parked_state(&mut self, tab: usize, state: S, info: TabInfo) {
+        if let Some(slot) = self.slots.get_mut(tab) {
+            slot.state = Some(state);
+            slot.info = info;
+        }
+    }
+
     /// Whether the tab with this id is still open.
     pub fn contains_id(&self, id: u64) -> bool {
         self.slots.iter().any(|s| s.id == id)

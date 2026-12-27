@@ -255,6 +255,9 @@ pub struct Settings {
     /// existed replaced files, so a missing value means yes.
     #[serde(default = "replace_by_default", skip_serializing_if = "is_replace")]
     pub overwrite: bool,
+    /// Leave the page colour out, for formats that keep transparency.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transparent: bool,
 }
 
 fn replace_by_default() -> bool {
@@ -276,6 +279,7 @@ impl Settings {
             end: doc.end,
             ffmpeg: None,
             overwrite: true,
+            transparent: false,
         }
     }
 
@@ -302,6 +306,7 @@ impl Settings {
             end: self.end.max(self.start.max(0)),
             ffmpeg: self.ffmpeg.clone(),
             overwrite: self.overwrite,
+            transparent: self.transparent,
         }
     }
 }
@@ -313,6 +318,7 @@ mod tests {
     #[test]
     fn video_sizes_become_even_and_ranges_usable() {
         let s = Settings {
+            transparent: false,
             format: Format::Mp4,
             width: 641,
             height: 0,

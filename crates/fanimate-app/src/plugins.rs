@@ -291,9 +291,11 @@ pub fn menu(ui: &mut egui::Ui, shell: &mut Shell) {
         shell.plugins.refresh();
     }
     if ui.button("Open Plugins Folder").clicked() {
-        if let Some(dir) = fanimate_plugin::user_folder() {
-            let _ = std::fs::create_dir_all(&dir);
-            crate::links::open(&dir.to_string_lossy());
+        let opened = fanimate_plugin::user_folder()
+            .ok_or_else(|| "This computer has no folder for plugins".to_owned())
+            .and_then(|dir| crate::links::open_folder(&dir));
+        if let Err(why) = opened {
+            shell.editor.set_status(StatusKind::Error, why);
         }
         ui.close();
     }

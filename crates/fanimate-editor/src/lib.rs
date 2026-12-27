@@ -8,6 +8,7 @@
 
 mod action;
 mod axis_lock;
+pub mod branding;
 mod editor;
 mod history;
 mod keymap;
@@ -22,9 +23,10 @@ pub use axis_lock::{Axis, AxisLock};
 pub use editor::VideoFile;
 pub use editor::{
     AlignTo, AnimatorProp, BonePart, BoneRef, CaptionImport, ConvertTo, DrawStyle, Editor, Focus, Handle,
-    HandleMods, Loss, MouthCue, Outcome, PAUSE_TO_EDIT, Placement, PointRef, PropValue, RadiusTarget,
-    SOUND_EXTENSIONS, SelectMode, SelectionFrame, ShapeBuilderState, SoundInfo, StatusKind, TxError,
-    parse_rhubarb, path_from_svg, sound_info, sound_to_wav, svg_size,
+    HandleMods, Loss, MOUTH_SET_NAMES, MOUTH_SHAPES, MouthCue, MouthMap, MouthShape, Outcome, PAUSE_TO_EDIT,
+    Placement, PointRef, PropValue, RadiusTarget, SOUND_EXTENSIONS, SelectMode, SelectionFrame,
+    ShapeBuilderState, SoundInfo, StatusKind, TxError, match_mouths, parse_rhubarb, path_from_svg,
+    sound_info, sound_to_wav, svg_size,
 };
 pub use editor::{CameraKey, CameraMove, PresetReport, RunSettings, WalkSettings};
 pub use editor::{Clipboards, KeyRef, KeySelect, KeyTarget};

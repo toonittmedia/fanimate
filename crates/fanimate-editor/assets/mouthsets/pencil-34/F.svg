@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="180" viewBox="0 0 240 180">
+<g id="mouth F">
+<path id="inside" d="M111.9 94.2C113 92.2 115.2 84.5 118.1 82.2C121 79.8 125.4 80.3 128.8 79.9C131.9 79.1 135.5 77.4 137.7 79.1C139.7 80.7 141.2 88.1 141.9 89.9C141.3 92.4 140.3 101.4 138.3 104.9C136.2 108.4 132 110.1 128.8 110.9C125.3 111.3 121 110.9 118.1 108.2C115.2 105.4 113 96.5 111.9 94.2Z" fill="#5d5b66"/>
+<path id="sketch top" d="M109.1 96.2C110.9 93.5 117 83.2 119.9 80.1C122.7 77.1 123 77.6 126.5 78C129.7 78.2 136.8 79.1 138.9 80.7C140.9 82.4 140 87.2 140.1 88.4" fill="none" stroke="#9d9ba4" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path id="sketch bottom" d="M140.1 92.4C140 94.2 141.5 99.7 139.5 102.6C137.5 105.4 129.9 107.9 126.5 109C122.8 109.9 122.7 112.9 119.9 110.1C117 107.4 110.9 95.2 109.1 92.2" fill="none" stroke="#9d9ba4" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+<path id="top" d="M111.9 94.2C113 92.2 115.2 84.5 118.1 82.2C121 79.8 125.4 80.3 128.8 79.9C131.9 79.1 135.5 77.4 137.7 79.1C139.7 80.7 141.2 88.1 141.9 89.9" fill="none" stroke="#3b3a40" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path id="bottom" d="M141.9 89.9C141.3 92.4 140.3 101.4 138.3 104.9C136.2 108.4 132 110.1 128.8 110.9C125.3 111.3 121 110.9 118.1 108.2C115.2 105.4 113 96.5 111.9 94.2" fill="none" stroke="#3b3a40" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+<path id="crease left" d="M102.5 86.1C103.3 87.5 107 91.5 107.2 94.2C107.4 96.9 104.1 100.9 103.5 102.2" fill="none" stroke="#3b3a40" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<path id="crease right" d="M147.7 80C147.3 81.7 145 87 144.9 90C144.8 93 146.8 96.9 147.2 98.2" fill="none" stroke="#3b3a40" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+</svg>

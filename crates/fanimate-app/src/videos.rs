@@ -52,6 +52,8 @@ pub struct Ask {
     pub reply: Option<Sender<Option<String>>>,
     /// How often Stop had been pressed when it was asked for.
     pub stops: u32,
+    /// The conversation that asked.
+    pub session: u32,
     pub since: Instant,
 }
 
@@ -351,14 +353,15 @@ pub fn import(shell: &mut Shell, path: &Path) -> bool {
 
 /// Put an attached video on the canvas for the Assistant, answering its call
 /// when the layer is there. An error means nothing was started.
-pub fn place_for_assistant(shell: &mut Shell, path: &Path, ask: Ask) -> Result<(), (String, Ask)> {
+pub fn place_for_assistant(shell: &mut Shell, path: &Path, ask: Ask) -> Result<(), Box<(String, Ask)>> {
     if shell.videos.cache.is_none() {
-        return Err(("there is nowhere to prepare the video".into(), ask));
+        return Err(Box::new(("there is nowhere to prepare the video".into(), ask)));
     }
     if fanimate_export::ffmpeg::find(shell.video.chosen.as_deref()).is_none() {
-        return Err((VideoError::NoFfmpeg.to_string(), ask));
+        return Err(Box::new((VideoError::NoFfmpeg.to_string(), ask)));
     }
-    let purpose = Purpose::Asked(Project::of(shell), Box::new(ask));
+    // the chat's own project, which is not the tab in front when it works behind
+    let purpose = Purpose::Asked(Project(shell.assistant.project), Box::new(ask));
     shell.videos.queue.push_back(Order {
         path: path.to_path_buf(),
         purpose,
@@ -627,32 +630,20 @@ fn waits(purpose: &Purpose, playing: bool) -> bool {
 
 fn place(shell: &mut Shell) {
     place_sounds(shell);
+    place_asked(shell);
     if shell.videos.waiting.is_empty() || shell.docs.home_front() {
         return;
     }
     let here = Project::of(shell);
     let mut rest = Vec::new();
     for (purpose, built) in std::mem::take(&mut shell.videos.waiting) {
-        // the Assistant's own edits stop playback, as its other calls do
-        if !matches!(purpose, Purpose::Asked(..)) && waits(&purpose, shell.editor.playing) {
+        if waits(&purpose, shell.editor.playing) {
             rest.push((purpose, built));
             continue;
         }
         let result = match &purpose {
             Purpose::Import(p) if *p == here => shell.editor.import_video(built.file).map(|_| ()),
             Purpose::Relink(p, id) if *p == here => shell.editor.relink_video(*id, built.file),
-            Purpose::Asked(p, ask) if *p == here => {
-                let mut ask = (**ask).clone();
-                let result = if ask.stops != shell.assistant.stops {
-                    Err(("unavailable", "stopped by the user".into()))
-                } else if let Some(why) = assistant::unavailable(shell) {
-                    Err(("permission_denied", why))
-                } else {
-                    assistant::calls::place_video(shell, built.file, ask.name.as_deref(), ask.origin)
-                };
-                ask.answer(result);
-                Ok(())
-            }
             // for whichever project is in front: another one asks again
             // when it comes forward
             Purpose::Read(waiting) => {
@@ -670,6 +661,36 @@ fn place(shell: &mut Shell) {
         }
     }
     shell.videos.waiting = rest;
+}
+
+/// What a chat asked for goes into that chat's own project, whether or not it
+/// is the one in front.
+fn place_asked(shell: &mut Shell) {
+    let (asked, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut shell.videos.waiting)
+        .into_iter()
+        .partition(|(purpose, _)| matches!(purpose, Purpose::Asked(..)));
+    shell.videos.waiting = rest;
+    for (purpose, built) in asked {
+        let Purpose::Asked(_, ask) = purpose else { continue };
+        let mut ask = *ask;
+        let session = ask.session;
+        let found = assistant::as_chat(shell, session, |shell| {
+            let result = if assistant::stops_of(shell, ask.session) != Some(ask.stops) {
+                Err(("unavailable", "stopped by the user".into()))
+            } else if let Some(why) = assistant::unavailable(shell) {
+                Err(("permission_denied", why))
+            } else {
+                assistant::calls::place_video(shell, built.file, ask.name.as_deref(), ask.origin)
+            };
+            ask.answer(result);
+        });
+        // a closed chat took its agent with it, so nothing waits for an answer
+        if !found {
+            shell
+                .editor
+                .set_status(StatusKind::Warning, "A video was not placed: its chat was closed");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -704,6 +725,7 @@ mod tests {
             request: json!({"jsonrpc": "2.0", "id": 1, "method": "place_video"}),
             reply: Some(reply),
             stops: 0,
+            session: 0,
             since: Instant::now(),
         };
         let mut videos = Videos::default();
@@ -727,6 +749,7 @@ mod tests {
             request: json!({"jsonrpc": "2.0", "id": 1, "method": "place_video"}),
             reply: Some(reply),
             stops: 0,
+            session: 0,
             since,
         };
         ask.answer_if_slow(since + Duration::from_secs(5));

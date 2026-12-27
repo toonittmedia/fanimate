@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="180" viewBox="0 0 240 180">
+<g id="mouth X">
+<path id="line" d="M80 86C83.5 87.7 93.7 94 101 96C108.3 98 116.5 98.5 124 98C131.5 97.5 139.3 95.8 146 93C152.7 90.2 161 83 164 81" fill="none" stroke="#14111a" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+<path id="dimple left" d="M78 77C78.2 78.5 78 83.3 79 86C80 88.7 83.2 91.8 84 93" fill="none" stroke="#14111a" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+<path id="dimple right" d="M158 73C159.2 74.3 163.5 78.2 165 81C166.5 83.8 166.7 88.5 167 90" fill="none" stroke="#14111a" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+</svg>

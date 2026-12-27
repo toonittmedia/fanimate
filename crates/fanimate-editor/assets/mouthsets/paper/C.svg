@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="180" viewBox="0 0 240 180">
+<g id="mouth C">
+<path id="lips" d="M64 79L87 66L157 64L178 76L159 115L112 123L83 116Z" fill="#e8604c"/>
+<path id="inside" d="M72 86L95 73L149 71L170 83L151 108L120 116L91 109Z" fill="#2c1e3f"/>
+<path id="tongue" d="M91 109L120 116L151 108L143 103.5L134 106.3L106 105.6L99 104.5Z" fill="#f49a8a"/>
+<path id="teeth" d="M95 73L122 75L149 71L146 82L99 86Z" fill="#fdf6e8"/>
+</g>
+</svg>

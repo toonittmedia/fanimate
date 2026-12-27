@@ -217,6 +217,42 @@ pub fn resting_switch(doc: &mut Document, name: &str, children: Vec<Layer>) -> L
     ))
 }
 
+macro_rules! mouth_set {
+    ($name:literal, $folder:literal) => {
+        MouthStyle {
+            name: $name,
+            svgs: [
+                include_str!(concat!("../../assets/mouthsets/", $folder, "/A.svg")),
+                include_str!(concat!("../../assets/mouthsets/", $folder, "/B.svg")),
+                include_str!(concat!("../../assets/mouthsets/", $folder, "/C.svg")),
+                include_str!(concat!("../../assets/mouthsets/", $folder, "/D.svg")),
+                include_str!(concat!("../../assets/mouthsets/", $folder, "/E.svg")),
+                include_str!(concat!("../../assets/mouthsets/", $folder, "/F.svg")),
+                include_str!(concat!("../../assets/mouthsets/", $folder, "/G.svg")),
+                include_str!(concat!("../../assets/mouthsets/", $folder, "/H.svg")),
+                include_str!(concat!("../../assets/mouthsets/", $folder, "/X.svg")),
+            ],
+        }
+    };
+}
+
+/// The sets Layer > Add Mouth Set inserts, written by
+/// `scripts/template-art/mouth-sets.mjs`, in the order of
+/// [`MOUTH_SET_NAMES`](crate::MOUTH_SET_NAMES).
+pub const SETS: [MouthStyle; 11] = [
+    mouth_set!("Ink brush", "ink"),
+    mouth_set!("Pencil", "pencil"),
+    mouth_set!("Full lips", "lips"),
+    mouth_set!("Rubber hose", "hose"),
+    mouth_set!("Side view", "side"),
+    mouth_set!("Cut paper", "paper"),
+    mouth_set!("Ink brush, three-quarter", "ink-34"),
+    mouth_set!("Pencil, three-quarter", "pencil-34"),
+    mouth_set!("Full lips, three-quarter", "lips-34"),
+    mouth_set!("Rubber hose, three-quarter", "hose-34"),
+    mouth_set!("Cut paper, three-quarter", "paper-34"),
+];
+
 /// The layers of a scene's SVG (a back or front file), as vector layers.
 pub fn set_layers(doc: &mut Document, name: &str, svg_text: &str) -> Vec<Layer> {
     svg::bundled(name, svg_text)

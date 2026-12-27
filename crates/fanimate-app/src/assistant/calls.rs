@@ -19,6 +19,7 @@ use fanimate_export::snapshot::{self, Request, Snapshot};
 use fanimate_render::Gpu;
 use serde_json::{Value, json};
 
+use super::coordinate;
 use super::message::{Kind, is_picture};
 use super::references::{self, drawable};
 use super::{Assistant, Change, Entry, Origin, Picture, refusal};
@@ -38,6 +39,8 @@ pub fn handles(method: &str) -> bool {
             | "look_assets"
             | "place_asset"
             | "search_artwork"
+            | "board"
+            | "post_note"
     )
 }
 
@@ -107,6 +110,17 @@ pub fn handle(
     }
     let title = looked(&method, &params);
     let result = match method.as_str() {
+        "board" => {
+            shell.assistant.note_look(title.clone());
+            Ok(coordinate::board(shell))
+        }
+        "post_note" => match params["note"].as_str() {
+            Some(note) => {
+                shell.assistant.note_look(title.clone());
+                Ok(coordinate::post(shell, note))
+            }
+            None => Err(bad("\"note\" is what to tell the others")),
+        },
         "place_picture" => place_picture(shell, &params, origin),
         "place_video" => return place_attached_video(shell, request, &params, origin, reply),
         "place_asset" => place_asset(shell, &params, origin),
@@ -142,6 +156,8 @@ pub fn handle(
 fn looked(method: &str, params: &Value) -> String {
     match method {
         "inspect_attachment" => "Looked at an attachment".to_owned(),
+        "board" => "Read what the other chats are doing".to_owned(),
+        "post_note" => "Left a note for the other chats".to_owned(),
         "list_assets" => match params["path"].as_str().or_else(|| params["query"].as_str()) {
             Some(what) => format!("Looked in your asset folders: {what}"),
             None => "Looked at your asset folders".to_owned(),
@@ -160,7 +176,10 @@ fn edit(
     let editor = &mut shell.editor;
     editor.playing = false;
     let before = editor.history.cursor();
+    let prints = fanimate_agent::board::prints(&editor.doc);
     let (id, text) = work(editor)?;
+    coordinate::hold(shell, &prints);
+    let editor = &mut shell.editor;
     let after = editor.history.cursor();
     let change = Change {
         step: Step {
@@ -250,12 +269,14 @@ fn place_attached_video(
         request: request.clone(),
         reply: Some(reply),
         stops: shell.assistant.stops,
+        session: shell.assistant.serial,
         since: std::time::Instant::now(),
     };
-    if let Err((why, ask)) = crate::videos::place_for_assistant(shell, &path, ask)
-        && let Some(reply) = ask.reply
-    {
-        let _ = reply.send(line(request, Err(("unavailable", why))));
+    if let Err(failed) = crate::videos::place_for_assistant(shell, &path, ask) {
+        let (why, ask) = *failed;
+        if let Some(reply) = ask.reply {
+            let _ = reply.send(line(request, Err(("unavailable", why))));
+        }
     }
 }
 
@@ -779,6 +800,7 @@ pub fn art_news(ctx: &egui::Context, shell: &mut Shell) {
                     // its project is behind another: wait until it is in front
                     Some(tab)
                         if shell.docs.contains_id(tab)
+                            && !(shell.assistant.serving && shell.assistant.project == Some(tab))
                             && (shell.docs.home_front() || shell.docs.active_id() != Some(tab)) =>
                     {
                         let held = ArtNews::Picture(id, at, Some(tab), bytes);

@@ -1,9 +1,10 @@
 //! Clips on timeline rows. A video layer is a bar over the frames it shows,
 //! with its sound drawn in it: dragging the bar moves the clip, dragging
-//! either end trims it. A sound layer's bar is dragged to move its start.
+//! either end trims it. Sound layers and clips of other projects work the
+//! same way.
 
 use eframe::egui::{self, CursorIcon, Id, Rect, Sense, Stroke, pos2, vec2};
-use fanimate_core::{Frame, LayerId, LayerKind, Video};
+use fanimate_core::{ClipTime, Frame, LayerId, LayerKind, Video};
 
 use crate::app::Shell;
 
@@ -147,24 +148,28 @@ pub fn show(
     answers
 }
 
-/// Where a drag of a sound began: its start frame and the pointer.
+/// A sound as it was when a drag began, and where the pointer took hold.
 #[derive(Clone, Copy)]
 struct SoundDrag {
+    part: Part,
     start: Frame,
+    from: f32,
+    to: Option<f32>,
     from_x: f32,
-    /// The undo step is made on the first frame the sound actually moves.
+    /// The undo step is made on the first frame the sound actually changes.
     moved: bool,
 }
 
-/// Drag a sound layer along its row to change the frame it starts on. The
-/// row has already drawn the waveform; `frames` is how long it is.
+/// Drag a sound layer along its row to move it, or an end of it to trim. The
+/// row has already drawn the waveform; `part` is (frames cut from the start,
+/// frames shown, frames in the whole recording).
 pub fn sound(
     ui: &mut egui::Ui,
     shell: &mut Shell,
     id: LayerId,
     keys: Rect,
     x_of: &impl Fn(f32) -> f32,
-    frames: usize,
+    (skip, shown, all): (usize, usize, usize),
 ) {
     let Some(layer) = shell.editor.doc.find(id) else {
         return;
@@ -172,55 +177,206 @@ pub fn sound(
     let LayerKind::Audio(a) = &layer.kind else {
         return;
     };
-    let (start, volume) = (a.start, a.volume);
+    let (start, from, to) = (a.start, a.trim_in, a.trim_out);
     let label = crate::theme::label_color(layer.shown_label());
     let half = (x_of(1.0) - x_of(0.0)) / 2.0;
-    let bar = Rect::from_min_max(
-        pos2(x_of(start as f32) - half, keys.top() + 3.0),
-        pos2(
-            x_of((start as f32) + frames.saturating_sub(1) as f32) + half,
-            keys.bottom() - 3.0,
-        ),
-    );
+    let bar = bar_over(keys, x_of, start, shown as Frame);
     ui.painter_at(keys)
         .rect_stroke(bar, 3.0, Stroke::new(1.0, label), egui::StrokeKind::Inside);
-    let area = bar.intersect(keys);
-    if area.width() <= 0.0 || shell.editor.playing || shell.editor.is_locked(id) {
+    if shell.editor.playing || shell.editor.is_locked(id) {
         return;
     }
-    let drag_id = Id::new(("tl-sound", id));
-    let r = ui.interact(area, drag_id, Sense::click_and_drag());
-    if r.clicked() {
-        shell.editor.select(id, fanimate_editor::SelectMode::Replace);
-    }
-    if r.drag_started_by(egui::PointerButton::Primary) {
-        let from_x = ui
-            .input(|i| i.pointer.press_origin())
-            .map_or(area.center().x, |p| p.x);
-        shell.editor.select(id, fanimate_editor::SelectMode::Replace);
-        let drag = SoundDrag {
-            start,
-            from_x,
-            moved: false,
-        };
-        ui.data_mut(|d| d.insert_temp(drag_id, drag));
-    }
-    if r.dragged_by(egui::PointerButton::Primary)
-        && let Some(at) = r.interact_pointer_pos()
-        && let Some(mut drag) = ui.data(|d| d.get_temp::<SoundDrag>(drag_id))
-    {
-        let by = ((at.x - drag.from_x) / (2.0 * half).max(0.01)).round() as Frame;
-        let to = drag.start.saturating_add(by);
-        if to != start {
-            if !drag.moved {
-                shell.editor.checkpoint("Move sound");
-                drag.moved = true;
-                ui.data_mut(|d| d.insert_temp(drag_id, drag));
-            }
-            shell.editor.set_audio(id, to, volume);
+    let fps = shell.editor.doc.fps.max(1.0);
+    for (i, (part, area)) in parts(bar).into_iter().enumerate() {
+        let drag_id = Id::new(("tl-sound", id, i));
+        let area = area.intersect(keys);
+        if area.width() <= 0.0 && !ui.ctx().is_being_dragged(drag_id) {
+            continue;
         }
+        let mut r = ui.interact(area, drag_id, Sense::click_and_drag());
+        if part != Part::Body {
+            r = r.on_hover_and_drag_cursor(CursorIcon::ResizeHorizontal);
+        }
+        if r.clicked() {
+            shell.editor.select(id, fanimate_editor::SelectMode::Replace);
+        }
+        if r.drag_started_by(egui::PointerButton::Primary) {
+            let from_x = ui
+                .input(|i| i.pointer.press_origin())
+                .map_or(area.center().x, |p| p.x);
+            shell.editor.select(id, fanimate_editor::SelectMode::Replace);
+            let drag = SoundDrag {
+                part,
+                start,
+                from,
+                to,
+                from_x,
+                moved: false,
+            };
+            ui.data_mut(|d| d.insert_temp(drag_id, drag));
+        }
+        if r.dragged_by(egui::PointerButton::Primary)
+            && let Some(at) = r.interact_pointer_pos()
+            && let Some(mut drag) = ui.data(|d| d.get_temp::<SoundDrag>(drag_id))
+        {
+            let by = ((at.x - drag.from_x) / (2.0 * half).max(0.01)).round() as Frame;
+            let whole = all as f32 / fps;
+            let end = drag.to.unwrap_or(whole);
+            let (new_start, new_from, new_to) = match drag.part {
+                Part::Body => (drag.start.saturating_add(by), drag.from, drag.to),
+                Part::Left => {
+                    // the right end stays where it is
+                    let cut = (drag.from + by as f32 / fps).clamp(0.0, (end - 1.0 / fps).max(0.0));
+                    let moved = ((cut - drag.from) * fps).round() as Frame;
+                    (drag.start.saturating_add(moved), cut, drag.to)
+                }
+                Part::Right => {
+                    let stop = (end + by as f32 / fps).clamp(drag.from + 1.0 / fps, whole);
+                    (drag.start, drag.from, (stop < whole - 0.5 / fps).then_some(stop))
+                }
+            };
+            if (new_start, new_from, new_to) != (start, from, to) {
+                if !drag.moved {
+                    shell.editor.checkpoint(match drag.part {
+                        Part::Body => "Move sound",
+                        _ => "Trim sound",
+                    });
+                    drag.moved = true;
+                    ui.data_mut(|d| d.insert_temp(drag_id, drag));
+                }
+                shell.editor.trim_audio(id, new_start, new_from, new_to);
+            }
+        }
+        r.on_hover_text(match part {
+            Part::Body => {
+                let cut = if skip > 0 || shown < all { ", trimmed" } else { "" };
+                format!("Starts on frame {start}{cut}. Drag to move")
+            }
+            _ => "Drag to trim".to_owned(),
+        });
     }
-    r.on_hover_text(format!("Starts on frame {start}. Drag to move the sound"));
+}
+
+/// The bar over `length` frames from `start`.
+fn bar_over(keys: Rect, x_of: &impl Fn(f32) -> f32, start: Frame, length: Frame) -> Rect {
+    let half = (x_of(1.0) - x_of(0.0)) / 2.0;
+    Rect::from_min_max(
+        pos2(x_of(start as f32) - half, keys.top() + 3.0),
+        pos2(
+            x_of(start as f32 + (length - 1).max(0) as f32) + half,
+            keys.bottom() - 3.0,
+        ),
+    )
+}
+
+/// A bar's three handles. The ends come after the body, so they win where
+/// they overlap.
+fn parts(bar: Rect) -> [(Part, Rect); 3] {
+    let ends = vec2(END.min(bar.width() / 3.0), bar.height());
+    [
+        (Part::Body, bar),
+        (Part::Left, Rect::from_min_size(bar.min, ends)),
+        (
+            Part::Right,
+            Rect::from_min_size(pos2(bar.right() - ends.x, bar.top()), ends),
+        ),
+    ]
+}
+
+/// The bar of a layer that plays on its own timing (a project brought in as a
+/// clip): drag to move it, its start to trim, its end to shorten or repeat.
+pub fn clip(
+    ui: &mut egui::Ui,
+    shell: &mut Shell,
+    id: LayerId,
+    keys: Rect,
+    x_of: &impl Fn(f32) -> f32,
+    marked: &[Frame],
+) -> Vec<egui::Response> {
+    let mut answers = Vec::new();
+    let Some(layer) = shell.editor.doc.find(id) else {
+        return answers;
+    };
+    let Some(now) = layer.clip else {
+        return answers;
+    };
+    let label = crate::theme::label_color(layer.shown_label());
+    let p = shell.palette;
+    let half = (x_of(1.0) - x_of(0.0)) / 2.0;
+    let bar = bar_over(keys, x_of, now.start, now.length);
+    let painter = ui.painter_at(keys);
+    painter.rect_filled(bar, 3.0, label.gamma_multiply(0.45));
+    painter.rect_stroke(bar, 3.0, Stroke::new(1.0, label), egui::StrokeKind::Inside);
+    // a line where each repeat begins
+    let pass = now.cycle as f32 / now.rate;
+    let mut at = (now.cycle - now.offset % now.cycle) as f32 / now.rate;
+    while at < now.length as f32 && pass >= 1.0 {
+        let x = x_of(now.start as f32 + at) - half;
+        painter.vline(x, bar.y_range(), Stroke::new(1.0, p.text));
+        at += pass;
+    }
+    for x in [bar.left() + 2.0, bar.right() - 2.0] {
+        painter.vline(x, bar.y_range().shrink(3.0), Stroke::new(2.0, p.text));
+    }
+    if shell.editor.is_locked(id) || shell.editor.playing {
+        return answers;
+    }
+    let on_key = ui.input(|i| i.pointer.interact_pos()).is_some_and(|at| {
+        (at.y - keys.center().y).abs() <= 7.0 && marked.iter().any(|f| (x_of(*f as f32) - at.x).abs() <= 6.0)
+    });
+    for (i, (part, area)) in parts(bar).into_iter().enumerate() {
+        let drag_id = Id::new(("tl-clip", id, i));
+        let held = ui.ctx().is_being_dragged(drag_id);
+        let area = area.intersect(keys);
+        if (area.width() <= 0.0 || on_key) && !held {
+            continue;
+        }
+        let mut r = ui.interact(area, drag_id, Sense::click_and_drag());
+        if part != Part::Body {
+            r = r.on_hover_and_drag_cursor(CursorIcon::ResizeHorizontal);
+        }
+        if r.clicked() {
+            shell.editor.select(id, fanimate_editor::SelectMode::Replace);
+        }
+        if r.drag_started_by(egui::PointerButton::Primary) {
+            let from_x = ui
+                .input(|i| i.pointer.press_origin())
+                .map_or(area.center().x, |p| p.x);
+            shell.editor.checkpoint(if part == Part::Body {
+                "Move clip"
+            } else {
+                "Trim clip"
+            });
+            shell.editor.select(id, fanimate_editor::SelectMode::Replace);
+            ui.data_mut(|d| d.insert_temp(drag_id, (now, from_x)));
+        }
+        if r.dragged_by(egui::PointerButton::Primary)
+            && let Some(at) = r.interact_pointer_pos()
+            && let Some((was, from_x)) = ui.data(|d| d.get_temp::<(ClipTime, f32)>(drag_id))
+        {
+            let by = ((at.x - from_x) / (2.0 * half).max(0.01)).round() as Frame;
+            let mut to = was;
+            match part {
+                Part::Body => to.start = was.start.saturating_add(by),
+                Part::Left => {
+                    // the right end stays where it is
+                    let cut = (was.offset + (by as f32 * was.rate).round() as Frame).max(0);
+                    let moved = (((cut - was.offset) as f32 / was.rate).round() as Frame).min(was.length - 1);
+                    to.offset = cut;
+                    to.start = was.start.saturating_add(moved);
+                    to.length = was.length - moved;
+                }
+                Part::Right => to.length = (was.length + by).max(1),
+            }
+            shell.editor.set_clip(id, to);
+        }
+        answers.push(r.on_hover_text(match part {
+            Part::Body => "Drag to move the clip",
+            Part::Left => "Drag to trim",
+            Part::Right => "Drag to shorten or repeat",
+        }));
+    }
+    answers
 }
 
 /// The clip `moved` frames from where the drag began.

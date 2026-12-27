@@ -30,6 +30,8 @@ pub enum Kind {
     Otio,
     /// The frame at the playhead as raster and picture layers for a painting program.
     OpenRaster,
+    /// The frame at the playhead as a PNG, with or without the page colour.
+    Png { transparent: bool },
 }
 
 /// An export in progress.
@@ -86,6 +88,10 @@ pub fn start(shell: &mut Shell, kind: Kind) {
             .set_title("Export paint layers as OpenRaster")
             .set_file_name(format!("{name}.ora"))
             .add_filter("OpenRaster", &["ora"]),
+        Kind::Png { .. } => dialog
+            .set_title("Export this frame as PNG")
+            .set_file_name(format!("{name}.png"))
+            .add_filter("PNG", &["png"]),
     };
     let Some(path) = dialog.save_file() else {
         return;
@@ -101,6 +107,7 @@ pub fn start(shell: &mut Shell, kind: Kind) {
         Kind::Runtime => "Runtime file",
         Kind::Otio => "Timeline",
         Kind::OpenRaster => "OpenRaster",
+        Kind::Png { .. } => "PNG",
     };
     std::thread::spawn(move || {
         let _ = tx.send(run(kind, &doc, frame, &path));
@@ -148,6 +155,19 @@ fn run(
 ) -> Result<(String, Report), String> {
     let write = |bytes: &[u8]| std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()));
     match kind {
+        Kind::Png { transparent } => {
+            let (rgba, w, h) = fanimate_export::still(doc, frame, transparent).map_err(|e| e.to_string())?;
+            image::save_buffer_with_format(
+                path,
+                &rgba,
+                w,
+                h,
+                image::ExtendedColorType::Rgba8,
+                image::ImageFormat::Png,
+            )
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok((format!("Exported frame {frame} as PNG"), Report::default()))
+        }
         Kind::Svg => {
             let (text, report) = svg::frame(doc, frame as f32);
             write(text.as_bytes())?;

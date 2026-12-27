@@ -16,6 +16,7 @@ pub mod boolean;
 pub mod brush;
 pub mod captions;
 pub mod cleanup;
+pub mod clip;
 pub mod color;
 pub mod compositing;
 pub mod easing;
@@ -54,6 +55,7 @@ pub use anim::{Channel, Frame, Interpolation, Key, Keying, LoopMode, REST_FRAME}
 pub use bones::{Bone, GestureRecord, MAX_GESTURE_RECORDS, Skeleton};
 pub use boolean::BoolOp;
 pub use brush::{BrushOptions, BrushSample, Stabiliser};
+pub use clip::ClipTime;
 pub use color::Color;
 pub use compositing::{Blend, Composite, Ink, MaskRole, ROOT_SCOPE, Scope, ScopeId, ScopeKind};
 pub use easing::{Bezier, Easing};

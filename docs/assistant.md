@@ -72,6 +72,23 @@ Pictures and sheets are kept in Fanimate's data folder for a day, because some a
 
 You can write the next message while it works; it is sent when the current one is done. **Stop** ends the message being worked on, and anything the agent still tries to change after that is refused.
 
+## Several chats at once
+
+A chat belongs to the project it was started on and keeps working when you switch tabs or minimise Fanimate. The Assistant button and the tabs show which are working, waiting for you or done, and the chat list names them under "Running now".
+
+Chats on one project edit the same document, so they keep out of each other's way:
+
+- A chat that changes a layer (or the camera) holds it until its task ends. Another chat that tries to change it is told who has it and works on something else. The Layers panel marks a held layer.
+- You are never locked out. When you change a held layer, the chat holding it is told, and reads it again before it changes it.
+- Each chat can leave a short note saying what it is doing. The others read it, and so do you, in "Running now".
+- While another chat holds something, an agent can undo only its own last step.
+
+Fanimate does not split a job between agents: you start each chat and say what it does.
+
+**Notifications.** When Fanimate is not in front and a chat finishes or needs an answer, the taskbar button flashes and the system shows a notification with the project's name. Turn them off in your system's notification settings.
+
+**Closing.** Closing a tab or quitting while a chat is working asks first.
+
 ## What a message sends
 
 Your words, the attachments you add and what the model asks to see of them or of your asset folders, the project's name, size, frame rate and frame range, the playhead frame, the names and ids of the selected layers and of those named with `@`, and whatever the model then asks to look at through the read tools (the layer list, a layer's keys and so on). The line under the message box ("Context: Title, frame 12") says what a message is about. Nothing is sent until you press Send, and no project file is uploaded. Artwork search, when you allow it, sends the search words to Openverse and downloads the pictures you pick. Fanimate itself sends nothing else and has no telemetry. What a provider does with what it receives is governed by that provider's own terms.

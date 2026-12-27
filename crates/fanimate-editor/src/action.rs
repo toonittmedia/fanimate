@@ -52,6 +52,8 @@ pub enum Action {
     SaveAsFolder,
     /// A copy of the project and its videos, to send to someone.
     PackageProject,
+    /// Copy another project in as a clip on the timeline.
+    AddClip,
     /// Import pictures, Photoshop or SVG files, or sound.
     Import,
     /// Numbered pictures as one layer showing one a frame.
@@ -63,6 +65,8 @@ pub enum Action {
     /// Write the selected caption layer as an SRT or WebVTT file.
     ExportCaptions,
     /// The frame at the playhead as an SVG picture.
+    /// The frame at the playhead as a picture; true leaves the page colour out.
+    ExportPng(bool),
     ExportSvgFrame,
     /// The animation as a Lottie or dotLottie, for the web and phones.
     ExportLottie,
@@ -113,6 +117,12 @@ pub enum Action {
     DeleteLayers,
     SelectAll,
     SelectNone,
+    /// Every key of the selected layers.
+    SelectLayerKeys,
+    /// Ask which keys to remove, then remove them.
+    ClearKeys,
+    PasteCameraKeys,
+    PinToScreen,
     Rename,
     /// Finish the path being drawn with the Pen tool.
     FinishPath,
@@ -229,6 +239,12 @@ pub enum Action {
     NewDrawing,
     /// Show child n of the selected switch layer from the current frame.
     SetSwitch(usize),
+    /// Insert drawn mouth set N (see `MOUTH_SET_NAMES`).
+    AddMouthSet(u8),
+    /// Mirror the selected layers left to right.
+    FlipHorizontal,
+    /// Mirror the selected layers top to bottom.
+    FlipVertical,
     /// Key the selected switch layer's mouths from a sound, with Rhubarb.
     LipSync,
     /// The sub-layer the tools draw on in frame-by-frame layers.
@@ -399,6 +415,10 @@ impl Action {
                 | DeleteKey
                 | NewDrawing
                 | SetSwitch(_)
+                | AddMouthSet(_)
+                | AddClip
+                | FlipHorizontal
+                | FlipVertical
                 | LipSync
                 | SetInterpolation(_)
                 | AddChannelKey(_)
@@ -425,6 +445,9 @@ impl Action {
                 | Bounce
                 | CameraMove(_)
                 | ResetCamera
+                | ClearKeys
+                | PasteCameraKeys
+                | PinToScreen
                 | ConvertLayerType(_)
                 | ConfirmConvertLayerType(_)
                 | PickPivot
@@ -463,11 +486,14 @@ impl Action {
             SaveAs => "Save As…",
             SaveAsFolder => "Save As Folder…",
             PackageProject => "Package Project…",
+            AddClip => "Add Project as Clip…",
             Import => "Import…",
             ImportSequence => "Import Picture Sequence…",
             ImportCaptions => "Import Captions…",
             RelinkVideo => "Relink Video…",
             ExportCaptions => "Export Captions…",
+            ExportPng(false) => "With Background…",
+            ExportPng(true) => "Transparent Background…",
             ExportSvgFrame => "Export Frame as SVG…",
             ExportLottie => "Export as Lottie…",
             ExportSpriteSheet => "Export Sprite Sheet…",
@@ -497,6 +523,10 @@ impl Action {
             DeleteLayers => "Delete Layer",
             SelectAll => "Select All Layers",
             SelectNone => "Select None",
+            SelectLayerKeys => "Select Keyframes of Selected Layers",
+            ClearKeys => "Clear Keyframes…",
+            PasteCameraKeys => "Paste Camera Keys onto Layer",
+            PinToScreen => "Pin Layer to Screen",
             Rename => "Rename Layer",
             FinishPath => "Finish Path",
             Union => "Union Shapes",
@@ -533,6 +563,20 @@ impl Action {
             ClearTextPath => "Remove Text Path",
             RestyleCaptions => "Restyle All Captions",
             SetSwitch(_) => "Show This Layer",
+            FlipHorizontal => "Flip Horizontal",
+            FlipVertical => "Flip Vertical",
+            AddMouthSet(0) => "Add Mouth Set: Ink Brush",
+            AddMouthSet(1) => "Add Mouth Set: Pencil",
+            AddMouthSet(2) => "Add Mouth Set: Full Lips",
+            AddMouthSet(3) => "Add Mouth Set: Rubber Hose",
+            AddMouthSet(4) => "Add Mouth Set: Side View",
+            AddMouthSet(5) => "Add Mouth Set: Cut Paper",
+            AddMouthSet(6) => "Add Mouth Set: Ink Brush, Three-Quarter",
+            AddMouthSet(7) => "Add Mouth Set: Pencil, Three-Quarter",
+            AddMouthSet(8) => "Add Mouth Set: Full Lips, Three-Quarter",
+            AddMouthSet(9) => "Add Mouth Set: Rubber Hose, Three-Quarter",
+            AddMouthSet(10) => "Add Mouth Set: Cut Paper, Three-Quarter",
+            AddMouthSet(_) => "Add Mouth Set",
             LipSync => "Lip Sync from Sound…",
             NewDrawing => "New Blank Drawing",
             SetPart(p) => match p {
@@ -649,14 +693,18 @@ impl Action {
         match self {
             New | NewPreset(_) | Open | OpenOther | OpenSample(_) | OpenFolder | CloseDocument
             | CloseOtherDocuments | NextDocument | PreviousDocument | ShowHome | Save | SaveAs
-            | SaveAsFolder | PackageProject | Import | ImportSequence | ImportCaptions | RelinkVideo
-            | ExportCaptions | ExportSvgFrame | ExportLottie | ExportSpriteSheet | ExportAnimatedSvg
-            | ExportRuntime | ExportOtio | ExportOpenRaster | ExportVideo | RenderQueue
-            | RenderPreviewFrame | CheckForUpdates | InstallUpdate | Quit => "File",
+            | SaveAsFolder | PackageProject | AddClip | Import | ImportSequence | ImportCaptions
+            | RelinkVideo | ExportPng(_) | ExportCaptions | ExportSvgFrame | ExportLottie
+            | ExportSpriteSheet | ExportAnimatedSvg | ExportRuntime | ExportOtio | ExportOpenRaster
+            | ExportVideo | RenderQueue | RenderPreviewFrame | CheckForUpdates | InstallUpdate | Quit => {
+                "File"
+            }
             Undo | Redo | UndoLayer | GoToHistory(_) | Cut | Copy | Paste | CutLayers | CopyLayers
-            | PasteLayers | Duplicate | Delete | DeleteLayers | SelectAll | SelectNone | Rename
-            | FinishPath | Union | Subtract | Intersect | ExpandShape | OffsetPath | CleanUpLines
-            | SuggestInbetween | AutoRig | Preferences | CommandPalette | AskAssistant => "Edit",
+            | PasteLayers | Duplicate | Delete | DeleteLayers | SelectAll | SelectNone | SelectLayerKeys
+            | ClearKeys | Rename | FinishPath | Union | Subtract | Intersect | ExpandShape | OffsetPath
+            | CleanUpLines | SuggestInbetween | AutoRig | Preferences | CommandPalette | AskAssistant => {
+                "Edit"
+            }
             NewVectorLayer
             | NewRasterLayer
             | NewGroupLayer
@@ -726,6 +774,9 @@ impl Action {
             | AddKey
             | DeleteKey
             | NewDrawing
+            | FlipHorizontal
+            | FlipVertical
+            | AddMouthSet(_)
             | SetSwitch(_)
             | LipSync
             | SetPart(_)
@@ -734,6 +785,8 @@ impl Action {
             | DeleteChannelKey(_)
             | SetChannelInterpolation(..)
             | ResetCamera
+            | PasteCameraKeys
+            | PinToScreen
             | Walk
             | Run
             | Jump
@@ -767,11 +820,14 @@ impl Action {
             SaveAs,
             SaveAsFolder,
             PackageProject,
+            AddClip,
             Import,
             ImportSequence,
             ImportCaptions,
             RelinkVideo,
             ExportCaptions,
+            ExportPng(false),
+            ExportPng(true),
             ExportSvgFrame,
             ExportLottie,
             ExportSpriteSheet,
@@ -799,6 +855,10 @@ impl Action {
             DeleteLayers,
             SelectAll,
             SelectNone,
+            SelectLayerKeys,
+            ClearKeys,
+            PasteCameraKeys,
+            PinToScreen,
             Rename,
             FinishPath,
             Union,
@@ -855,6 +915,8 @@ impl Action {
             DeleteKey,
             NewDrawing,
             LipSync,
+            FlipHorizontal,
+            FlipVertical,
             Walk,
             Run,
             Jump,
@@ -894,6 +956,7 @@ impl Action {
         v.extend([ToggleUnmasked, ToggleClip, ToggleFlatten]);
         v.extend(fanimate_core::LoopMode::ALL.map(SetLoop));
         v.extend(fanimate_core::Part::ALL.map(SetPart));
+        v.extend((0..crate::MOUTH_SET_NAMES.len() as u8).map(AddMouthSet));
         v.extend(Sample::ALL.iter().map(|s| OpenSample(*s)));
         v.extend(Preset::ALL.iter().map(|p| NewPreset(*p)));
         v.extend(self::Workspace::ALL.map(Action::Workspace));
@@ -1586,6 +1649,8 @@ mod tests {
                     media: "a.wav".into(),
                     start: 0,
                     volume: 1.0,
+                    trim_in: 0.0,
+                    trim_out: None,
                 }),
             ),
         ]

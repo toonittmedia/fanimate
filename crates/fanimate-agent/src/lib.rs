@@ -11,6 +11,7 @@ pub mod agent;
 pub mod anthropic;
 pub mod artwork;
 pub mod assets;
+pub mod board;
 pub mod cli;
 pub mod describe;
 pub mod http;

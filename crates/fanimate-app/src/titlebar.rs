@@ -310,7 +310,10 @@ fn menu_title(ui: &mut egui::Ui, shell: &Shell, title: &str, open: bool) -> egui
 fn assistant_chip(ui: &mut egui::Ui, shell: &mut Shell) {
     let p = shell.palette;
     let chord = shell.keymap.shortcut_text(fanimate_editor::Action::AskAssistant);
-    let label = if chord.is_empty() {
+    let state = crate::assistant::overall(shell, None);
+    let label = if state != crate::assistant::State::Quiet {
+        format!("Assistant: {}", state.words().to_lowercase())
+    } else if chord.is_empty() {
         "Assistant".to_owned()
     } else {
         format!("Assistant   {chord}")
@@ -319,7 +322,20 @@ fn assistant_chip(ui: &mut egui::Ui, shell: &mut Shell) {
         .painter()
         .layout_no_wrap(label, egui::FontId::proportional(12.0), p.text);
     let icon = 14.0;
-    let size = vec2(galley.size().x + icon + 3.0 * 8.0, 22.0);
+    let dot = match state {
+        crate::assistant::State::Quiet => None,
+        crate::assistant::State::Asking => Some(p.keyframe),
+        crate::assistant::State::Finished => Some(p.success),
+        crate::assistant::State::Working => {
+            // it breathes while it works, so a wait does not look like a stall
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(80));
+            let t = ui.input(|i| i.time) as f32;
+            Some(p.accent.gamma_multiply(0.6 + 0.4 * (t * 3.0).sin()))
+        }
+    };
+    let extra = if dot.is_some() { 16.0 } else { 0.0 };
+    let size = vec2(galley.size().x + icon + 3.0 * 8.0 + extra, 22.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let open = shell.ui.assistant_shown;
     let fill = if open || response.hovered() {
@@ -339,8 +355,11 @@ fn assistant_chip(ui: &mut egui::Ui, shell: &mut Shell) {
         galley,
         p.text,
     );
+    if let Some(colour) = dot {
+        ui.painter()
+            .circle_filled(egui::pos2(rect.right() - 12.0, rect.center().y), 4.0, colour);
+    }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Open the Assistant"));
-    let response = response.on_hover_text("Open the Assistant");
     if response.clicked() {
         shell.pending.push(fanimate_editor::Action::AskAssistant);
     }

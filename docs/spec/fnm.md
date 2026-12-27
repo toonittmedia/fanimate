@@ -81,6 +81,8 @@ The version number says how new a file's format is. `requires` says which parts 
 | `video@1` | Any layer is a [video layer](#type-video) | 7 |
 | `bone-motion@1` | Any bone, in the rig or in one of its actions, has keys of [`shift` or `stretch`](#bones) | 7 |
 | `no-render@1` | Any layer has `no_render` set | 7 |
+| `clip@1` | Any layer has a [`clip`](#clips) record | 7 |
+| `sound-trim@1` | Any sound layer has `trim_in` above 0 or a `trim_out` | 7 |
 
 A reader refuses a project that lists a name it does not know, even if it knows how to read the `version`. The message names the feature (cut to 80 characters) and says a newer Fanimate is needed. A reader never guesses: dropping a provenance record would hide that a tool made the content.
 
@@ -132,6 +134,7 @@ Each file in `layers/` holds one top-level layer. Child layers of groups and bon
 | `opacity` | [channel](#channels) of number | 0 to 1. Multiplies with ancestors' opacity. |
 | `locked` | boolean | Optional (version 5), default `false`. A locked layer cannot be selected on the canvas, moved, drawn on or edited by the tools. It still draws and plays. |
 | `no_render` | boolean | Optional, default `false`. A reference layer: the editor shows and plays it, and renders, exports and the player leave it out, with everything inside it. A hidden mask or clip base rule applies to it in renders as to an invisible layer. Requires the feature `no-render@1`, so an older reader does not put it into the film. |
+| `clip` | object | Optional, on a group layer only. Its contents play on their own timing: see [Clips](#clips). Requires the feature `clip@1`. |
 | `provenance` | object | Optional (version 7). What made the layer's content, when a tool rather than the artist did. See [Provenance](#provenance). |
 | `credit` | object | Optional. Where a picture found online came from: `title`, `creator`, `license` and `source` (strings, all optional). See [Credit](#credit). |
 | `order` | [channel](#channels) of number | Optional (version 6), left out when it has no keys. See [Layer order](#layer-order). |
@@ -316,7 +319,25 @@ Sound on the timeline. Version 3. It draws nothing.
 | `start` | integer | Optional, default 0. The frame the sound starts on; negative starts it part-way through. |
 | `volume` | number | Optional, default 1 (as recorded). 0 is silent. Not negative. |
 
+| `trim_in` | number | Optional, default 0. Seconds cut from the beginning of the recording. The first second that plays still starts on `start`. Requires `sound-trim@1`. |
+| `trim_out` | number | Optional. Where in the recording it stops, in seconds; the end when left out. Above `trim_in`. Requires `sound-trim@1`. |
+
 A hidden audio layer is silent.
+
+### Clips
+
+A group with a `clip` record is another piece of animation placed on the timeline. The keys, sounds and switches of everything inside it are numbered in the clip's own frames.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `start` | integer | The project frame the clip begins on |
+| `length` | integer | How many project frames it is shown for, at least 1. Longer than one pass repeats. |
+| `first` | integer | The first clip frame of one pass |
+| `cycle` | integer | Clip frames in one pass, at least 1 |
+| `offset` | integer | Optional, default 0. Clip frames skipped before the first one shown. |
+| `rate` | number | Optional, default 1. Clip frames per project frame, 0.01 to 100. |
+
+On project frame `f` of 1 or more, the contents draw nothing unless `start <= f < start + length`. Otherwise they are evaluated at frame `first + (offset + (f - start) * rate) mod cycle`. On frame 0 they show their own frame 0. The group's own transform and opacity are on the project's timeline. A sound inside plays once per pass, cut to the part that is shown.
 
 ### `"type": "video"`
 

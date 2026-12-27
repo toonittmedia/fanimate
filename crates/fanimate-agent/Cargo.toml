@@ -10,6 +10,7 @@ authors.workspace = true
 
 [dependencies]
 fanimate-api.workspace = true
+fanimate-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 getrandom = "0.3"

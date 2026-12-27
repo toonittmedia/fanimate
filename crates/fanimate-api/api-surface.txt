@@ -390,6 +390,9 @@ pub fn set_text_path_offset(&mut self, layer: u32, percent: f32) -> Result<(), A
 pub fn camera(&self, frame: Option<i32>) -> Result<CameraInfo, ApiError> {
 pub fn set_camera_keys(&mut self, keys: Vec<CameraKeySpec>) -> Result<usize, ApiError> {
 pub fn set_switch_keys(&mut self, layer: u32, keys: Vec<SwitchKeySpec>) -> Result<usize, ApiError> {
+pub fn add_mouth_set(&mut self, set: &str) -> Result<u32, ApiError> {
+pub fn flip_layer(&mut self, id: u32, axis: &str, frame: Option<i32>) -> Result<bool, ApiError> {
+pub fn clear_keys(&mut self, layer: Option<u32>, from: i32, to: i32) -> Result<usize, ApiError> {
 pub fn lip_sync( &mut self, layer: u32, audio: Option<u32>, cues: Option<Vec<CueSpec>>, start: Option<i32>, ) -> Result<usize, ApiError> {
 pub fn styles(&self) -> Vec<StyleInfo> {
 pub fn apply_style(&mut self, layer: u32, style: &str, index: Option<usize>) -> Result<usize, ApiError> {

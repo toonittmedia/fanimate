@@ -170,27 +170,136 @@ pub fn parse_rhubarb(json: &str) -> Result<Vec<MouthCue>, String> {
         .map_err(|e| format!("Rhubarb's result could not be read: {e}"))
 }
 
-/// The layer names that can stand for one of Rhubarb's mouth shapes.
-fn mouth_names(shape: &str) -> &'static [&'static str] {
-    match shape.to_ascii_uppercase().as_str() {
-        "A" => &["A", "MBP"],
-        "B" => &["B", "etc"],
-        "C" => &["C", "E"],
-        "D" => &["D", "AI"],
-        "E" => &["E", "O"],
-        "F" => &["F", "U", "WQ"],
-        "G" => &["G", "FV"],
-        "H" => &["H", "L"],
-        "X" => &["X", "rest"],
-        _ => &[],
-    }
+/// One of the nine mouth shapes lip sync uses.
+pub struct MouthShape {
+    /// Rhubarb's letter, the usual layer name.
+    pub letter: &'static str,
+    /// The sounds it stands for.
+    pub sounds: &'static str,
+    /// What the drawing shows.
+    pub looks: &'static str,
+    /// Other layer names that mean this shape.
+    pub aliases: &'static [&'static str],
+    /// The shape that stands in when this one has no drawing. Only the three
+    /// optional shapes have one.
+    pub stand_in: Option<&'static str>,
+}
+
+/// Every mouth shape, A to H and the closed rest X.
+pub const MOUTH_SHAPES: [MouthShape; 9] = [
+    MouthShape {
+        letter: "A",
+        sounds: "M, B, P",
+        looks: "Lips closed and pressed together",
+        aliases: &["MBP"],
+        stand_in: None,
+    },
+    MouthShape {
+        letter: "B",
+        sounds: "Most consonants, EE",
+        looks: "Slightly open, teeth nearly together",
+        aliases: &["etc"],
+        stand_in: None,
+    },
+    MouthShape {
+        letter: "C",
+        sounds: "EH, AE",
+        looks: "Open, teeth apart, tongue resting",
+        aliases: &["E"],
+        stand_in: None,
+    },
+    MouthShape {
+        letter: "D",
+        sounds: "AH, I",
+        looks: "Wide open, jaw dropped",
+        aliases: &["AI"],
+        stand_in: None,
+    },
+    MouthShape {
+        letter: "E",
+        sounds: "OH, ER",
+        looks: "Rounded and open",
+        aliases: &["O"],
+        stand_in: None,
+    },
+    MouthShape {
+        letter: "F",
+        sounds: "OO, W",
+        looks: "Small, puckered lips",
+        aliases: &["U", "WQ"],
+        stand_in: None,
+    },
+    MouthShape {
+        letter: "G",
+        sounds: "F, V",
+        looks: "Top teeth on the lower lip",
+        aliases: &["FV"],
+        stand_in: Some("A"),
+    },
+    MouthShape {
+        letter: "H",
+        sounds: "L",
+        looks: "Open, tongue raised behind the top teeth",
+        aliases: &["L"],
+        stand_in: Some("C"),
+    },
+    MouthShape {
+        letter: "X",
+        sounds: "Silence",
+        looks: "Relaxed and closed",
+        aliases: &["rest"],
+        stand_in: Some("A"),
+    },
+];
+
+/// The names of the mouth sets that can be inserted, by index.
+pub const MOUTH_SET_NAMES: [&str; 11] = [
+    "Ink brush",
+    "Pencil",
+    "Full lips",
+    "Rubber hose",
+    "Side view",
+    "Cut paper",
+    "Ink brush, three-quarter",
+    "Pencil, three-quarter",
+    "Full lips, three-quarter",
+    "Rubber hose, three-quarter",
+    "Cut paper, three-quarter",
+];
+
+/// Which child layer is drawn for each of [`MOUTH_SHAPES`], by name.
+pub type MouthMap = [Option<String>; 9];
+
+/// Guess the drawing for each shape from the layers' names. An exact name
+/// wins over one with extra words, such as "Mouth A" or "mbp_closed".
+pub fn match_mouths(children: &[Layer]) -> MouthMap {
+    let words = |name: &str| -> Vec<String> {
+        name.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty() && !w.eq_ignore_ascii_case("mouth") && !w.eq_ignore_ascii_case("shape"))
+            .map(str::to_ascii_lowercase)
+            .collect()
+    };
+    std::array::from_fn(|i| {
+        let shape = &MOUTH_SHAPES[i];
+        let names = || std::iter::once(shape.letter).chain(shape.aliases.iter().copied());
+        let exact = names().find_map(|n| children.iter().find(|c| c.name.eq_ignore_ascii_case(n)));
+        let loose = || {
+            // the letter anywhere in the name; "e" also means C in some sets,
+            // so a lone letter is only trusted as the shape's own
+            children.iter().find(|c| {
+                let words = words(&c.name);
+                words.iter().any(|w| w.eq_ignore_ascii_case(shape.letter))
+            })
+        };
+        exact.or_else(loose).map(|c| c.name.clone())
+    })
 }
 
 /// The switch keys for mouth cues of a sound that starts on frame `start`,
 /// and how many cues had no matching child. Two cues on one frame: the later
 /// wins.
 pub(crate) fn mouth_keys(
-    children: &[Layer],
+    map: &MouthMap,
     cues: &[MouthCue],
     start: Frame,
     fps: f32,
@@ -198,9 +307,20 @@ pub(crate) fn mouth_keys(
     let mut keys: Vec<Key<String>> = Vec::new();
     let mut unmatched = 0;
     for cue in cues {
-        let child = mouth_names(&cue.value)
-            .iter()
-            .find_map(|n| children.iter().find(|c| c.name.eq_ignore_ascii_case(n)));
+        let at = |letter: &str| {
+            MOUTH_SHAPES
+                .iter()
+                .position(|s| s.letter.eq_ignore_ascii_case(letter))
+        };
+        let child = at(&cue.value).and_then(|i| {
+            let stand_in = || {
+                MOUTH_SHAPES[i]
+                    .stand_in
+                    .and_then(at)
+                    .and_then(|j| map[j].as_ref())
+            };
+            map[i].as_ref().or_else(stand_in)
+        });
         let Some(child) = child else {
             unmatched += 1;
             continue;
@@ -211,7 +331,7 @@ pub(crate) fn mouth_keys(
         }
         let key = Key {
             frame,
-            value: child.name.clone(),
+            value: child.clone(),
             interp: Interpolation::Step,
         };
         match keys.last_mut() {
@@ -276,6 +396,20 @@ impl Editor {
         }
     }
 
+    /// Set where sound layer `id` starts and which seconds of the recording it
+    /// plays (`to` unset: to the end). The caller checkpoints, once per gesture.
+    pub fn trim_audio(&mut self, id: LayerId, start: Frame, from: f32, to: Option<f32>) -> bool {
+        let shortest = 1.0 / self.doc.fps.max(1.0);
+        let Some(LayerKind::Audio(a)) = self.doc.find_mut(id).map(|l| &mut l.kind) else {
+            return false;
+        };
+        a.start = start;
+        a.trim_in = if from.is_finite() { from.max(0.0) } else { 0.0 };
+        a.trim_out = to.filter(|t| t.is_finite()).map(|t| t.max(a.trim_in + shortest));
+        self.dirty = true;
+        true
+    }
+
     /// The layers the canvas should show inside their switch layers: each selected layer and
     /// everything it is inside, so a switch holding a selected layer (or one inside a selected
     /// child) shows that child instead of its keyed one. A selected switch layer is in the list
@@ -292,6 +426,27 @@ impl Editor {
             }
         }
         path
+    }
+
+    /// Insert a switch layer holding one of the drawn mouth sets, its nine
+    /// drawings already named for lip sync, in the middle of the page. One
+    /// undo step.
+    pub fn add_mouth_set(&mut self, index: usize) -> Option<LayerId> {
+        use crate::templates::art;
+        let set = art::SETS.get(index)?;
+        if self.editing_blocked() {
+            return None;
+        }
+        self.checkpoint("Add mouth set");
+        // the drawings are about 110 units wide; an eighth of the page suits a face
+        let scale = (self.doc.width / 8.0 / 110.0).max(0.05);
+        let centre = self.doc.size() / 2.0;
+        let mut layer = art::vector_mouths(&mut self.doc, set, centre, scale, None);
+        layer.name = format!("Mouth ({})", set.name);
+        let id = layer.id;
+        self.place_imported(layer);
+        self.set_status(StatusKind::Success, format!("Added the {} mouth set", set.name));
+        Some(id)
     }
 
     /// The selected switch layer.
@@ -335,13 +490,35 @@ impl Editor {
     /// `start`, replacing its keys over the sound's span. Returns how many
     /// cues had no matching child layer. One undo step.
     pub fn apply_lip_sync(&mut self, id: LayerId, cues: &[MouthCue], start: Frame) -> Result<usize, String> {
+        let map = self.mouth_map(id)?;
+        self.apply_lip_sync_with(id, &map, cues, start)
+    }
+
+    /// The drawings switch layer `id` has for each mouth shape, by name.
+    pub fn mouth_map(&self, id: LayerId) -> Result<MouthMap, String> {
+        match self.doc.find(id).map(|l| &l.kind) {
+            Some(LayerKind::Switch { children, .. }) => Ok(match_mouths(children)),
+            Some(_) => Err("lip sync needs a switch layer with a mouth shape in each child".into()),
+            None => Err("the switch layer is gone".into()),
+        }
+    }
+
+    /// [`apply_lip_sync`](Self::apply_lip_sync) with the drawing for each
+    /// shape chosen by hand.
+    pub fn apply_lip_sync_with(
+        &mut self,
+        id: LayerId,
+        map: &MouthMap,
+        cues: &[MouthCue],
+        start: Frame,
+    ) -> Result<usize, String> {
         let Some(layer) = self.doc.find(id) else {
             return Err("the switch layer is gone".into());
         };
-        let LayerKind::Switch { children, .. } = &layer.kind else {
+        if !matches!(layer.kind, LayerKind::Switch { .. }) {
             return Err("lip sync needs a switch layer with a mouth shape in each child".into());
-        };
-        let (keys, unmatched) = mouth_keys(children, cues, start, self.doc.fps);
+        }
+        let (keys, unmatched) = mouth_keys(map, cues, start, self.doc.fps);
         if keys.is_empty() {
             return Err(
                 "no mouth shape matched a layer: name the switch layer's children A to H and X, or MBP, etc, E, AI, O, U, FV, L and rest"
@@ -362,6 +539,41 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_added_mouth_set_is_ready_to_lip_sync() {
+        let mut ed = Editor::new(fanimate_core::Document::new("m", 1280.0, 720.0, 24.0));
+        let id = ed.add_mouth_set(2).unwrap();
+        assert!(ed.mouth_map(id).unwrap().iter().all(Option::is_some));
+        assert_eq!(ed.switch_layer(), Some(id));
+        assert!(fanimate_fnm::validate(&ed.doc).is_clean());
+        ed.undo();
+        assert!(ed.doc.layers.is_empty());
+        assert!(ed.add_mouth_set(99).is_none());
+    }
+
+    #[test]
+    fn mouth_layers_are_found_by_names_with_extra_words() {
+        let mut doc = fanimate_core::Document::new("m", 10.0, 10.0, 24.0);
+        let children: Vec<Layer> = ["Mouth A", "b_shape", "MBP", "smile"]
+            .iter()
+            .map(|n| doc.new_layer(*n, LayerKind::Vector { shapes: Vec::new() }))
+            .collect();
+        let map = match_mouths(&children);
+        assert_eq!(map[0].as_deref(), Some("MBP"), "an exact name wins");
+        assert_eq!(map[1].as_deref(), Some("b_shape"));
+        assert_eq!(map[3], None);
+        let cue = |value: &str| MouthCue {
+            start: 0.0,
+            value: value.into(),
+        };
+        let (keys, unmatched) = mouth_keys(&map, &[cue("X")], 1, 24.0);
+        assert_eq!(
+            (keys[0].value.as_str(), unmatched),
+            ("MBP", 0),
+            "rest falls back to A"
+        );
+    }
     use crate::Action;
 
     pub(crate) fn wav(seconds: f32) -> Vec<u8> {
@@ -605,13 +817,13 @@ mod tests {
         )
         .unwrap();
         let unmatched = ed.apply_lip_sync(sw, &cues, 24).unwrap();
-        assert_eq!(unmatched, 1, "G has no FV mouth");
+        assert_eq!(unmatched, 0, "G has no FV mouth, so A stands in");
         let LayerKind::Switch { switch, .. } = &ed.doc.find(sw).unwrap().kind else {
             panic!()
         };
         let keys: Vec<(Frame, &str)> = switch.iter().map(|k| (k.frame, k.value.as_str())).collect();
-        assert_eq!(keys, [(24, "rest"), (26, "AI"), (31, "MBP")]);
-        assert_eq!(ed.key_frames(sw), [24, 26, 31]);
+        assert_eq!(keys, [(24, "rest"), (26, "AI"), (31, "MBP"), (32, "MBP")]);
+        assert_eq!(ed.key_frames(sw), [24, 26, 31, 32]);
         assert!(fanimate_fnm::validate(&ed.doc).is_clean());
         assert!(parse_rhubarb("not json").is_err());
     }

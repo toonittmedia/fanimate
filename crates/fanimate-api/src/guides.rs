@@ -8,6 +8,7 @@ pub const TOPICS: &[(&str, &str)] = &[
     ("walk", WALK),
     ("run", RUN),
     ("check", CHECK),
+    ("mouths", MOUTHS),
 ];
 
 const RIGGING: &str = "\
@@ -19,6 +20,24 @@ Rigging a character.
 5. Stop knees and elbows bending backwards with `set_bone_limits`. `set_bone_pinned` stops `reach` at that bone.
 6. Cut-out parts moved as layers need their pivot at the joint: `set_layer_pivot`.
 Turn one limb and look with `render_frame` to see that the artwork follows.";
+
+const MOUTHS: &str = "\
+Mouths and lip sync.
+A mouth is a switch layer with one child layer per shape, named with these letters:
+A: lips closed and pressed (M, B, P).
+B: slightly open, teeth nearly together (most consonants, EE).
+C: open, teeth apart, tongue resting (EH, AE). It is the step between B and D.
+D: wide open, jaw dropped (AH, I).
+E: rounded and open (OH, ER).
+F: small puckered lips (OO, W).
+G: top teeth on the lower lip (F, V). Without it A is shown.
+H: open with the tongue raised behind the top teeth (L). Without it C is shown.
+X: relaxed and closed, for silence. Without it A is shown.
+1. To start from drawings, call `add_mouth_set` with one of: Ink brush, Pencil, Full lips, Rubber hose, Side view, Cut paper, Ink brush, three-quarter, Pencil, three-quarter, Full lips, three-quarter, Rubber hose, three-quarter, Cut paper, three-quarter. Then place it on the face with `set_layer_transform` and put it into the rig with `move_layer`.
+2. To draw your own, make a switch with `add_layer`, then one layer per letter inside it. Draw every shape around the same centre and at the same scale, so the mouth does not jump. Keep the upper teeth where they are and let the lower lip and jaw move.
+3. Draw D first, then A, then the shapes between.
+4. Look at each shape with `render_frame` after `set_switch_keys`.
+5. Then `lip_sync` with the dialogue, or cues of your own.";
 
 const WALK: &str = "\
 Walking.

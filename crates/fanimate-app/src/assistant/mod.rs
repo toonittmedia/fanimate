@@ -14,12 +14,16 @@
 mod agents;
 pub(crate) mod calls;
 mod chats;
+mod coordinate;
 mod host;
 mod keys;
 mod look;
 mod message;
+mod notify;
 mod preview;
 mod references;
+mod sessions;
+pub(crate) use sessions::as_chat;
 mod settings;
 mod worker;
 
@@ -28,6 +32,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 use eframe::egui;
+use fanimate_agent::board::{self, Prints};
 use fanimate_agent::cli::{AgentKind, StepState};
 use fanimate_agent::describe::{self, Step};
 use fanimate_agent::prompt::Context;
@@ -35,7 +40,7 @@ use fanimate_agent::provider::{self, ProviderError};
 use fanimate_agent::{agent, tools};
 use fanimate_api::{Api, Permission, Permissions, rpc};
 use fanimate_core::{LayerId, Provenance};
-use fanimate_editor::Editor;
+use fanimate_editor::{Editor, TxError};
 use fanimate_export::snapshot;
 use serde_json::{Value, json};
 
@@ -46,6 +51,9 @@ pub use host::{Job, Origin};
 pub use keys::{Keys, Source};
 pub use message::{Attached, Choice, From, Kind, Message, What};
 pub use preview::{Picture, Preview};
+pub use sessions::{
+    Open, State, new_chat, open, overall, running_chats, show as show_session, show_saved, stops_of,
+};
 pub use settings::{AiSettings, Engine, ProviderKind};
 
 use crate::app::Shell;
@@ -90,6 +98,8 @@ pub enum Entry {
 #[derive(Default)]
 pub struct Said {
     pub text: String,
+    /// The names picked from the @ list, to show as pills in the text.
+    pub mentions: Vec<String>,
     pub pictures: Vec<Picture>,
     /// Pictures of an earlier conversation, which are not kept.
     pub lost: usize,
@@ -169,6 +179,20 @@ pub struct Pictures {
 }
 
 pub struct Assistant {
+    /// Tells conversations apart; never used twice.
+    pub serial: u32,
+    /// The tab this conversation is about, once it has one.
+    pub project: Option<u64>,
+    /// Set while it takes its turn from behind the screen.
+    pub(crate) serving: bool,
+    /// It finished while the person was looking elsewhere.
+    pub(crate) unseen: bool,
+    /// What the person was last told it was doing.
+    told: sessions::State,
+    /// The work is being cut short to read the next message.
+    steering: bool,
+    /// Requests from other programs, which are about the project in front.
+    socket: (Sender<Job>, Receiver<Job>),
     pub entries: Vec<Entry>,
     /// The message being written.
     pub draft: Message,
@@ -250,8 +274,16 @@ pub struct Assistant {
 
 impl Default for Assistant {
     fn default() -> Self {
+        static SERIALS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         let (jobs_tx, jobs_rx) = mpsc::channel();
         Self {
+            serial: SERIALS.fetch_add(1, Ordering::Relaxed),
+            project: None,
+            serving: false,
+            unseen: false,
+            told: sessions::State::Quiet,
+            steering: false,
+            socket: mpsc::channel(),
             entries: Vec::new(),
             draft: Message::default(),
             adding: Vec::new(),
@@ -300,6 +332,15 @@ impl Default for Assistant {
 }
 
 impl Assistant {
+    /// A fresh conversation about the project in tab `project`.
+    fn for_project(project: Option<u64>) -> Self {
+        Self {
+            project,
+            focus_input: true,
+            ..Self::default()
+        }
+    }
+
     pub fn running(&self) -> bool {
         self.run.is_some() || self.agent.as_ref().is_some_and(|a| a.busy)
     }
@@ -315,11 +356,31 @@ impl Assistant {
     /// Stop the message being worked on. Changes already made stay (and can
     /// be undone from their card); nothing more is made.
     pub fn stop(&mut self) {
+        self.queued.clear();
+        self.stops += 1;
+        self.steering = false;
+        self.interrupt();
+    }
+
+    /// Send the waiting message at `index` now: end the work in hand, keeping
+    /// what it has changed, and go on with that message in the same
+    /// conversation.
+    pub fn steer(&mut self, index: usize) {
+        if index >= self.queued.len() {
+            return;
+        }
+        let message = self.queued.remove(index);
+        self.queued.insert(0, message);
+        if self.running() {
+            self.steering = true;
+            self.interrupt();
+        }
+    }
+
+    fn interrupt(&mut self) {
         if let Some(run) = &self.run {
             run.cancel.store(true, Ordering::Relaxed);
         }
-        self.queued.clear();
-        self.stops += 1;
         self.stop_agent();
     }
 
@@ -364,6 +425,11 @@ impl Assistant {
     }
 
     /// Whether this conversation is the saved chat with this id.
+    /// The saved chat this conversation is, once it is saved.
+    pub(crate) fn saved_id(&self) -> Option<&str> {
+        self.chat.as_deref()
+    }
+
     pub fn is_chat(&self, id: &str) -> bool {
         self.chat.as_deref() == Some(id)
     }
@@ -536,7 +602,16 @@ fn stamp(origin: Origin, model: &str) -> Provenance {
 
 /// Run one request line on the editor. What it may do is what a script with
 /// `read` and `edit` may do: never save, never quit.
+#[cfg(test)]
 pub fn run_request(editor: &mut Editor, line: &str, origin: Origin, model: &str) -> Ran {
+    run_guarded(editor, line, origin, model, &mut |_, _| Ok(()))
+}
+
+/// Whether a change from the first state to the second may stand, or why not.
+type Guard<'a> = dyn FnMut(&Prints, &Prints) -> Result<(), String> + 'a;
+
+/// [`run_request`], putting the project back when `guard` refuses the change.
+fn run_guarded(editor: &mut Editor, line: &str, origin: Origin, model: &str, guard: &mut Guard) -> Ran {
     let request: Value = serde_json::from_str(line).unwrap_or(Value::Null);
     let method = request
         .get("method")
@@ -557,11 +632,36 @@ pub fn run_request(editor: &mut Editor, line: &str, origin: Origin, model: &str)
         .map(|l| l.name.clone());
     let before = editor.history.cursor();
     let permissions = Permissions::NONE.with(Permission::Read).with(Permission::Edit);
-    let answer = rpc::handle_line_as(
-        &mut Api::with_provenance(editor, stamp(origin, model)),
-        line,
-        permissions,
-    );
+    let call = |editor: &mut Editor| {
+        rpc::handle_line_as(
+            &mut Api::with_provenance(editor, stamp(origin, model)),
+            line,
+            permissions,
+        )
+    };
+    let answer = if edits && !matches!(method.as_str(), "undo" | "redo") {
+        let prints = board::prints(&editor.doc);
+        let mut answer = None;
+        // a call that failed is put back too: its own transaction is inside
+        // this one, which is the one that restores
+        let tried = editor.transaction("", |editor| {
+            answer = call(editor);
+            let failed = answer
+                .as_deref()
+                .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                .is_some_and(|a| a.get("error").is_some());
+            if failed {
+                return Err(None);
+            }
+            guard(&prints, &board::prints(&editor.doc)).map_err(Some)
+        });
+        match tried {
+            Err(TxError::Failed(Some(why))) => refusal(&request, "unavailable", &why),
+            _ => answer,
+        }
+    } else {
+        call(editor)
+    };
     let after = editor.history.cursor();
     let change = (edits && after != before)
         .then(|| {
@@ -621,7 +721,7 @@ fn prepare(shell: &Shell) -> Result<worker::Config, String> {
     if let Some(why) = unavailable(shell) {
         return Err(why);
     }
-    if shell.docs.home_front() {
+    if no_project(shell) {
         return Err("Open or create a project first.".to_owned());
     }
     let ai = &shell.ai;
@@ -702,10 +802,17 @@ fn words(shell: &Shell, message: &Message, recap: &str) -> String {
         told.extend(message.pictures.iter().map(Attached::told));
         parts.push(told.join("\n"));
     }
+    parts.extend(coordinate::told(shell));
     if !message.text.trim().is_empty() {
         parts.push(message.text.trim().to_owned());
     }
     parts.join("\n\n")
+}
+
+/// Whether there is no project for the conversation to work on. One that has
+/// its own tab goes on working there while Home is showing.
+fn no_project(shell: &Shell) -> bool {
+    shell.assistant.project.is_none() && shell.docs.home_front()
 }
 
 /// Send what is in the message box, or keep it until the message being worked
@@ -743,8 +850,18 @@ fn deliver(ctx: &egui::Context, shell: &mut Shell, message: Message) -> Result<(
     }
     shell.editor.playing = false;
     let a = &mut shell.assistant;
-    a.view = View::Chat;
+    a.steering = false;
+    if !a.serving {
+        a.view = View::Chat;
+    }
+    let mentions = message
+        .picked
+        .iter()
+        .map(|(_, _, name)| name.clone())
+        .filter(|name| !name.is_empty())
+        .collect();
     a.entries.push(Entry::You(Said {
+        mentions,
         text: message.text.trim().to_owned(),
         pictures: message.pictures.into_iter().map(|p| p.picture).collect(),
         lost: 0,
@@ -794,7 +911,7 @@ fn send_to_agent(
     if let Some(why) = unavailable(shell) {
         return Err(why);
     }
-    if shell.docs.home_front() {
+    if no_project(shell) {
         return Err("Open or create a project first.".to_owned());
     }
     shell.assistant.warmed = false;
@@ -875,6 +992,8 @@ fn poll_run(shell: &mut Shell) {
                             done.calls
                         ))),
                     },
+                    // cut short to read the next message: nothing to say about it
+                    Err(ProviderError::Cancelled) if a.steering => {}
                     Err(ProviderError::Cancelled) => a.entries.push(Entry::Notice("Stopped.".into())),
                     Err(error) => a.entries.push(Entry::Problem(explain(&error))),
                 }
@@ -900,8 +1019,35 @@ fn explain(error: &ProviderError) -> String {
     }
 }
 
+/// Whether any chat is working or waiting for an answer, on `project` alone
+/// when one is named.
+pub fn busy(shell: &Shell, project: Option<u64>) -> bool {
+    sessions::overall(shell, project) >= sessions::State::Working
+}
+
 /// Run the requests that arrived, and start or stop the socket. Called once a frame.
 pub fn pump(ctx: &egui::Context, shell: &mut Shell) {
+    sessions::follow(shell);
+    let was_busy = shell.assistant.running();
+    step(ctx, shell);
+    // finishing while the panel is closed is news too
+    if was_busy && !shell.assistant.running() && !shell.ui.assistant_shown {
+        shell.assistant.unseen = true;
+    }
+    sessions::step_behind(ctx, shell);
+    coordinate::tidy(shell);
+    notify::watch(ctx, shell);
+    while let Ok(job) = shell.assistant.socket.1.try_recv() {
+        serve(ctx, shell, job);
+    }
+    #[cfg(debug_assertions)]
+    say_from_file(ctx, shell);
+    sync_host(ctx, shell);
+}
+
+/// One conversation's turn: what its model or agent said, what it asked for,
+/// and the next message when it is free.
+fn step(ctx: &egui::Context, shell: &mut Shell) {
     poll_run(shell);
     agents::poll(ctx, shell);
     agents::take_models(shell);
@@ -909,15 +1055,13 @@ pub fn pump(ctx: &egui::Context, shell: &mut Shell) {
     take_compared(ctx, &mut shell.assistant);
     shell.assistant.take_pictures(ctx);
     calls::art_news(ctx, shell);
-    if !shell.docs.home_front() {
+    if !no_project(shell) {
         let editor = &shell.editor;
         shell
             .assistant
             .keep_chat(&editor.doc.name, editor.path.as_deref());
     }
     compare_cards(ctx, shell);
-    #[cfg(debug_assertions)]
-    say_from_file(ctx, shell);
     // switched off, or not allowed any more: an agent does not stay running
     if shell.assistant.agent.is_some() && unavailable(shell).is_some() {
         shell.assistant.clear_agent();
@@ -937,45 +1081,48 @@ pub fn pump(ctx: &egui::Context, shell: &mut Shell) {
         }
     }
     while let Ok(job) = shell.assistant.jobs_rx.try_recv() {
-        if job.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
-            let request: Value = serde_json::from_str(&job.line).unwrap_or(Value::Null);
-            let _ = job
-                .reply
-                .send(refusal(&request, "unavailable", "stopped by the user"));
-            continue;
-        }
-        let request: Value = serde_json::from_str(&job.line).unwrap_or(Value::Null);
-        let answer = if let Some(why) = unavailable(shell) {
-            refusal(&request, "permission_denied", &why)
-        } else if shell.docs.home_front() {
-            refusal(
-                &request,
-                "not_found",
-                "No project is open in Fanimate. Open or create one first.",
-            )
-        } else if matches!(job.origin, Origin::Agent(_)) && !shell.assistant.agent_may_act() {
-            refusal(&request, "unavailable", "stopped by the user")
-        } else if request["method"].as_str().is_some_and(calls::handles) {
-            calls::handle(ctx, shell, &request, job.origin, job.reply);
-            continue;
-        } else if request["method"] == "render_frame" {
-            look(ctx, shell, &request, job.origin, job.reply);
-            continue;
-        } else {
-            let model = model_label(shell, job.origin);
-            let ran = run_request(&mut shell.editor, &job.line, job.origin, &model);
-            if let Some(change) = ran.change {
-                shell.assistant.note(job.origin, change);
-            } else if job.origin != Origin::Program
-                && let Some(title) = looked(&shell.editor, &request)
-            {
-                shell.assistant.note_look(title);
-            }
-            ran.answer
-        };
-        let _ = job.reply.send(answer);
+        serve(ctx, shell, job);
     }
-    sync_host(ctx, shell);
+}
+
+fn serve(ctx: &egui::Context, shell: &mut Shell, job: Job) {
+    if job.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        let request: Value = serde_json::from_str(&job.line).unwrap_or(Value::Null);
+        let _ = job
+            .reply
+            .send(refusal(&request, "unavailable", "stopped by the user"));
+        return;
+    }
+    let request: Value = serde_json::from_str(&job.line).unwrap_or(Value::Null);
+    let answer = if let Some(why) = unavailable(shell) {
+        refusal(&request, "permission_denied", &why)
+    } else if (job.origin == Origin::Program && shell.docs.home_front()) || no_project(shell) {
+        refusal(
+            &request,
+            "not_found",
+            "No project is open in Fanimate. Open or create one first.",
+        )
+    } else if matches!(job.origin, Origin::Agent(_)) && !shell.assistant.agent_may_act() {
+        refusal(&request, "unavailable", "stopped by the user")
+    } else if request["method"].as_str().is_some_and(calls::handles) {
+        calls::handle(ctx, shell, &request, job.origin, job.reply);
+        return;
+    } else if request["method"] == "render_frame" {
+        look(ctx, shell, &request, job.origin, job.reply);
+        return;
+    } else {
+        let model = model_label(shell, job.origin);
+        let ran = coordinate::run(shell, &job.line, job.origin, &model);
+        if let Some(change) = ran.change {
+            shell.assistant.note(job.origin, change);
+        } else if job.origin != Origin::Program
+            && let Some(title) = looked(&shell.editor, &request)
+        {
+            shell.assistant.note_look(title);
+        }
+        ran.answer
+    };
+    let _ = job.reply.send(answer);
 }
 
 /// Send what is in `assistant/say.txt` of the data folder, once. Developer
@@ -1085,7 +1232,7 @@ fn look(
 fn sync_host(ctx: &egui::Context, shell: &mut Shell) {
     let want = shell.ai.programs && unavailable(shell).is_none();
     match (want, shell.assistant.host.is_some()) {
-        (true, false) => match host::Host::start(shell.assistant.jobs_tx.clone(), ctx.clone()) {
+        (true, false) => match host::Host::start(shell.assistant.socket.0.clone(), ctx.clone()) {
             Ok(host) => {
                 shell.assistant.host = Some(host);
                 shell.assistant.host_error = None;
@@ -1280,6 +1427,24 @@ mod tests {
 
     fn request(id: u32, method: &str, params: Value) -> String {
         json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()
+    }
+
+    #[test]
+    fn a_refused_change_leaves_the_project_as_it_was_and_keeps_its_name_otherwise() {
+        let mut ed = editor();
+        let add = request(1, "add_layer", json!({"kind": "vector", "name": "Ball"}));
+        let before = ed.doc.clone();
+        let ran = run_guarded(&mut ed, &add, Origin::Assistant, "m", &mut |_, _| {
+            Err("held".to_owned())
+        });
+        assert!(ran.change.is_none() && ran.answer.unwrap().contains("held"));
+        assert_eq!(ed.doc, before);
+        assert_eq!(ed.history.undo_label(), None);
+
+        let ran = run_guarded(&mut ed, &add, Origin::Assistant, "m", &mut |_, _| Ok(()));
+        assert!(ran.change.is_some());
+        // the undo step keeps the name the call gave it
+        assert_ne!(ed.history.undo_label(), Some(""));
     }
 
     #[test]

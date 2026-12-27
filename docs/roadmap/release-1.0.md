@@ -168,6 +168,8 @@ Phase 2 adds more templates (titles, lower thirds, captions and kinetic type; ri
 
 ### 5.4 Where the generated ones go
 
+The mouth sets under Layer > Add Mouth Set (`crates/fanimate-editor/assets/mouthsets`, `scripts/template-art/mouth-sets.mjs`) were added on the owner's request on 2026-12-27 for prototyping and learning. They are AI-made, so they are placeholders too: artists redraw them before Gate 1.
+
 - **In alpha builds** the generated templates stay, so testers keep a working set. Their names in the Home tab and the menu carry "(placeholder)" so nobody mistakes them for the final templates (D1-6).
 - **In release builds for 1.0** they are removed from the template list.
 - **The generator scripts and assets** stay in the repository as test fixtures (the importer, the rig, the lip sync and the render tests use them). They move out of `crates/fanimate-editor/assets/templates/` into a fixtures location so they are not bundled into the installers, which also removes the roughly 3.5 MB they add.

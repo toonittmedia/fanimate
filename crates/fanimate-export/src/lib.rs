@@ -60,4 +60,4 @@ pub(crate) fn gpu_turn() -> Option<std::sync::MutexGuard<'static, ()>> {
 pub use job::{Format, Settings, Writer};
 pub use queue::{Entry, Job, Queue, State, Status};
 pub use report::Report;
-pub use run::{ExportError, Route, existing_output, export, route};
+pub use run::{ExportError, Route, existing_output, export, route, still};

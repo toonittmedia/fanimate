@@ -293,6 +293,8 @@ mod tests {
             "look_assets",
             "place_asset",
             "search_artwork",
+            "board",
+            "post_note",
         ] {
             assert!(!list.iter().any(|t| t["name"] == name), "{name} is offered");
             let a = ask(

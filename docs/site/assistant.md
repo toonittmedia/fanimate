@@ -54,6 +54,14 @@ Paste, drop, or press the paper clip to add up to eight files to a message.
 
 The chats button at the top lists your last 50 chats. Open one to read it or carry on.
 
+## Several chats at once
+
+Start a new chat while one is working. Each stays with its project and carries on when you switch tabs or minimise Fanimate.
+
+- A layer one chat has changed is held until it finishes. The others leave it alone.
+- You can still edit anything. The chat is told, and reads it again.
+- Fanimate tells you when a chat finishes or needs an answer while you are elsewhere.
+
 ## Switch it off
 
 Tick **Turn off all AI features** in the Assistant panel and it disappears completely. Schools and studios can switch it off for every computer at once.

@@ -1558,6 +1558,7 @@ name = "fanimate-agent"
 version = "0.7.2"
 dependencies = [
  "fanimate-api",
+ "fanimate-core",
  "getrandom 0.3.4",
  "serde",
  "serde_json",
@@ -1607,6 +1608,7 @@ dependencies = [
  "serde",
  "serde_json",
  "wgpu",
+ "windows",
  "winit",
  "winresource",
 ]

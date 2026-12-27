@@ -116,6 +116,16 @@ pub const HOST_METHODS: &[Method] = &[
         "Search for public domain and CC0 pictures online. The person sees every result with its licence and source and adds the ones they want with a button: you cannot add them yourself",
     ),
     query(
+        "board",
+        "",
+        "The other chats working on this project: what each one says it is doing and the layers it holds. A layer another chat holds cannot be changed until its task ends",
+    ),
+    query(
+        "post_note",
+        "note: string",
+        "Leave a short note on the board for the other chats and the person: what you are doing, what you changed or what you need. It replaces your last note",
+    ),
+    query(
         "render_frame",
         "frame: number (optional), frames: [number] (optional), region: object (optional) {x, y, width, height}, size: number (optional), onion: boolean (optional), layers: [number] (optional), trails: [number] (optional), bones: [number] (optional)",
         "A picture of the project as an export would draw it, to check work by eye: one frame (the playhead when none is named), or up to 12 frames on one numbered sheet, or a region of the canvas enlarged. size is the longest side in pixels (1024, at most 2048). onion: true lays 3 to 7 frames in one picture, earlier ones blue and later ones orange round the current one (frame, or the middle of frames); layers names what to ghost (by default what is animated). trails: [layer ids] draws the path of each layer's pivot, or of a bone layer's hips, head, hands and feet (bones: [bone ids] picks others), with a dot per frame and numbers along it, over the frames given (the whole range when none are)",
@@ -128,7 +138,7 @@ pub const METHODS: &[Method] = &[
     query("api.methods", "", "This list"),
     query(
         "guide",
-        "topic: string (optional: rigging, walk, run or check)",
+        "topic: string (optional: rigging, walk, run, check or mouths)",
         "How to do a job in Fanimate, step by step. Read the one for the task before starting it",
     ),
     query("document", "", "The project size, rate, range and format version"),
@@ -568,8 +578,23 @@ pub const METHODS: &[Method] = &[
         "Choose which child a switch layer shows from each frame on: mouths, hands, legs",
     ),
     edit(
+        "add_mouth_set",
+        "set: string",
+        "Insert a switch of nine drawn mouth shapes named for lip sync; read the mouths guide for the set names. Returns its id",
+    ),
+    edit(
+        "flip_layer",
+        "id: number, axis: \"horizontal\" or \"vertical\", frame: number (optional)",
+        "Mirror a layer, group, rig or switch about its own middle; on a later frame it turns there. Returns whether it flipped",
+    ),
+    edit(
+        "clear_keys",
+        "from: number, to: number, layer: number (optional)",
+        "Delete the keys on those frames from one layer and what is inside it, or from the whole project and camera without layer. Returns how many",
+    ),
+    edit(
         "lip_sync",
-        "layer: number, cues: [object] (optional, each: time in seconds, shape A to H or X), audio: number (optional), start: number (optional)",
+        "layer: number, cues: [object] (optional, each: time in seconds, shape A to H or X as in the mouths guide), audio: number (optional), start: number (optional)",
         "Key a switch of mouth shapes from cues, or from how loud a sound layer is (rough); returns how many cues had no mouth",
     ),
     query("styles", "", "The styles saved with the project"),
@@ -787,6 +812,17 @@ pub fn call(api: &mut Api<'_>, method: &str, params: &Value) -> Result<Value, Ap
         "set_switch_keys" => {
             json_of(api.set_switch_keys(param(params, "layer")?, param(params, "keys")?)?)
         }
+        "add_mouth_set" => json_of(api.add_mouth_set(&param::<String>(params, "set")?)?),
+        "flip_layer" => json_of(api.flip_layer(
+            param(params, "id")?,
+            &param::<String>(params, "axis")?,
+            optional(params, "frame")?,
+        )?),
+        "clear_keys" => json_of(api.clear_keys(
+            optional(params, "layer")?,
+            param(params, "from")?,
+            param(params, "to")?,
+        )?),
         "lip_sync" => json_of(api.lip_sync(
             param(params, "layer")?,
             optional(params, "audio")?,

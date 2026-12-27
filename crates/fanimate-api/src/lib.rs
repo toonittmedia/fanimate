@@ -3099,6 +3099,71 @@ impl<'a> Api<'a> {
         })
     }
 
+    /// Insert a switch layer of drawn mouth shapes, named for lip sync, in the
+    /// middle of the page. `set` is one of the names in the `mouths` guide.
+    /// Returns the switch layer's id.
+    pub fn add_mouth_set(&mut self, set: &str) -> Result<u32, ApiError> {
+        let index = fanimate_editor::MOUTH_SET_NAMES
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(set))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "there is no mouth set \"{set}\"; the sets are {}",
+                    fanimate_editor::MOUTH_SET_NAMES.join("; ")
+                ))
+            })?;
+        self.edit("Add mouth set", |ed| {
+            ed.add_mouth_set(index)
+                .map(|id| id.0)
+                .ok_or_else(|| invalid("the mouth set could not be added".into()))
+        })
+    }
+
+    /// Mirror a layer (a group, rig or switch included) "horizontal" or
+    /// "vertical", about its own middle. On the first frame the whole
+    /// animation is mirrored; later, the layer turns on that `frame`.
+    /// Returns whether it was flipped.
+    pub fn flip_layer(&mut self, id: u32, axis: &str, frame: Option<i32>) -> Result<bool, ApiError> {
+        self.require(id)?;
+        let horizontal = match axis {
+            "horizontal" => true,
+            "vertical" => false,
+            _ => return Err(invalid("axis is \"horizontal\" or \"vertical\"".into())),
+        };
+        let frame = check_frame(frame.unwrap_or(self.editor.doc.start))?;
+        self.edit("Flip", |ed| {
+            let (selection, at) = (
+                std::mem::replace(&mut ed.selection, vec![LayerId(id)]),
+                ed.current_frame(),
+            );
+            ed.go_to(frame);
+            let flipped = ed.flip_layers(horizontal) == 1;
+            ed.go_to(at);
+            ed.selection = selection;
+            Ok(flipped)
+        })
+    }
+
+    /// Delete the keys on frames `from` to `to`, of one layer and everything
+    /// in it, or of the whole project and its camera when `layer` is left out.
+    /// The rest pose on frame 0 stays. Returns how many keys went.
+    pub fn clear_keys(&mut self, layer: Option<u32>, from: i32, to: i32) -> Result<usize, ApiError> {
+        if let Some(layer) = layer {
+            self.require(layer)?;
+        }
+        let (from, to) = (check_frame(from)?, check_frame(to)?);
+        if to < from {
+            return Err(invalid("\"to\" is before \"from\"".into()));
+        }
+        self.edit("Clear keyframes", |ed| {
+            let chosen = layer.map(|l| vec![LayerId(l)]).unwrap_or_default();
+            let selection = std::mem::replace(&mut ed.selection, chosen);
+            let cleared = ed.clear_keys(layer.is_none(), from, to);
+            ed.selection = selection;
+            Ok(cleared)
+        })
+    }
+
     /// Key a switch layer of mouth shapes: from `cues` when given, else from
     /// how loud the sound layer `audio` is (the app's Lip Sync with Rhubarb
     /// reads the sounds themselves and is better). Starts on frame `start`

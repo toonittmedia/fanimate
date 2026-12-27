@@ -91,10 +91,7 @@ fn thumbnail(ui: &mut egui::Ui, picture: &Picture, most: egui::Vec2) -> bool {
     let image = egui::Image::new((picture.small.id(), size * scale))
         .corner_radius(4)
         .sense(egui::Sense::click());
-    let response = ui
-        .add(image)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Preview");
+    let response = ui.add(image).on_hover_cursor(egui::CursorIcon::PointingHand);
     named(response, "Preview the picture").clicked()
 }
 
@@ -182,20 +179,18 @@ fn header(ui: &mut egui::Ui, shell: &mut Shell) {
                     if header_button(ui, Icon::Settings, view == View::Settings, "Settings") {
                         shell.assistant.toggle(View::Settings);
                     }
-                    if (view == View::History || !shell.assistant.chats.list.is_empty())
+                    if (view == View::History
+                        || !shell.assistant.chats.list.is_empty()
+                        || !shell.open_chats.is_empty())
                         && header_button(ui, Icon::Chats, view == View::History, "Earlier chats")
                     {
                         shell.assistant.toggle(View::History);
                     }
                     if view != View::Settings
                         && !shell.assistant.entries.is_empty()
-                        && ui
-                            .small_button("New chat")
-                            .on_hover_text("Start the conversation over")
-                            .clicked()
+                        && ui.small_button("New chat").clicked()
                     {
-                        shell.assistant.clear();
-                        shell.assistant.show(View::Chat);
+                        assistant::new_chat(shell);
                     }
                 });
             });
@@ -265,6 +260,8 @@ fn examples(ui: &mut egui::Ui, shell: &mut Shell) {
 /// Earlier chats: this project's first, then the others.
 fn chats(ui: &mut egui::Ui, shell: &mut Shell) {
     let p = shell.palette;
+    open_chats(ui, shell);
+    let running = assistant::running_chats(shell);
     let a = &shell.assistant;
     if a.chats.list.is_empty() {
         kit::note(ui, &p, "No earlier chats.");
@@ -285,7 +282,13 @@ fn chats(ui: &mut egui::Ui, shell: &mut Shell) {
         open: a.is_chat(&chat.id),
         deleting: a.deleting.as_ref() == Some(&chat.id),
     };
-    let (ours, others): (Vec<&Chat>, Vec<&Chat>) = a.chats.list.iter().partition(|c| here(c));
+    // one listed as running above is not listed again
+    let (ours, others): (Vec<&Chat>, Vec<&Chat>) = a
+        .chats
+        .list
+        .iter()
+        .filter(|c| !running.contains(&c.id))
+        .partition(|c| here(c));
     let groups = [("This project", ours), ("Other projects", others)]
         .map(|(title, list)| (title, list.into_iter().map(row).collect::<Vec<_>>()));
     for (title, rows) in groups {
@@ -297,7 +300,8 @@ fn chats(ui: &mut egui::Ui, shell: &mut Shell) {
         for row in rows {
             match chat_row(ui, &p, &row) {
                 Some(ChatClick::Open) => {
-                    if !row.open {
+                    if !row.open && !assistant::show_saved(shell, &row.id) {
+                        assistant::new_chat(shell);
                         shell.assistant.open_chat(&row.id);
                     }
                     shell.assistant.show(View::Chat);
@@ -312,6 +316,104 @@ fn chats(ui: &mut egui::Ui, shell: &mut Shell) {
             }
         }
     }
+}
+
+/// The conversations that are working or waiting, on any project.
+fn open_chats(ui: &mut egui::Ui, shell: &mut Shell) {
+    let p = shell.palette;
+    let busy: Vec<_> = assistant::open(shell)
+        .into_iter()
+        .filter(|c| c.state != assistant::State::Quiet)
+        .collect();
+    if busy.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.label(RichText::new("Running now").size(11.0).color(p.text_muted));
+    let mut chosen = None;
+    for chat in busy {
+        let project = chat
+            .project
+            .and_then(|id| shell.docs.tab_of(id))
+            .and_then(|tab| shell.docs.info(tab))
+            .map_or("Project", |info| info.title.as_str());
+        let note = shell.board.of(chat.serial).map_or("", |s| s.note.as_str());
+        if running_row(
+            ui,
+            &p,
+            &chat,
+            project,
+            note,
+            chat.serial == shell.assistant.serial,
+        ) {
+            chosen = Some(chat.serial);
+        }
+    }
+    if let Some(serial) = chosen {
+        assistant::show_session(shell, serial);
+    }
+    ui.add_space(8.0);
+}
+
+/// A conversation that is working or has news: its title with a spinner or a
+/// dot at the end, then its project and what it last said it is doing. True
+/// when it was clicked.
+fn running_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    chat: &assistant::Open,
+    project: &str,
+    note: &str,
+    shown: bool,
+) -> bool {
+    let sense = egui::UiBuilder::new()
+        .id_salt(("running", chat.serial))
+        .sense(egui::Sense::click());
+    ui.scope_builder(sense, |ui| {
+        let fill = if shown || ui.response().hovered() {
+            p.raised
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        egui::Frame::NONE
+            .fill(fill)
+            .corner_radius(6)
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let size = egui::vec2(ui.available_width(), 18.0);
+                ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                    if chat.state == assistant::State::Working {
+                        ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                    } else {
+                        let colour = if chat.state == assistant::State::Asking {
+                            p.keyframe
+                        } else {
+                            p.success
+                        };
+                        let (dot, _) = ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 4.0, colour);
+                    }
+                    if let Some(seconds) = chat.seconds {
+                        ui.label(RichText::new(length(seconds)).size(11.0).color(p.text_muted));
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&chat.title).color(p.text)).truncate());
+                    });
+                });
+                let (words, colour) = match chat.state {
+                    assistant::State::Asking => (format!("{project}: needs your answer"), p.keyframe),
+                    assistant::State::Finished => (format!("{project}: finished"), p.text_muted),
+                    _ => (project.to_owned(), p.text_muted),
+                };
+                ui.add(egui::Label::new(RichText::new(words).size(11.0).color(colour)).truncate());
+                if !note.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(note).size(11.0).color(p.text_muted)).truncate());
+                }
+            });
+    })
+    .response
+    .clicked()
 }
 
 struct ChatRow {
@@ -438,40 +540,59 @@ fn worked(ui: &mut egui::Ui, p: &Palette, text: &str, open: bool, rows: bool) ->
     }
     let icon = if open { Icon::Collapse } else { Icon::Expand };
     let caret = icons::image(ui.ctx(), icon, 12.0, p.text_muted);
-    ui.add(egui::Button::new((text, caret)).frame(false))
-        .on_hover_text(if open { "Hide the steps" } else { "Show the steps" })
-        .clicked()
+    ui.add(egui::Button::new((text, caret)).frame(false)).clicked()
 }
 
-/// One row of the work: a thought, a look or a step outside Fanimate. True
-/// when its picture was clicked.
-fn step_row(ui: &mut egui::Ui, p: &Palette, step: &StepRow) -> bool {
-    if step.kind == StepKind::Thought {
-        ui.add(
-            egui::Label::new(
-                RichText::new(&step.title)
-                    .size(11.5)
-                    .italics()
-                    .color(p.text_muted),
-            )
-            .wrap(),
-        );
-        return false;
+/// One row of the work: a thought, a look or a step outside Fanimate, one
+/// line until it is clicked. True when its picture was clicked.
+fn step_row(ui: &mut egui::Ui, p: &Palette, step: &mut StepRow) -> bool {
+    let thought = step.kind == StepKind::Thought;
+    // what it is thinking now is read as it comes
+    let writing = thought && step.state == StepState::Running;
+    let first = step.title.lines().next().unwrap_or("");
+    let mut short = if thought {
+        format!("Thought: {first}")
+    } else {
+        first.to_owned()
+    };
+    if step.state == StepState::Failed {
+        short.push_str(" (did not work)");
     }
-    ui.horizontal(|ui| {
-        let title = if step.state == StepState::Failed {
-            format!("{} (did not work)", step.title)
-        } else {
-            step.title.clone()
-        };
-        let icon = match step.kind {
-            StepKind::Look => Icon::Eye,
-            _ => Icon::Terminal,
-        };
-        ui.add(icons::image(ui.ctx(), icon, 12.0, p.text_muted));
-        ui.add(egui::Label::new(RichText::new(title).size(11.5).color(p.text_muted)).truncate())
-            .on_hover_text(&step.title);
-    });
+    let icon = match step.kind {
+        StepKind::Thought => Icon::Assistant,
+        StepKind::Look => Icon::Eye,
+        StepKind::Outside => Icon::Terminal,
+    };
+    let row = ui
+        .horizontal(|ui| {
+            ui.add(icons::image(ui.ctx(), icon, 12.0, p.text_muted));
+            let words = RichText::new(short).size(11.5).color(p.text_muted);
+            ui.add(
+                egui::Label::new(words)
+                    .truncate()
+                    .show_tooltip_when_elided(false)
+                    .selectable(false)
+                    .sense(egui::Sense::click()),
+            )
+        })
+        .inner
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    row.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &step.title));
+    if row.clicked() {
+        step.open = !step.open;
+    }
+    if step.open || writing {
+        egui::Frame::NONE
+            .fill(p.bg)
+            .corner_radius(4)
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let all = RichText::new(&step.title).size(11.5).color(p.text_muted);
+                let all = if thought { all.italics() } else { all.monospace() };
+                ui.add(egui::Label::new(all).wrap());
+            });
+    }
     let Some(picture) = &step.picture else {
         return false;
     };
@@ -487,6 +608,81 @@ fn selectable(ui: &mut egui::Ui) {
     interaction.multi_widget_text_select = true;
 }
 
+/// The text with each picked `@name` coloured, and where those names are (in
+/// characters), for the pill painted behind them.
+fn mention_job(
+    text: &str,
+    mentions: &[String],
+    size: f32,
+    p: &Palette,
+) -> (egui::text::LayoutJob, Vec<(usize, usize)>) {
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    // the longest first, so "@Arm left" is not read as "@Arm"
+    let mut names: Vec<&String> = mentions.iter().collect();
+    names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    for name in names {
+        let tag = format!("@{name}");
+        for (at, _) in text.match_indices(&tag) {
+            let end = at + tag.len();
+            if found.iter().all(|&(a, b)| end <= a || at >= b) {
+                found.push((at, end));
+            }
+        }
+    }
+    found.sort_unstable();
+    let format = |color: egui::Color32| egui::TextFormat {
+        font_id: egui::FontId::proportional(size),
+        color,
+        ..Default::default()
+    };
+    let mut job = egui::text::LayoutJob::default();
+    let mut done = 0;
+    let mut spans = Vec::new();
+    for (from, to) in found {
+        job.append(&text[done..from], 0.0, format(p.text));
+        job.append(&text[from..to], 0.0, format(p.accent_strong));
+        let start = text[..from].chars().count();
+        spans.push((start, start + text[from..to].chars().count()));
+        done = to;
+    }
+    job.append(&text[done..], 0.0, format(p.text));
+    (job, spans)
+}
+
+/// What the person typed, with the names they picked as pills.
+fn with_pills(ui: &mut egui::Ui, p: &Palette, text: &str, mentions: &[String]) {
+    let (mut job, spans) = mention_job(text, mentions, 13.0, p);
+    if spans.is_empty() {
+        ui.label(text);
+        return;
+    }
+    job.wrap.max_width = ui.available_width();
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    // painted first so the words, and a selection of them, stay on top
+    let behind: Vec<_> = spans
+        .iter()
+        .map(|_| ui.painter().add(egui::Shape::Noop))
+        .collect();
+    let at = ui.label(galley.clone()).rect.min.to_vec2();
+    let cursor = |i: usize| galley.pos_from_cursor(egui::text::CCursor::new(egui::text::CharIndex(i)));
+    for ((from, to), slot) in spans.into_iter().zip(behind) {
+        let (a, b) = (cursor(from), cursor(to));
+        // a name broken over two lines keeps its pill on the first
+        let right = if a.top() == b.top() {
+            b.left()
+        } else {
+            galley.rect.right()
+        };
+        let pill = egui::Rect::from_min_max(a.left_top(), egui::pos2(right, a.bottom()))
+            .translate(at)
+            .expand2(egui::vec2(3.0, 0.0));
+        ui.painter().set(
+            slot,
+            egui::Shape::rect_filled(pill, pill.height() / 2.0, p.border),
+        );
+    }
+}
+
 /// What the person said. Gives the picture that was clicked.
 fn said_message(ui: &mut egui::Ui, p: &Palette, said: &Said) -> Option<usize> {
     let mut clicked = None;
@@ -498,7 +694,7 @@ fn said_message(ui: &mut egui::Ui, p: &Palette, said: &Said) -> Option<usize> {
             ui.set_width(ui.available_width());
             clicked = sent_pictures(ui, p, said);
             if !said.text.is_empty() {
-                ui.label(&said.text);
+                with_pills(ui, p, &said.text, &said.mentions);
             }
         })
         .response;
@@ -526,11 +722,30 @@ fn problem(ui: &mut egui::Ui, p: &Palette, text: &str) {
     copy_menu(&response, "Copy", text.to_owned());
 }
 
+/// The order rows are read in: what one message changed comes after the whole
+/// answer to it.
+fn reading_order(entries: &[Entry]) -> Vec<usize> {
+    let mut order = Vec::with_capacity(entries.len());
+    let mut changes = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        match entry {
+            Entry::You(_) => {
+                order.append(&mut changes);
+                order.push(i);
+            }
+            Entry::Changes(_) => changes.push(i),
+            _ => order.push(i),
+        }
+    }
+    order.append(&mut changes);
+    order
+}
+
 fn transcript(ui: &mut egui::Ui, shell: &mut Shell) {
     let p = shell.palette;
     selectable(ui);
     let mut folded = false;
-    for index in 0..shell.assistant.entries.len() {
+    for index in reading_order(&shell.assistant.entries) {
         match &shell.assistant.entries[index] {
             Entry::Work(work) => {
                 folded = work.took.is_some() && !work.open;
@@ -562,8 +777,10 @@ fn transcript(ui: &mut egui::Ui, shell: &mut Shell) {
                     work.open = !open;
                 }
             }
-            Entry::Step(step) => {
-                if step_row(ui, &p, step) {
+            Entry::Step(_) => {
+                if let Entry::Step(step) = &mut shell.assistant.entries[index]
+                    && step_row(ui, &p, step)
+                {
                     shell.assistant.preview = looks(&shell.assistant.entries, index);
                 }
             }
@@ -765,9 +982,6 @@ fn artwork(ui: &mut egui::Ui, shell: &mut Shell, index: usize) {
     }
 }
 
-/// A card longer than this folds.
-const CARD_LINES: usize = 4;
-
 /// A frame that changed, before and after, side by side. Gives the picture
 /// that was clicked: 0 is before.
 fn before_and_after(
@@ -825,24 +1039,22 @@ fn card(ui: &mut egui::Ui, shell: &mut Shell, index: usize) {
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(who).size(11.0).color(p.text_muted));
-            let shown = if open || lines.len() <= CARD_LINES + 1 {
-                lines.len()
-            } else {
-                CARD_LINES
-            };
-            for line in &lines[..shown] {
+            if let [line] = lines.as_slice() {
+                ui.label(RichText::new(who).size(11.0).color(p.text_muted));
                 ui.label(line);
-            }
-            if lines.len() > CARD_LINES + 1 {
-                let more = if open {
-                    "Show fewer".to_owned()
-                } else {
-                    format!("{} more", lines.len() - shown)
-                };
+            } else {
+                let title = format!("{who} made {} changes", lines.len());
+                let icon = if open { Icon::Collapse } else { Icon::Expand };
+                let caret = icons::image(ui.ctx(), icon, 12.0, p.text_muted);
                 toggle = ui
-                    .add(egui::Button::new(RichText::new(more).size(11.5).color(p.text_muted)).frame(false))
+                    .add(egui::Button::new((caret, RichText::new(title).strong())).frame(false))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked();
+                if open {
+                    for line in &lines {
+                        ui.label(line);
+                    }
+                }
             }
             if let Some((frame, before, after)) = &pictures {
                 enlarge = before_and_after(ui, &p, *frame, before, after);
@@ -861,13 +1073,9 @@ fn card(ui: &mut egui::Ui, shell: &mut Shell, index: usize) {
                 keep = ui.add(kit::primary(&p, "Keep")).clicked();
                 undo = ui
                     .add_enabled(undoable, egui::Button::new("Undo"))
-                    .on_hover_text("Take back everything in this card")
                     .on_disabled_hover_text("The project has changed since. Use the History panel")
                     .clicked();
-                show |= ui
-                    .button("Show")
-                    .on_hover_text("Select what it changed")
-                    .clicked();
+                show |= ui.button("Show").clicked();
             });
         })
         .response;
@@ -1440,8 +1648,7 @@ fn engine_menu(ui: &mut egui::Ui, shell: &mut Shell) {
                 ui.close();
             }
         });
-    })
-    .on_hover_text(format!("{title}. Choose what answers"));
+    });
 }
 
 /// Whether an agent asks before it does something outside Fanimate.
@@ -1454,20 +1661,29 @@ fn mode_menu(ui: &mut egui::Ui, shell: &mut Shell) {
     menus::menu_button(ui, button, |ui| {
         kit::note(ui, &p, "Commands and files");
         for mode in Mode::ALL {
-            if ui.selectable_label(shell.ai.mode == mode, mode.label()).clicked() {
+            // one button holds the name and what it does, set from the left
+            let mut words = egui::text::LayoutJob::default();
+            let line = |size: f32, color: egui::Color32| egui::TextFormat {
+                font_id: egui::FontId::proportional(size),
+                color,
+                ..Default::default()
+            };
+            words.append(mode.label(), 0.0, line(13.0, p.text));
+            words.append("\n", 0.0, line(13.0, p.text));
+            words.append(explain_mode(mode), 0.0, line(11.5, p.text_muted));
+            let chosen = shell.ai.mode == mode;
+            let clicked = ui
+                .with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.add(egui::Button::selectable(chosen, words).min_size(egui::vec2(260.0, 0.0)))
+                        .clicked()
+                })
+                .inner;
+            if clicked {
                 shell.ai.mode = mode;
                 ui.close();
             }
-            // a menu stretches its text to both edges: words are set from the left
-            ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(ui.spacing().button_padding.x);
-                    kit::note(ui, &p, explain_mode(mode));
-                });
-            });
         }
-    })
-    .on_hover_text(format!("Permission: {}", explain_mode(shell.ai.mode)));
+    });
 }
 
 fn explain_mode(mode: Mode) -> &'static str {
@@ -1481,6 +1697,7 @@ fn explain_mode(mode: Mode) -> &'static str {
 fn queue(ui: &mut egui::Ui, shell: &mut Shell) {
     let p = shell.palette;
     let mut remove = None;
+    let mut now = None;
     for (i, message) in shell.assistant.queued.iter().enumerate() {
         let text = match message.text.trim() {
             "" => "a picture",
@@ -1494,6 +1711,9 @@ fn queue(ui: &mut egui::Ui, shell: &mut Shell) {
                 {
                     remove = Some(i);
                 }
+                if ui.small_button("Send now").clicked() {
+                    now = Some(i);
+                }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let text = RichText::new(format!("Next: {text}"))
                         .size(11.5)
@@ -1505,6 +1725,9 @@ fn queue(ui: &mut egui::Ui, shell: &mut Shell) {
     }
     if let Some(i) = remove {
         shell.assistant.queued.remove(i);
+    }
+    if let Some(i) = now {
+        shell.assistant.steer(i);
     }
 }
 
@@ -1539,9 +1762,9 @@ fn draft_pictures(ui: &mut egui::Ui, shell: &mut Shell) {
                                 egui::Label::new(
                                     RichText::new(&attached.name).size(11.0).color(p.text_muted),
                                 )
-                                .truncate(),
-                            )
-                            .on_hover_text(&attached.name);
+                                .truncate()
+                                .show_tooltip_when_elided(false),
+                            );
                         }
                         let out = icons::button(ui, Icon::Close, 18.0, false, true)
                             .on_hover_text("Do not send this");
@@ -1599,6 +1822,15 @@ fn pasted_nothing(ui: &egui::Ui, v_seen: &mut bool) -> bool {
         }
     });
     nothing
+}
+
+/// Take a plain Enter, which sends. `consume_key` alone would take Shift+Enter
+/// too, since egui ignores Shift it was not asked about.
+fn take_send_key(i: &mut egui::InputState) -> bool {
+    let shifted = i.events.iter().any(|e| {
+        matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. } if modifiers.shift)
+    });
+    !shifted && i.consume_key(Modifiers::NONE, Key::Enter)
 }
 
 /// The layers that fit the name being typed after an `@`. Gives the one to
@@ -1735,11 +1967,31 @@ fn composer(ui: &mut egui::Ui, shell: &mut Shell) {
     }
     name_a_layer(ui, shell, id, focused || was);
     // Enter sends, Shift+Enter is a new line: take the key before the box sees it
-    let mut send = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+    let mut send = focused && ui.input_mut(take_send_key);
 
     let naming = shell.assistant.draft.text.contains('@');
+    let mentions: Vec<String> = shell
+        .assistant
+        .draft
+        .picked
+        .iter()
+        .map(|(_, _, name)| name.clone())
+        .collect();
+    let mut pills = |ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32| {
+        let (mut job, spans) = mention_job(text.as_str(), &mentions, 13.0, &p);
+        if !spans.is_empty() {
+            for section in &mut job.sections {
+                if section.format.color == p.accent_strong {
+                    section.format.background = p.border;
+                }
+            }
+        }
+        job.wrap.max_width = width;
+        ui.fonts_mut(|f| f.layout_job(job))
+    };
     let response = ui.add(
         egui::TextEdit::multiline(&mut shell.assistant.draft.text)
+            .layouter(&mut pills)
             .id(id)
             // Tab chooses from the list of layers
             .lock_focus(naming)
@@ -2013,5 +2265,34 @@ mod tests {
         chat_frame(&ctx, vec![egui::Event::PointerMoved(away), button(away, true)]);
         chat_frame(&ctx, vec![button(away, false)]);
         assert!(!crate::app::text_is_selected(&ctx));
+    }
+}
+
+#[cfg(test)]
+mod send_key_tests {
+    use super::*;
+
+    fn sends(modifiers: Modifiers) -> bool {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let mut sent = false;
+        let mut out = ctx.run_ui(input, |ui| sent = ui.input_mut(take_send_key));
+        out.textures_delta.clear();
+        sent
+    }
+
+    #[test]
+    fn enter_sends_and_shift_enter_does_not() {
+        assert!(sends(Modifiers::NONE));
+        assert!(!sends(Modifiers::SHIFT));
     }
 }

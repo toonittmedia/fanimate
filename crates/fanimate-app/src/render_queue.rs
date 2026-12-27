@@ -777,6 +777,7 @@ mod tests {
         // far longer than the test waits
         let settings = Settings {
             format: Format::Mp4,
+            transparent: false,
             width: 320,
             height: 180,
             start: 0,

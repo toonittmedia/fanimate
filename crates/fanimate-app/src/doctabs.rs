@@ -115,6 +115,19 @@ fn tabs(ui: &mut egui::Ui, shell: &mut Shell, clicks: &mut Clicks) {
             Some(tooltip),
         );
         rects.push(t.body.rect);
+        // a dot on the tab whose project an agent is working on
+        if let Some(id) = shell.docs.id_at(i) {
+            let colour = match crate::assistant::overall(shell, Some(id)) {
+                crate::assistant::State::Quiet => None,
+                crate::assistant::State::Asking => Some(shell.palette.keyframe),
+                crate::assistant::State::Finished => Some(shell.palette.success),
+                crate::assistant::State::Working => Some(shell.palette.accent),
+            };
+            if let Some(colour) = colour {
+                let at = t.body.rect.left_center() + vec2(6.0, 0.0);
+                ui.painter().circle_filled(at, 3.0, colour);
+            }
+        }
         if t.close || t.body.middle_clicked() {
             clicks.close = Some(i);
         } else if t.body.clicked() || t.body.secondary_clicked() && active != Some(i) {

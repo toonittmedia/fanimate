@@ -40,6 +40,8 @@ pub enum StepKind {
 /// One row of the work on a message: a thought, a look or a step outside.
 pub struct StepRow {
     pub(super) id: String,
+    /// Whether the person has opened it to read all of it.
+    pub open: bool,
     pub title: String,
     pub state: StepState,
     pub kind: StepKind,
@@ -386,6 +388,7 @@ impl Assistant {
             state,
             kind,
             picture: None,
+            open: false,
         }));
         self.scroll_to_end = true;
     }
@@ -415,7 +418,6 @@ impl Assistant {
     }
 
     pub(super) fn stop_agent(&mut self) {
-        self.queued.clear();
         if let Some(agent) = &mut self.agent
             && agent.busy
             && agent.stopping.is_none()
@@ -586,6 +588,8 @@ impl Assistant {
         agent.busy = false;
         let stopped = agent.stopping.take().is_some();
         match result {
+            // cut short to read the next message: nothing to say about it
+            _ if stopped && self.steering => {}
             _ if stopped => self.entries.push(Entry::Notice("Stopped.".into())),
             Err(why) => {
                 // what was waiting would fail the same way
@@ -680,12 +684,15 @@ pub fn ready(ctx: &egui::Context, shell: &mut Shell, kind: AgentKind) -> Result<
         });
     }
     let thread = a.thread.clone().ok_or("The conversation could not be started.")?;
-    let link = base.join(format!("link-{}.json", std::process::id()));
+    // each conversation has its own link and settings files, so two agents
+    // never read each other's
+    let link = base.join(format!("link-{}-{}.json", std::process::id(), a.serial));
+    let files = base.join(format!("chat-{}", a.serial));
     let host = host::Host::private(a.jobs_tx.clone(), ctx.clone(), kind, link.clone())?;
     let launch = Launch {
         program,
         folder: thread.folder,
-        files: base,
+        files,
         tools,
         link,
         model: setup.model.clone(),

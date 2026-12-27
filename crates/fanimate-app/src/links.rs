@@ -18,6 +18,24 @@ pub fn open(url: &str) {
     }
 }
 
+/// Show a folder in the file manager, making it first if it is not there yet.
+/// Returns why it could not, in words for the status bar.
+pub fn open_folder(dir: &std::path::Path) -> Result<(), String> {
+    let cannot = |e: std::io::Error| format!("Could not open {}: {e}", dir.display());
+    std::fs::create_dir_all(dir).map_err(cannot)?;
+    #[cfg(windows)]
+    let program = "explorer";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let program = "xdg-open";
+    std::process::Command::new(program)
+        .arg(dir)
+        .spawn()
+        .map(drop)
+        .map_err(cannot)
+}
+
 /// A link that opens in the browser, with its address as the tooltip.
 pub fn link(ui: &mut egui::Ui, text: &str, url: &str) -> egui::Response {
     let r = ui.link(text).on_hover_text(url);

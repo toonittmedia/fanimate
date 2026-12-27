@@ -235,7 +235,7 @@ fn fanimate_tool(name: &str) -> Option<&str> {
 
 /// What a tool does, for a person.
 fn step(name: &str, input: &Value) -> String {
-    let what = |key: &str| short(input[key].as_str().unwrap_or(""), 160);
+    let what = |key: &str| short(input[key].as_str().unwrap_or(""), 2000);
     match name {
         "Bash" | "PowerShell" => format!("Run a command: {}", what("command")),
         "Read" => format!("Read {}", what("file_path")),

@@ -76,6 +76,13 @@ pub const FEATURE_BONE_MOTION: &str = "bone-motion@1";
 /// reference picture or a scratch sound into the finished film.
 pub const FEATURE_NO_RENDER: &str = "no-render@1";
 
+/// A project brought in as a clip: a reader that ignored the timing would show
+/// it at the wrong time, or all the time.
+pub const FEATURE_CLIP: &str = "clip@1";
+
+/// A trimmed sound: a reader that ignored the cuts would play all of it.
+pub const FEATURE_SOUND_TRIM: &str = "sound-trim@1";
+
 /// The features this build can read faithfully. A project whose manifest
 /// requires anything else is refused, naming it (see [`required_features`]).
 pub const SUPPORTED_FEATURES: &[&str] = &[
@@ -87,6 +94,8 @@ pub const SUPPORTED_FEATURES: &[&str] = &[
     FEATURE_VIDEO,
     FEATURE_BONE_MOTION,
     FEATURE_NO_RENDER,
+    FEATURE_CLIP,
+    FEATURE_SOUND_TRIM,
 ];
 
 /// The longest feature name quoted back in an error, so a damaged manifest
@@ -101,10 +110,13 @@ pub fn required_features(doc: &Document) -> Vec<String> {
     let (mut gradient, mut video) = (false, false);
     let mut bone_motion = false;
     let mut no_render = false;
+    let (mut clip, mut sound_trim) = (false, false);
     let filled = |shapes: &[Shape]| shapes.iter().any(|s| s.gradient().is_some());
     doc.walk(|l| {
         provenance |= l.provenance.is_some();
         no_render |= l.no_render;
+        clip |= l.clip.is_some();
+        sound_trim |= matches!(&l.kind, LayerKind::Audio(a) if a.is_trimmed());
         compositing |= !l.composite.is_plain();
         gradient |= match &l.kind {
             LayerKind::Vector { shapes } => filled(shapes),
@@ -143,6 +155,12 @@ pub fn required_features(doc: &Document) -> Vec<String> {
     }
     if no_render {
         features.push(FEATURE_NO_RENDER.to_owned());
+    }
+    if clip {
+        features.push(FEATURE_CLIP.to_owned());
+    }
+    if sound_trim {
+        features.push(FEATURE_SOUND_TRIM.to_owned());
     }
     features
 }
@@ -1321,6 +1339,35 @@ mod tests {
         let text = fs::read_to_string(&layer).unwrap();
         fs::write(&layer, text.replace("\"no_render\": true", "\"no_render\": 7")).unwrap();
         assert!(load(&folder).is_err());
+    }
+
+    #[test]
+    fn clips_and_trimmed_sounds_are_required_by_name_and_round_trip() {
+        let dir = temp_dir("clip");
+        let mut doc = samples::hello();
+        let mut group = doc.new_layer("clip", LayerKind::Group { children: vec![] });
+        group.clip = Some(fanimate_core::ClipTime::whole(5, 1, 24, 2.0));
+        let mut sound = fanimate_core::Audio::new("media/a.wav");
+        sound.trim_in = 0.5;
+        sound.trim_out = Some(2.0);
+        let sound = doc.new_layer("sound", LayerKind::Audio(sound));
+        doc.layers.push(group.clone());
+        doc.layers.push(sound);
+        assert_eq!(required_features(&doc), [FEATURE_CLIP, FEATURE_SOUND_TRIM]);
+        let path = dir.join("c.fnm");
+        save(&doc, &path).unwrap();
+        let (loaded, _) = load(&path).unwrap();
+        let n = loaded.layers.len();
+        assert_eq!(loaded.layers[n - 2].clip, group.clip);
+        let LayerKind::Audio(a) = &loaded.layers[n - 1].kind else {
+            panic!("a sound")
+        };
+        assert_eq!((a.trim_in, a.trim_out), (0.5, Some(2.0)));
+        let mut damaged = loaded.clone();
+        damaged.layers[n - 2].clip.as_mut().unwrap().length = -4;
+        crate::validate::repair(&mut damaged);
+        assert_eq!(damaged.layers[n - 2].clip.unwrap().length, 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Version 5 adds guides, locked layers and hidden shapes; they come back

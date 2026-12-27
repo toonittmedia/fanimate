@@ -107,6 +107,16 @@ pub fn cel_at(cels: &[Cel], frame: f32) -> Option<usize> {
 /// Drawings retime like keys: dragging one on the timeline changes when
 /// it is shown. They hold until the next, so they have no interpolation.
 impl KeyList for Vec<Cel> {
+    fn shift(&mut self, by: Frame) {
+        self.retain_mut(|c| {
+            if c.frame <= crate::anim::REST_FRAME {
+                return true;
+            }
+            c.frame = c.frame.saturating_add(by);
+            c.frame > crate::anim::REST_FRAME
+        });
+    }
+
     fn frames_into(&self, out: &mut Vec<Frame>) {
         out.extend(self.iter().map(|c| c.frame));
     }

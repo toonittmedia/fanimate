@@ -2,6 +2,7 @@
 //! progress shown in the status bar. The render itself runs in the render
 //! queue's own window, so the animator keeps working once it is queued.
 
+use fanimate_editor::branding::{self, Branding, Outro, Placement, Watermark};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,9 @@ pub struct ExportForm {
     name: String,
     /// Replace a file that is already there.
     overwrite: bool,
+    transparent: bool,
+    /// Off unless chosen, every time the dialog opens.
+    branding: Branding,
 }
 
 /// Why a render cannot be queued yet.
@@ -77,6 +81,8 @@ impl ExportForm {
             dir,
             name: safe_name(&name),
             overwrite: false,
+            transparent: false,
+            branding: Branding::default(),
         }
     }
 
@@ -90,6 +96,7 @@ impl ExportForm {
             end: self.end,
             ffmpeg: ffmpeg.map(Path::to_path_buf),
             overwrite: self.overwrite,
+            transparent: self.transparent,
         }
     }
 
@@ -303,6 +310,12 @@ pub fn window(ctx: &egui::Context, shell: &mut Shell) {
                 });
             });
 
+            kit::section(ui, &p, "Outro and watermark", |ui| {
+                let back = shell.editor.doc.background;
+                let light = back.r + back.g + back.b > 1.5;
+                branding_form(ui, &mut form.branding, light);
+            });
+
             kit::section(ui, &p, "Output", |ui| {
                 kit::form(ui, "export-output-form", |ui| {
                     kit::row(ui, "Folder", |ui| {
@@ -319,6 +332,11 @@ pub fn window(ctx: &egui::Context, shell: &mut Shell) {
                         ui.add(egui::TextEdit::singleline(&mut form.name).desired_width(240.0));
                         ui.label(RichText::new(format!(".{}", form.format.extension())).color(p.text_muted));
                     });
+                    if form.format.has_alpha() {
+                        kit::row(ui, "", |ui| {
+                            ui.checkbox(&mut form.transparent, "Transparent background");
+                        });
+                    }
                     kit::row(ui, "", |ui| {
                         ui.checkbox(&mut form.overwrite, "Overwrite existing file");
                     });
@@ -328,6 +346,9 @@ pub fn window(ctx: &egui::Context, shell: &mut Shell) {
             let s = form.settings(None).sanitized();
             let seconds = s.frame_count() as f32 / shell.editor.doc.fps.max(1.0);
             let mut notes = vec![format!("{} frames, {seconds:.1} seconds", s.frame_count())];
+            if !matches!(form.branding.outro, Outro::None) {
+                notes.push("plus the outro".into());
+            }
             if form.format.has_sound() && !fanimate_export::sound::voices(&shell.editor.doc).is_empty() {
                 notes.push("with sound".into());
             } else if !form.format.has_sound() {
@@ -372,6 +393,97 @@ pub fn window(ctx: &egui::Context, shell: &mut Shell) {
     }
 }
 
+/// The two pickers for what is added around or over the video.
+fn branding_form(ui: &mut egui::Ui, branding: &mut Branding, light: bool) {
+    let designs = branding::designs();
+    let pick = |title: &str| rfd::FileDialog::new().set_title(title);
+    kit::form(ui, "export-branding-form", |ui| {
+        kit::row(ui, "Outro", |ui| {
+            let chosen = match &branding.outro {
+                Outro::None => "None".to_owned(),
+                Outro::Design(i, _) => designs.get(*i).map(|d| d.name.clone()).unwrap_or_default(),
+                Outro::Project(path) => file_name(path),
+            };
+            egui::ComboBox::from_id_salt("export-outro")
+                .width(200.0)
+                .height(360.0)
+                .selected_text(chosen)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut branding.outro, Outro::None, "None");
+                    for (place, heading) in [
+                        (Placement::After, "After the video"),
+                        (Placement::Over, "Over the last seconds"),
+                    ] {
+                        ui.separator();
+                        ui.label(RichText::new(heading).small().weak());
+                        for (i, d) in designs.iter().enumerate().filter(|(_, d)| d.placement == place) {
+                            let on = matches!(branding.outro, Outro::Design(chosen, _) if chosen == i);
+                            if ui.selectable_label(on, &d.name).clicked() {
+                                branding.outro = Outro::Design(i, 0);
+                            }
+                        }
+                    }
+                    ui.separator();
+                    if ui.selectable_label(false, "My own project…").clicked()
+                        && let Some(path) = pick("Outro project")
+                            .add_filter("Fanimate project", &["fnm"])
+                            .pick_file()
+                    {
+                        branding.outro = Outro::Project(path);
+                    }
+                });
+            if let Outro::Design(i, colour) = &mut branding.outro
+                && let Some(d) = designs.get(*i)
+                && !d.colours.is_empty()
+            {
+                colour_combo(ui, "export-outro-colour", &d.colours, colour);
+            }
+        });
+        kit::row(ui, "Watermark", |ui| {
+            let mark = designs.iter().find(|d| d.placement == Placement::Always);
+            let chosen = match &branding.watermark {
+                Watermark::None => "None".to_owned(),
+                Watermark::Design(_) => "Made with Fanimate".to_owned(),
+                Watermark::Picture(path) => file_name(path),
+            };
+            egui::ComboBox::from_id_salt("export-watermark")
+                .width(200.0)
+                .selected_text(chosen)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut branding.watermark, Watermark::None, "None");
+                    let on = matches!(branding.watermark, Watermark::Design(_));
+                    if mark.is_some() && ui.selectable_label(on, "Made with Fanimate").clicked() {
+                        // the white mark is lost on a pale page
+                        branding.watermark = Watermark::Design(usize::from(light));
+                    }
+                    if ui.selectable_label(false, "My own picture…").clicked()
+                        && let Some(path) = pick("Watermark picture")
+                            .add_filter("Picture", &["png", "jpg", "jpeg"])
+                            .pick_file()
+                    {
+                        branding.watermark = Watermark::Picture(path);
+                    }
+                });
+            if let Watermark::Design(colour) = &mut branding.watermark
+                && let Some(d) = mark
+            {
+                colour_combo(ui, "export-mark-colour", &d.colours, colour);
+            }
+        });
+    });
+}
+
+fn colour_combo(ui: &mut egui::Ui, id: &str, colours: &[String], chosen: &mut usize) {
+    egui::ComboBox::from_id_salt(id)
+        .width(90.0)
+        .selected_text(colours.get(*chosen).cloned().unwrap_or_default())
+        .show_ui(ui, |ui| {
+            for (i, name) in colours.iter().enumerate() {
+                ui.selectable_value(chosen, i, name);
+            }
+        });
+}
+
 fn add_to_queue(shell: &mut Shell, form: &ExportForm) {
     let Some(queue) = render_queue::queue() else {
         shell.editor.set_status(
@@ -387,7 +499,20 @@ fn add_to_queue(shell: &mut Shell, form: &ExportForm) {
     // the queue runs from a copy of the project, so footage that moved with
     // the project is pointed at where it is
     fanimate_export::video::originals::locate_sources(&mut doc, shell.editor.path.as_deref());
-    match queue.add(&doc, &output, &form.settings(shell.video.chosen.as_deref())) {
+    let mut settings = form.settings(shell.video.chosen.as_deref());
+    if !form.branding.is_none() {
+        match branding::brand(&doc, &form.branding, form.start, form.end) {
+            Ok(branded) => {
+                settings.end = branded.end;
+                doc = branded;
+            }
+            Err(e) => {
+                shell.editor.set_status(StatusKind::Error, e);
+                return;
+            }
+        }
+    }
+    match queue.add(&doc, &output, &settings) {
         Ok(id) => {
             shell.renders.watch(id);
             match render_queue::open(shell.theme) {
@@ -489,6 +614,7 @@ mod tests {
     fn form(dir: &Path, name: &str) -> ExportForm {
         ExportForm {
             format: Format::Gif,
+            transparent: false,
             width: 64,
             height: 36,
             keep_aspect: true,
@@ -497,6 +623,7 @@ mod tests {
             dir: dir.to_path_buf(),
             name: name.into(),
             overwrite: false,
+            branding: Branding::default(),
         }
     }
 

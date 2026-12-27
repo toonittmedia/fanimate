@@ -371,6 +371,10 @@ pub trait KeyList {
 
     /// Remove the key on `frame`. Returns whether there was one.
     fn delete_key(&mut self, frame: Frame) -> bool;
+
+    /// Move every key after the rest pose by `by` frames; one that would
+    /// land on or before the rest pose goes.
+    fn shift(&mut self, by: Frame);
 }
 
 impl<T> KeyList for Vec<Key<T>> {
@@ -381,6 +385,16 @@ impl<T> KeyList for Vec<Key<T>> {
     fn interp_at(&self, frame: Frame) -> Option<Interpolation> {
         let i = self.binary_search_by_key(&frame, |k| k.frame).ok()?;
         Some(self[i].interp)
+    }
+
+    fn shift(&mut self, by: Frame) {
+        self.retain_mut(|k| {
+            if k.frame <= REST_FRAME {
+                return true;
+            }
+            k.frame = k.frame.saturating_add(by);
+            k.frame > REST_FRAME
+        });
     }
 
     fn move_key(&mut self, from: Frame, to: Frame) -> bool {
