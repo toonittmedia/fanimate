@@ -34,6 +34,7 @@ mod icons;
 mod instance;
 mod kit;
 mod layout;
+mod learn;
 mod links;
 mod lipsync;
 mod markdown;

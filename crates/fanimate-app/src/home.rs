@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use eframe::egui::{self, Align2, FontId, Rect, RichText, ScrollArea, Sense, Stroke, pos2, vec2};
+use fanimate_editor::learn::LessonId;
 use fanimate_editor::{Action, Preset, Sample};
 
 use crate::app::Shell;
@@ -168,6 +169,9 @@ fn home(ui: &mut egui::Ui, shell: &mut Shell) {
         }
     });
     ui.add_space(26.0);
+    section_title(ui, shell, "Learn to animate");
+    lesson_cards(ui, shell);
+    ui.add_space(26.0);
     section_title(ui, shell, "Recent");
     recent(ui, shell, 5);
     if shell.recent.len() > 5 && ui.link("See all recent files").clicked() {
@@ -183,6 +187,25 @@ fn home(ui: &mut egui::Ui, shell: &mut Shell) {
         shell.ui.home_section = Section::Templates;
     }
     ui.add_space(20.0);
+}
+
+/// The lessons as cards; a click opens the lesson in a new file with the
+/// Learn window beside it.
+fn lesson_cards(ui: &mut egui::Ui, shell: &mut Shell) {
+    let mut chosen = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
+        for id in LessonId::ALL {
+            let lesson = id.lesson();
+            let detail = format!("{} min · {}", lesson.minutes, lesson.summary);
+            if card(ui, shell, lesson.title, &detail, None, None).clicked() {
+                chosen = Some(id);
+            }
+        }
+    });
+    if let Some(id) = chosen {
+        crate::learn::start(shell, id);
+    }
 }
 
 fn section_title(ui: &mut egui::Ui, shell: &Shell, text: &str) {

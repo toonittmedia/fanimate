@@ -631,6 +631,10 @@ pub fn window(ui: &mut egui::Ui, shell: &mut Shell) {
 }
 
 pub fn help(ui: &mut egui::Ui, shell: &mut Shell) {
+    if ui.button("Learn to Animate").clicked() {
+        shell.ui.learn = Some(crate::learn::Learn::open());
+        ui.close();
+    }
     if ui.button("Keyboard Shortcuts…").clicked() {
         shell.ui.show_shortcuts = true;
         ui.close();

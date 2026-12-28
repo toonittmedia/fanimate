@@ -10,6 +10,16 @@ This is the outline of the manual, with the essentials of each chapter. Chapters
 - **F1** or **Ctrl+Shift+P** opens the command palette: type part of any command's name.
 - Right-click anything (layers, keys, the canvas) for what you can do with it.
 
+### Learn to animate
+
+New to animation? **Help › Learn to Animate**, or a lesson card on the Home tab, opens the Learn window. Each lesson opens a new file of its own and walks you through one idea in a few minutes:
+
+- **Bounce a ball:** keyframes, timing and easing.
+- **Rig an arm:** bones, binding and posing.
+- **Draw a flipbook:** frame-by-frame drawing with onion skin.
+
+The window shows one step at a time, naming the tools and menus to use. Most steps tick themselves off as soon as your drawing shows the step done (it looks for the result, so any way of getting there counts); the rest have a **Done** button. **Skip** moves past a step, **Back** shows the one before again, and **Leave lesson** returns to the list. The lessons only read your work, never change it, so what you make is an ordinary project you can keep and save.
+
 ## 2. Projects
 
 - **File › New**, **Open**, **Save** and **Save As**. A project is one `.fnm` file (a ZIP archive of readable files; [format](../spec/fnm.md)). Older projects saved as folders still open and stay folders.

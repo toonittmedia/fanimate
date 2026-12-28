@@ -329,6 +329,8 @@ pub struct UiState {
     pub your_files: crate::yourfiles::YourFiles,
     /// The What's New dialog, while open.
     pub whats_new: Option<crate::whatsnew::WhatsNew>,
+    /// The Learn window, while open.
+    pub learn: Option<crate::learn::Learn>,
     /// A layer type change waiting for the answer to "this removes ...".
     pub confirm_convert: Option<(fanimate_editor::ConvertTo, String)>,
     /// The Clear Keyframes dialog, while open.
@@ -769,6 +771,7 @@ impl eframe::App for FanimateApp {
         crate::plugins::window(&ctx, shell);
         crate::preview::window(&ctx, shell);
         crate::whatsnew::window(&ctx, shell);
+        crate::learn::window(&ctx, shell);
         dialogs::confirm_convert(&ctx, shell);
         dialogs::clear_keys(&ctx, shell);
         crate::lipsync::ask(&ctx, shell);
