@@ -12,6 +12,7 @@ pub mod branding;
 mod editor;
 mod history;
 mod keymap;
+pub mod learn;
 pub mod snap;
 mod styles;
 pub mod system_fonts;
