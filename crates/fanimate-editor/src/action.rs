@@ -207,6 +207,12 @@ pub enum Action {
     FinishAction,
     /// Copy action n into the timeline at the current frame.
     InsertAction(usize),
+    /// Remove action block n from the timeline.
+    DeleteBlock(usize),
+    /// Replace action block n with ordinary keys.
+    BakeBlock(usize),
+    /// Set how many frames block n takes to ease in and out.
+    SetBlockEase(usize, fanimate_core::Frame),
     /// Make the mirror image of pose n, left for right, as a new pose.
     MirrorPose(usize),
     /// Copy action n to another bone layer (by layer id), matching bones by name.
@@ -403,6 +409,9 @@ impl Action {
                 | EditAction(_)
                 | FinishAction
                 | InsertAction(_)
+                | DeleteBlock(_)
+                | BakeBlock(_)
+                | SetBlockEase(..)
                 | MirrorPose(_)
                 | RetargetAction(..)
                 | DeleteAction(_)
@@ -604,7 +613,12 @@ impl Action {
             SavePose => "Save Pose",
             EditAction(_) => "Edit Action",
             FinishAction => "Finish Editing Action",
-            InsertAction(_) => "Insert Action Here",
+            InsertAction(_) => "Place at Current Frame",
+            DeleteBlock(_) => "Delete Block",
+            BakeBlock(_) => "Turn into Keys",
+            SetBlockEase(_, 0) => "No Easing",
+            SetBlockEase(_, 0..=4) => "Short (4 frames)",
+            SetBlockEase(..) => "Long (12 frames)",
             MirrorPose(_) => "Mirror Pose",
             RetargetAction(..) => "Copy to Rig",
             DeleteAction(_) => "Delete Action",
@@ -755,6 +769,9 @@ impl Action {
             | EditAction(_)
             | FinishAction
             | InsertAction(_)
+            | DeleteBlock(_)
+            | BakeBlock(_)
+            | SetBlockEase(..)
             | MirrorPose(_)
             | RetargetAction(..)
             | NewController(_)

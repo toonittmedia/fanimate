@@ -73,6 +73,12 @@ pub struct Palette {
     pub keyframe_ease: Color32,
     pub keyframe_curve: Color32,
     pub bone: Color32,
+    /// Action blocks: the fill and edge of the first row and of the second
+    /// (rows take them in turn), their names and their repeat counts.
+    pub block_fill: [Color32; 2],
+    pub block_edge: [Color32; 2],
+    pub block_text: Color32,
+    pub block_text_soft: Color32,
     pub success: Color32,
     pub error: Color32,
     pub onion_past: Color32,
@@ -145,6 +151,10 @@ impl Palette {
             keyframe_ease: c("keyframe-ease"),
             keyframe_curve: c("keyframe-curve"),
             bone: c("bone"),
+            block_fill: [c("block-a"), c("block-b")],
+            block_edge: [c("block-a-edge"), c("block-b-edge")],
+            block_text: c("block-text"),
+            block_text_soft: c("block-text-soft"),
             success: c("success"),
             error: c("error"),
             onion_past: c("onion-past"),

@@ -186,6 +186,23 @@ pub index: usize,
 pub name: String,
 pub kind: &'static str,
 pub length: i32,
+pub struct ActionBlockInfo {
+pub index: usize,
+pub action: usize,
+pub name: String,
+pub lane: u8,
+pub start: i32,
+pub length: i32,
+pub speed: f32,
+pub ease_in: i32,
+pub ease_out: i32,
+pub struct ActionBlockChange {
+pub start: Option<i32>,
+pub length: Option<i32>,
+pub lane: Option<u8>,
+pub speed: Option<f32>,
+pub ease_in: Option<i32>,
+pub ease_out: Option<i32>,
 pub struct KeyInfo {
 pub frame: i32,
 pub value: f32,
@@ -367,6 +384,12 @@ pub fn actions(&self, layer: u32) -> Result<Vec<ActionInfo>, ApiError> {
 pub fn save_pose( &mut self, layer: u32, name: Option<&str>, frame: Option<i32>, ) -> Result<usize, ApiError> {
 pub fn mirror_pose(&mut self, layer: u32, index: usize) -> Result<usize, ApiError> {
 pub fn insert_action(&mut self, layer: u32, index: usize, frame: i32) -> Result<(), ApiError> {
+pub fn action_blocks(&self, layer: u32) -> Result<Vec<ActionBlockInfo>, ApiError> {
+pub fn place_action_block(&mut self, layer: u32, index: usize, frame: i32) -> Result<usize, ApiError> {
+pub fn set_action_block( &mut self, layer: u32, block: usize, change: ActionBlockChange, ) -> Result<(), ApiError> {
+pub fn remove_action_block(&mut self, layer: u32, block: usize) -> Result<(), ApiError> {
+pub fn bake_action_block(&mut self, layer: u32, block: usize) -> Result<(), ApiError> {
+pub fn set_action_length(&mut self, layer: u32, index: usize, length: i32) -> Result<i32, ApiError> {
 pub fn import_svg(&mut self, svg: &str, name: &str) -> Result<u32, ApiError> {
 pub fn import_ora(&mut self, name: &str, bytes: &[u8]) -> Result<u32, ApiError> {
 pub fn controllers(&self, layer: u32, frame: Option<i32>) -> Result<Vec<ControllerInfo>, ApiError> {

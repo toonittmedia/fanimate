@@ -197,6 +197,8 @@ struct Rig<'a> {
     /// Index into `Evaluator::skins` and `Evaluator::smart`.
     depth: usize,
     actions: &'a [crate::actions::RigAction],
+    /// The actions placed on the timeline; empty while an action is edited.
+    blocks: &'a [crate::blocks::ActionBlock],
 }
 
 impl Evaluator {
@@ -573,6 +575,11 @@ impl Evaluator {
                     world,
                     depth,
                     actions: &skeleton.actions,
+                    blocks: if self.editing == Some(layer.id) {
+                        &[]
+                    } else {
+                        &skeleton.blocks
+                    },
                 };
                 self.visit(
                     children,
@@ -605,6 +612,10 @@ pub(crate) fn posed_bones(
     let on = actions_on;
     skeleton.angles(frame, angles);
     skeleton.placing(frame, placing);
+    // action blocks stand in for the keys, so a Smart Bone driven by one responds
+    if on {
+        crate::blocks::apply_to_bones(skeleton, frame, angles, placing);
+    }
     // Smart Bones: each driver, as the timeline poses it,
     // picks a frame of its action, which turns other bones
     smart.clear();
@@ -686,6 +697,7 @@ impl Evaluator {
         if let Some((r, _)) = rig
             && part.is_none()
         {
+            crate::blocks::apply_to_shape(&mut drawn, r.blocks, r.actions, frame, layer, index);
             morph(&mut drawn, r.actions, &self.smart[r.depth], layer, index);
         }
         if let Some((skins, weights, rel)) = skinned {

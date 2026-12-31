@@ -675,6 +675,7 @@ impl Checker {
                 }
                 let action_count = actions.len();
                 skeleton.actions = actions;
+                self.blocks(skeleton, &loc);
                 self.controllers(&mut skeleton.controllers, &loc, action_count, end);
                 self.springs(skeleton, &loc, end);
                 self.gestures(skeleton, &loc, end);
@@ -685,6 +686,55 @@ impl Checker {
             }
         }
     }
+    /// Action blocks: each names a regular action of its rig and has numbers in
+    /// range.
+    fn blocks(&mut self, skeleton: &mut fanimate_core::Skeleton, loc: &str) {
+        use fanimate_core::blocks::MAX_BLOCKS;
+        if skeleton.blocks.len() > MAX_BLOCKS {
+            self.issue(
+                Severity::Warning,
+                loc,
+                format!(
+                    "{} action blocks, only {MAX_BLOCKS} are read",
+                    skeleton.blocks.len()
+                ),
+                true,
+            );
+            if self.repair {
+                skeleton.blocks.truncate(MAX_BLOCKS);
+            }
+        }
+        let actions = &skeleton.actions;
+        let playable = |i: usize| actions.get(i).is_some_and(|a| a.driver.is_none());
+        let mut blocks = std::mem::take(&mut skeleton.blocks);
+        for (i, block) in blocks.iter_mut().enumerate() {
+            let mut fixed = *block;
+            if !playable(block.action) {
+                self.issue(
+                    Severity::Warning,
+                    loc,
+                    format!("action block {i} has no action to play; it is removed"),
+                    true,
+                );
+            }
+            if fixed.sanitize() {
+                self.issue(
+                    Severity::Warning,
+                    loc,
+                    format!("action block {i} has a number out of range"),
+                    true,
+                );
+                if self.repair {
+                    *block = fixed;
+                }
+            }
+        }
+        if self.repair {
+            blocks.retain(|b| playable(b.action));
+        }
+        skeleton.blocks = blocks;
+    }
+
     /// Remembered spring bakes: bones that are there, settings in range,
     /// frames in order and old keys that are sound. The baked keys themselves
     /// are ordinary keys, checked with the bones.

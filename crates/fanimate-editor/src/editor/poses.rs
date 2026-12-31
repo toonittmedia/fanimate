@@ -118,7 +118,7 @@ impl Editor {
         let Some(LayerKind::Bone { skeleton, .. }) = self.doc.find_mut(layer).map(|l| &mut l.kind) else {
             return Err("That is not a bone layer.".to_owned());
         };
-        skeleton.actions.insert(index + 1, new);
+        skeleton.insert_action_at(index + 1, new);
         Ok((index + 1, note))
     }
 }

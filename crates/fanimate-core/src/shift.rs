@@ -84,6 +84,9 @@ fn layers(list: &mut [Layer], by: Frame) {
                 for act in &mut skeleton.actions {
                     action(act, by);
                 }
+                for block in &mut skeleton.blocks {
+                    block.start = block.start.saturating_add(by);
+                }
                 for record in &mut skeleton.springs {
                     record.start = record.start.saturating_add(by);
                     record.end = record.end.saturating_add(by);

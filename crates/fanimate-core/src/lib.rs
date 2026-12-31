@@ -11,6 +11,7 @@
 pub mod actions;
 pub mod anim;
 pub mod autorig;
+pub mod blocks;
 pub mod bones;
 pub mod boolean;
 pub mod brush;

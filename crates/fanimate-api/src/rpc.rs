@@ -274,7 +274,37 @@ pub const METHODS: &[Method] = &[
     edit(
         "insert_action",
         "layer: number, index: number, frame: number",
-        "Put an action or pose into the timeline from a frame",
+        "Put an action or pose into the timeline as keys, from a frame",
+    ),
+    query(
+        "action_blocks",
+        "layer: number",
+        "The actions placed on the timeline as blocks",
+    ),
+    edit(
+        "place_action_block",
+        "layer: number, index: number, frame: number",
+        "Put an action on the timeline as a block that can be moved and repeated, returns the block's index",
+    ),
+    edit(
+        "set_action_block",
+        "layer: number, block: number, start: number (optional), length: number (optional), lane: number (optional), speed: number (optional), ease_in: number (optional), ease_out: number (optional)",
+        "Move, lengthen (which repeats the action), speed up or ease a block",
+    ),
+    edit(
+        "remove_action_block",
+        "layer: number, block: number",
+        "Take a block off the timeline; its action stays",
+    ),
+    edit(
+        "bake_action_block",
+        "layer: number, block: number",
+        "Turn a block into ordinary keys",
+    ),
+    edit(
+        "set_action_length",
+        "layer: number, index: number, length: number",
+        "Set how many frames an action lasts, returns the length it has now",
     ),
     edit(
         "import_svg",
@@ -998,6 +1028,37 @@ pub fn call(api: &mut Api<'_>, method: &str, params: &Value) -> Result<Value, Ap
             )?;
             Ok(Value::Null)
         }
+        "action_blocks" => json_of(api.action_blocks(param(params, "layer")?)?),
+        "place_action_block" => json_of(api.place_action_block(
+            param(params, "layer")?,
+            param(params, "index")?,
+            param(params, "frame")?,
+        )?),
+        "set_action_block" => {
+            let change = crate::ActionBlockChange {
+                start: optional(params, "start")?,
+                length: optional(params, "length")?,
+                lane: optional(params, "lane")?,
+                speed: optional(params, "speed")?,
+                ease_in: optional(params, "ease_in")?,
+                ease_out: optional(params, "ease_out")?,
+            };
+            api.set_action_block(param(params, "layer")?, param(params, "block")?, change)?;
+            Ok(Value::Null)
+        }
+        "remove_action_block" => {
+            api.remove_action_block(param(params, "layer")?, param(params, "block")?)?;
+            Ok(Value::Null)
+        }
+        "bake_action_block" => {
+            api.bake_action_block(param(params, "layer")?, param(params, "block")?)?;
+            Ok(Value::Null)
+        }
+        "set_action_length" => json_of(api.set_action_length(
+            param(params, "layer")?,
+            param(params, "index")?,
+            param(params, "length")?,
+        )?),
         "import_svg" => json_of(api.import_svg(
             &param::<String>(params, "svg")?,
             &param::<String>(params, "name")?,

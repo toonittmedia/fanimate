@@ -17,32 +17,7 @@ const PAD_SIZE: f32 = 112.0;
 
 pub fn section(ui: &mut egui::Ui, shell: &mut Shell, layer: LayerId) {
     let p = shell.palette;
-    ui.add_space(10.0);
-    ui.separator();
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Controllers").strong());
-        for kind in [ControllerKind::Slider, ControllerKind::Pad] {
-            let action = Action::NewController(kind);
-            let enabled = shell.editor.can_run(action);
-            if ui
-                .add_enabled(enabled, egui::Button::new(action.label()))
-                .on_hover_text(match kind {
-                    ControllerKind::Slider => "A slider whose value plays actions, from 0 to 1",
-                    ControllerKind::Pad => "A square pad with two values, each playing actions",
-                })
-                .clicked()
-            {
-                shell.pending.push(action);
-            }
-        }
-    });
     let count = shell.editor.controllers(layer).len();
-    if count == 0 {
-        ui.label(
-            RichText::new("A controller plays actions as you drag it. Right-click one to link actions.")
-                .color(p.text_muted),
-        );
-    }
     let frame = shell.editor.current_frame() as f32;
     let open = shell.editor.controllers_open();
     for i in 0..count {
@@ -99,6 +74,14 @@ pub fn section(ui: &mut egui::Ui, shell: &mut Shell, layer: LayerId) {
                 .on_hover_text(
                     "The value where the action is on its first frame, then where it is on its last",
                 );
+            });
+        }
+        if links.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Drives nothing yet.").color(p.text_muted));
+                ui.menu_button("Choose action…", |ui| {
+                    play_menu(ui, shell, layer, i, kind);
+                });
             });
         }
         ui.add_enabled_ui(open, |ui| match kind {
@@ -184,28 +167,8 @@ fn menu(
     kind: ControllerKind,
     links: &[(usize, ControllerAxis, f32, f32)],
 ) {
-    let axes: &[ControllerAxis] = if kind == ControllerKind::Pad {
-        &[ControllerAxis::X, ControllerAxis::Y]
-    } else {
-        &[ControllerAxis::X]
-    };
-    let regular: Vec<usize> = shell
-        .editor
-        .rig_actions(layer)
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| a.driver.is_none())
-        .map(|(i, _)| i)
-        .collect();
     ui.menu_button("Play Action", |ui| {
-        if regular.is_empty() {
-            ui.label(RichText::new("No actions to play yet").color(shell.palette.text_muted));
-        }
-        for action in &regular {
-            for axis in axes {
-                menus::item(ui, shell, Action::LinkController(controller, *action, *axis));
-            }
-        }
+        play_menu(ui, shell, layer, controller, kind);
     });
     if !links.is_empty() {
         ui.menu_button("Stop Playing", |ui| {
@@ -220,4 +183,29 @@ fn menu(
     }
     ui.separator();
     menus::item(ui, shell, Action::DeleteController(controller));
+}
+
+/// The actions a controller can be linked to.
+fn play_menu(ui: &mut egui::Ui, shell: &mut Shell, layer: LayerId, controller: usize, kind: ControllerKind) {
+    let axes: &[ControllerAxis] = if kind == ControllerKind::Pad {
+        &[ControllerAxis::X, ControllerAxis::Y]
+    } else {
+        &[ControllerAxis::X]
+    };
+    let regular: Vec<usize> = shell
+        .editor
+        .rig_actions(layer)
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.driver.is_none())
+        .map(|(i, _)| i)
+        .collect();
+    if regular.is_empty() {
+        ui.label(RichText::new("Make an action first").color(shell.palette.text_muted));
+    }
+    for action in &regular {
+        for axis in axes {
+            menus::item(ui, shell, Action::LinkController(controller, *action, *axis));
+        }
+    }
 }

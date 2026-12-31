@@ -99,7 +99,13 @@ A request without an `id` is a notification: it runs and nothing is answered. A 
 | `actions` | `layer` | The bone layer's actions: `index`, `name`, `kind` (`action`, `pose`, `smart_bone`), `length` |
 | `save_pose` | `layer`, optional `name`, `frame` | The pose's index: the whole rig on that frame (0 is the rest pose), kept as a one-frame action |
 | `mirror_pose` | `layer`, `index` | The index of a new pose, the left-for-right mirror of the pose by the bones' names (`arm L` swaps with `arm R`) |
-| `insert_action` | `layer`, `index`, `frame` | Puts an action or pose into the timeline from that frame |
+| `insert_action` | `layer`, `index`, `frame` | Puts an action or pose into the timeline from that frame as ordinary keys, keeping the rest pose. A pose's keys take the new-key interpolation |
+| `action_blocks` | `layer` | The actions placed as blocks: `index`, `action`, `name`, `lane`, `start`, `length`, `speed`, `ease_in`, `ease_out` |
+| `place_action_block` | `layer`, `index`, `frame` | The block's index. A block moves the rig without writing keys, so editing the action changes it. While it runs it wins over keys for the bones and points it moves. Poses and Smart Bone actions cannot be blocks |
+| `set_action_block` | `layer`, `block`, optional `start`, `length`, `lane`, `speed`, `ease_in`, `ease_out` | A block longer than its action repeats it; where two move the same thing, the lower `lane` wins. Numbers out of range are held within it |
+| `remove_action_block` | `layer`, `block` | Takes the block off the timeline; the action stays |
+| `bake_action_block` | `layer`, `block` | Turns the block into ordinary keys that move as it did |
+| `set_action_length` | `layer`, `index`, `length` | How many frames the action lasts, never shorter than its last key; returns the length it has now |
 | `import_svg` | `svg` (the file's text), `name` | The new layer's id: each top-level group becomes a vector layer, shapes outside a group make layers where the file draws them, and each `<text>` becomes a text layer. Linear and radial gradient fills are kept; a gradient on an outline becomes one colour |
 | `controllers` | `layer`, optional `frame` | The bone layer's master controllers: `index`, `name`, `kind` (`slider`, `pad`), `x`, `y` (0 to 1 on that frame), `links` |
 | `add_controller` | `layer`, `name`, `kind` (`slider` or `pad`) | The controller's index |

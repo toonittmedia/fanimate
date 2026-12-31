@@ -2,7 +2,8 @@
 //! actions and Smart Bone actions on a bone layer.
 
 use fanimate_core::actions::RigAction;
-use fanimate_core::{Frame, LayerId, LayerKind, Skeleton};
+use fanimate_core::anim::{Animatable, Key};
+use fanimate_core::{Channel, Frame, Interpolation, LayerId, LayerKind, REST_FRAME, Skeleton};
 
 use super::{Editor, StatusKind};
 
@@ -24,7 +25,7 @@ impl Editor {
         }
     }
 
-    fn rig_mut(&mut self, layer: LayerId) -> Option<&mut Skeleton> {
+    pub(super) fn rig_mut(&mut self, layer: LayerId) -> Option<&mut Skeleton> {
         match &mut self.doc.find_mut(layer)?.kind {
             LayerKind::Bone { skeleton, .. } => Some(skeleton),
             _ => None,
@@ -89,8 +90,7 @@ impl Editor {
         }
         skeleton.actions.push(act);
         let index = skeleton.actions.len() - 1;
-        self.doc.enter_action(layer, index);
-        self.go_to(0);
+        self.open_action(layer, index);
         self.selection = vec![layer];
         self.set_status(
             StatusKind::Info,
@@ -111,9 +111,18 @@ impl Editor {
             return false;
         }
         self.checkpoint("Edit action");
+        self.open_action(layer, index);
+        true
+    }
+
+    /// Show an action on the timeline, remembering where the playhead was.
+    fn open_action(&mut self, layer: LayerId, index: usize) {
+        if self.editing_action().is_none() {
+            self.action_return = Some(self.frame);
+        }
+        self.clear_key_selection();
         self.doc.enter_action(layer, index);
         self.go_to(0);
-        true
     }
 
     pub(super) fn finish_action(&mut self) -> bool {
@@ -121,12 +130,43 @@ impl Editor {
             return false;
         }
         self.checkpoint("Finish editing action");
+        self.clear_key_selection();
         self.doc.leave_action();
+        if let Some(frame) = self.action_return.take() {
+            self.go_to(frame.floor() as Frame);
+        }
         true
     }
 
-    /// Copy a regular action's keys into the timeline, starting at the
-    /// current frame.
+    /// Set how many frames action `index` runs, never less than its last key.
+    /// No undo step of its own: call [`Editor::checkpoint`] when a drag begins.
+    pub fn change_action_length(&mut self, layer: LayerId, index: usize, length: Frame) {
+        // while the action is open its keys are on the bones, not in it
+        let keyed = if self.editing_action() == Some((layer, index)) {
+            self.doc.find(layer).map_or(0, |l| {
+                l.channels()
+                    .into_iter()
+                    .filter_map(|ch| l.channel_keys(ch))
+                    .filter_map(|keys| {
+                        let mut frames = Vec::new();
+                        keys.frames_into(&mut frames);
+                        frames.into_iter().max()
+                    })
+                    .max()
+                    .unwrap_or(0)
+            })
+        } else {
+            self.rig_actions(layer).get(index).map_or(0, RigAction::last_key)
+        };
+        let length = length.clamp(keyed.max(1), 100_000);
+        if let Some(a) = self.rig_mut(layer).and_then(|s| s.actions.get_mut(index)) {
+            a.length = length;
+            self.dirty = true;
+        }
+    }
+
+    /// Put an action on the timeline at the current frame: a pose as keys, a
+    /// movement as a block.
     pub(super) fn insert_action(&mut self, index: usize) -> bool {
         if self.editing_action().is_some() {
             self.set_status(StatusKind::Info, "Finish editing the action first");
@@ -136,6 +176,23 @@ impl Editor {
             return false;
         };
         let at = self.current_frame();
+        let movement = self
+            .rig_actions(layer)
+            .get(index)
+            .is_some_and(|a| a.driver.is_none() && !a.is_pose());
+        if movement {
+            return match self.place_block(layer, index, at) {
+                Ok(_) => {
+                    let name = self.rig_actions(layer)[index].name.clone();
+                    self.set_status(StatusKind::Info, format!("Placed \"{name}\" on the timeline"));
+                    true
+                }
+                Err(e) => {
+                    self.set_status(StatusKind::Info, e);
+                    false
+                }
+            };
+        }
         match self.insert_action_on(layer, index, at) {
             Ok(name) => {
                 self.set_status(StatusKind::Info, format!("Inserted \"{name}\" at frame {at}"));
@@ -169,19 +226,14 @@ impl Editor {
             return Err("Smart Bone actions play by themselves when their bone turns".to_owned());
         }
         self.checkpoint("Insert action");
+        // a pose has no timing of its own, so it moves like any new key
+        let posed = act.is_pose().then_some(self.key_interp);
         if let Some(skeleton) = self.rig_mut(layer) {
             for b in &act.bones {
                 if let Some(bone) = skeleton.bones.get_mut(b.bone) {
-                    for k in &b.angle.keys {
-                        bone.angle.set_key(at.saturating_add(k.frame), k.value, k.interp);
-                    }
-                    for k in &b.shift.keys {
-                        bone.shift.set_key(at.saturating_add(k.frame), k.value, k.interp);
-                    }
-                    for k in &b.stretch.keys {
-                        bone.stretch
-                            .set_key(at.saturating_add(k.frame), k.value, k.interp);
-                    }
+                    insert_keys(&mut bone.angle, &b.angle.keys, at, posed);
+                    insert_keys(&mut bone.shift, &b.shift.keys, at, posed);
+                    insert_keys(&mut bone.stretch, &b.stretch.keys, at, posed);
                 }
             }
         }
@@ -189,6 +241,9 @@ impl Editor {
             if let Some(shape) = self.point_shape_mut((s.layer, s.shape)) {
                 for k in &s.path_keys {
                     if k.value.same_structure(&shape.path) {
+                        if shape.path_keys.is_empty() && at > REST_FRAME {
+                            shape.key_path(REST_FRAME, shape.path.clone(), k.interp);
+                        }
                         shape.key_path(at.saturating_add(k.frame), k.value.clone(), k.interp);
                     }
                 }
@@ -209,16 +264,12 @@ impl Editor {
             self.doc.leave_action();
         }
         if let Some(s) = self.rig_mut(layer) {
-            s.actions.remove(index);
-            // master controllers that held it let go; those holding later actions follow them up
-            for c in &mut s.controllers {
-                c.links.retain(|l| l.action != index);
-                for l in &mut c.links {
-                    if l.action > index {
-                        l.action -= 1;
-                    }
-                }
-            }
+            // controllers and blocks that held it let go; those holding later actions follow them up
+            let mut at = 0;
+            s.retain_actions(|_| {
+                at += 1;
+                at - 1 != index
+            });
         }
         true
     }
@@ -233,6 +284,24 @@ impl Editor {
         if let Some(a) = self.rig_mut(layer).and_then(|s| s.actions.get_mut(index)) {
             a.name = name.to_owned();
         }
+    }
+}
+
+/// Copy an action's keys into a channel from frame `at`. A channel with no
+/// keys first gets one on the rest pose, so earlier frames do not jump to
+/// what is inserted.
+fn insert_keys<T: Animatable>(
+    channel: &mut Channel<T>,
+    keys: &[Key<T>],
+    at: Frame,
+    interp: Option<Interpolation>,
+) {
+    let Some(first) = keys.first() else { return };
+    if channel.keys.is_empty() && at > REST_FRAME {
+        channel.set_key(REST_FRAME, channel.base, interp.unwrap_or(first.interp));
+    }
+    for k in keys {
+        channel.set_key(at.saturating_add(k.frame), k.value, interp.unwrap_or(k.interp));
     }
 }
 
@@ -341,7 +410,8 @@ mod tests {
         ed.run(Action::FinishAction);
         ed.go_to(30);
         ed.run(Action::InsertAction(0));
-        assert_eq!(ed.key_frames(rig), [30, 36]);
+        assert_eq!(ed.action_blocks(rig)[0].start, 30);
+        assert!(ed.key_frames(rig).is_empty());
         ed.run(Action::DeleteAction(0));
         assert!(ed.rig_actions(rig).is_empty());
         ed.rename_action(0, "x");

@@ -1,5 +1,6 @@
 //! The dockable panels and the status bar.
 
+mod action_blocks;
 mod actions;
 pub mod assistant;
 pub mod bone_bar;
@@ -413,7 +414,8 @@ pub fn status_bar(ui: &mut egui::Ui, shell: &mut Shell) {
                         part("Frame ".into(), prose.clone());
                         part(frame.to_string(), crate::theme::mono(12.0));
                         part(" of ".into(), prose.clone());
-                        part(doc.end.to_string(), crate::theme::mono(12.0));
+                        // an open action is counted by its own length
+                        part(shell.editor.play_range().1.to_string(), crate::theme::mono(12.0));
                         part(" | ".into(), prose);
                         part(crate::timecode::clock(frame, doc.fps), crate::theme::mono(12.0));
                         ui.label(job).on_hover_text("Frame, and seconds:frames");

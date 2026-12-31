@@ -51,7 +51,7 @@ pub fn start(shell: &mut Shell, kind: Kind) {
             .set_status(StatusKind::Info, "An export is already running");
         return;
     }
-    let name = shell.editor.doc.name.clone();
+    let name = crate::docs::project_name(&shell.editor);
     let name = if name.trim().is_empty() {
         "Fanimate".to_owned()
     } else {

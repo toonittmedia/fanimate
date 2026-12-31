@@ -93,7 +93,7 @@ pub fn section(ui: &mut egui::Ui, shell: &mut Shell, layer: LayerId) {
     ui.label(RichText::new("My poses").strong());
     if shell.pose_library.poses.is_empty() {
         ui.label(
-            RichText::new("Right-click a pose or action above and choose Save to My Poses. It is then here for every rig.")
+            RichText::new("Right-click a pose and choose Save to My Poses to use it on any rig.")
                 .color(p.text_muted),
         );
         return;
@@ -112,12 +112,12 @@ pub fn section(ui: &mut egui::Ui, shell: &mut Shell, layer: LayerId) {
                     .frame(false)
                     .min_size(egui::vec2(ui.available_width(), 24.0)),
             )
-            .on_hover_text("Click to add it to the selected rig. Bones are matched by name.");
+            .on_hover_text("Click to put it on the current frame");
         if response.clicked() {
             add = Some(i);
         }
         crate::menus::context_menu(&response, |ui| {
-            if ui.button("Add to This Rig").clicked() {
+            if ui.button("Use at Current Frame").clicked() {
                 add = Some(i);
                 ui.close();
             }
@@ -129,13 +129,8 @@ pub fn section(ui: &mut egui::Ui, shell: &mut Shell, layer: LayerId) {
     }
     if let Some(i) = add {
         let pose = shell.pose_library.poses[i].clone();
-        match shell.editor.insert_library_pose(layer, &pose) {
-            Ok((new, note)) => {
-                let name = shell.editor.rig_actions(layer)[new].name.clone();
-                shell
-                    .editor
-                    .set_status(StatusKind::Success, format!("Added \"{name}\" to this rig{note}"));
-            }
+        match shell.editor.use_library_pose(layer, &pose) {
+            Ok(done) => shell.editor.set_status(StatusKind::Success, done),
             Err(e) => shell.editor.set_status(StatusKind::Info, e),
         }
     }

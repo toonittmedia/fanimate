@@ -76,7 +76,7 @@ impl Preview {
         });
         Self {
             frame,
-            name: editor.doc.name.clone(),
+            name: crate::docs::project_name(editor),
             state: State::Rendering(rx),
             actual: false,
         }

@@ -17,7 +17,7 @@ use crate::theme::{self, Palette};
 use crate::timecode;
 
 use super::properties::{begin_edit, end_edits};
-use super::range_sticks;
+use super::{action_blocks, range_sticks};
 
 /// Stands for the camera where a row is named by a layer: it is not a layer,
 /// and no layer has this id.
@@ -45,7 +45,9 @@ pub fn show(ui: &mut egui::Ui, shell: &mut Shell) {
         shell.ui.timeline_frame_width = DEFAULT_FRAME_WIDTH;
     }
     let p = shell.palette;
-    let (start, end) = (shell.editor.doc.start, shell.editor.doc.end);
+    // an open action has its own frames, from 0 to its length
+    let action = shell.editor.editing_action();
+    let (start, end) = shell.editor.play_range();
     let fps = shell.editor.doc.fps.max(1.0);
 
     // the names column's width is the tab's; rows read it back from the shell
@@ -120,7 +122,11 @@ pub fn show(ui: &mut egui::Ui, shell: &mut Shell) {
     if let Some(pos) = ruler_resp.hover_pos()
         && rest_cell.contains(pos)
     {
-        ruler_resp.clone().on_hover_text("Rest pose");
+        ruler_resp.clone().on_hover_text(if action.is_some() {
+            "First frame of the action"
+        } else {
+            "Rest pose"
+        });
     }
     let label_every = nice_step(48.0 / fw);
     let second_every = second_label_every(fw, fps);
@@ -136,7 +142,7 @@ pub fn show(ui: &mut egui::Ui, shell: &mut Shell) {
             p.text_muted
         };
         // the rest pose is not a second, and has no number of its own
-        let rest = f == REST_FRAME;
+        let rest = f == REST_FRAME && action.is_none();
         let second = timecode::is_second_start(f, fps) && !rest;
         let h = if second {
             10.0
@@ -170,12 +176,28 @@ pub fn show(ui: &mut egui::Ui, shell: &mut Shell) {
         }
     }
 
+    if let Some((layer, index)) = action {
+        length_handle(
+            ui,
+            shell,
+            layer,
+            index,
+            ruler,
+            x_of(end as f32) + fw / 2.0,
+            &frame_at,
+        );
+    }
+
     // rows
     let rows_rect = Rect::from_min_max(pos2(full.left(), ruler.bottom()), full.max);
     let keys_clip = Rect::from_min_max(pos2(frames_rect.left(), rows_rect.top()), rows_rect.max);
-    let shown = visible_rows(&shell.editor, shell.hide_unanimated_layers);
+    let shown = match action {
+        Some((rig, _)) => action_rows(&shell.editor, rig),
+        None => visible_rows(&shell.editor, shell.hide_unanimated_layers),
+    };
     // the camera shows once it has keys, or while looking through it
-    let show_camera = shell.editor.doc.camera.is_animated() || shell.look_through_camera;
+    let show_camera =
+        action.is_none() && (shell.editor.doc.camera.is_animated() || shell.look_through_camera);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rows_rect));
     // where each row's keys are this frame, for box select and the scale grips
     let mut key_rows: Vec<KeyRow> = Vec::new();
@@ -206,10 +228,32 @@ pub fn show(ui: &mut egui::Ui, shell: &mut Shell) {
                     }
                 }
             }
+            if let Some((rig, _)) = action {
+                for (id, depth) in shown {
+                    row(ui, shell, id, depth, keys_clip, &x_of, &frame_at, &mut key_rows);
+                    for ch in action_channels(&shell.editor, rig, id) {
+                        property_row(
+                            ui,
+                            shell,
+                            id,
+                            ch,
+                            depth,
+                            keys_clip,
+                            &x_of,
+                            &frame_at,
+                            &mut key_rows,
+                        );
+                    }
+                }
+                return;
+            }
             for (id, depth) in shown {
                 row(ui, shell, id, depth, keys_clip, &x_of, &frame_at, &mut key_rows);
                 // a text layer's animators, as range sticks under it
                 if let Some(strip) = range_sticks::rows(ui, shell, id, depth, keys_clip, &x_of, &frame_at) {
+                    stick_bottom = stick_bottom.max(strip.bottom());
+                }
+                if let Some(strip) = action_blocks::rows(ui, shell, id, depth, keys_clip, &x_of, &frame_at) {
                     stick_bottom = stick_bottom.max(strip.bottom());
                 }
                 // a layer opened with a double-click lists its properties
@@ -470,7 +514,88 @@ fn filter_rows(
 
 /// Whether the layer, or any layer inside it, has keys.
 fn has_motion(layer: &Layer) -> bool {
-    layer.is_animated() || layer.kind.children().is_some_and(|c| c.iter().any(has_motion))
+    layer.is_animated()
+        || matches!(&layer.kind, LayerKind::Bone { skeleton, .. } if !skeleton.blocks.is_empty())
+        || layer.kind.children().is_some_and(|c| c.iter().any(has_motion))
+}
+
+/// The rows of an open action: its rig, and the layers inside it whose points
+/// the action animates.
+fn action_rows(ed: &fanimate_editor::Editor, rig: LayerId) -> Vec<(LayerId, usize)> {
+    ed.display_rows()
+        .into_iter()
+        .filter(|(id, _)| {
+            *id == rig || (ed.doc.is_within(*id, rig) && !action_channels(ed, rig, *id).is_empty())
+        })
+        .map(|(id, _)| (id, usize::from(id != rig)))
+        .collect()
+}
+
+/// The properties listed under a row of an open action: the bones that have
+/// keys in it (and the picked bone), and the shapes whose points do.
+fn action_channels(ed: &fanimate_editor::Editor, rig: LayerId, id: LayerId) -> Vec<ChannelId> {
+    let Some(layer) = ed.doc.find(id) else {
+        return Vec::new();
+    };
+    let picked = ed.selected_bone().filter(|b| b.layer == id).map(|b| b.bone);
+    layer
+        .channels()
+        .into_iter()
+        .filter(|ch| match *ch {
+            ChannelId::Bone(i) if id == rig => {
+                picked == Some(i)
+                    || layer
+                        .channel_keys(*ch)
+                        .is_some_and(|k| !key_frames_of(k).is_empty())
+            }
+            ChannelId::BoneMove(_) | ChannelId::BoneStretch(_) => id == rig,
+            ChannelId::Shape(_) => id != rig,
+            _ => false,
+        })
+        .collect()
+}
+
+fn key_frames_of(keys: &dyn KeyList) -> Vec<Frame> {
+    let mut frames = Vec::new();
+    keys.frames_into(&mut frames);
+    frames
+}
+
+/// The grip at the end of an open action's frames on the ruler: drag it to
+/// make the action longer or shorter.
+fn length_handle(
+    ui: &mut egui::Ui,
+    shell: &mut Shell,
+    layer: LayerId,
+    index: usize,
+    ruler: Rect,
+    x: f32,
+    frame_at: &impl Fn(f32) -> Frame,
+) {
+    let p = shell.palette;
+    let grab = Rect::from_min_max(pos2(x - 5.0, ruler.top()), pos2(x + 5.0, ruler.bottom()));
+    if !ruler.intersects(grab) {
+        return;
+    }
+    let resp = ui.interact(grab, Id::new("action-length"), Sense::click_and_drag());
+    let hot = resp.hovered() || resp.dragged();
+    if hot {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+    }
+    if resp.drag_started() {
+        shell.editor.checkpoint("Set action length");
+    }
+    if resp.dragged()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        shell.editor.change_action_length(layer, index, frame_at(pos.x));
+    }
+    ui.painter_at(ruler).rect_filled(
+        Rect::from_min_max(pos2(x - 2.0, ruler.center().y), pos2(x + 2.0, ruler.bottom())),
+        2.0,
+        if hot { p.accent } else { p.text },
+    );
+    resp.on_hover_text("Drag to set how long the action is");
 }
 
 /// The layer rows to list: every layer, or with `hide_unanimated` only the
@@ -533,7 +658,19 @@ fn last_frame(shell: &Shell) -> Frame {
         .max()
         .unwrap_or(0);
     let camera = ed.doc.camera.key_frames().last().copied().unwrap_or(0);
-    ed.doc.end.max(latest_key).max(camera).max(ed.current_frame())
+    let latest_block = ed
+        .display_rows()
+        .into_iter()
+        .flat_map(|(id, _)| ed.action_blocks(id))
+        .map(|b| b.end())
+        .max()
+        .unwrap_or(0);
+    ed.play_range()
+        .1
+        .max(latest_key)
+        .max(latest_block)
+        .max(camera)
+        .max(ed.current_frame())
 }
 
 /// The furthest the view may scroll, in frames from the rest pose: until
@@ -2296,8 +2433,8 @@ fn key_glyphs(layer: &fanimate_core::Layer) -> Vec<(Frame, Option<Interpolation>
 /// How close, in points, the pointer must be to a key to drag it.
 const KEY_GRAB_PX: f32 = 6.0;
 
-/// While an action is open, say so above the timeline: its keys are being
-/// edited, not the main timeline's.
+/// While an action is open, say so above the timeline: which one, how long it
+/// is, and the way back to the scene.
 fn action_banner(ui: &mut egui::Ui, shell: &mut Shell) {
     let Some((layer, index)) = shell.editor.editing_action() else {
         return;
@@ -2306,22 +2443,46 @@ fn action_banner(ui: &mut egui::Ui, shell: &mut Shell) {
         return;
     };
     let p = shell.palette;
-    let text = format!(
-        "Editing action \"{}\" (frames 0 to {}). Changes go into the action, not the timeline.",
-        act.name, act.length
-    );
+    let rig = shell
+        .editor
+        .doc
+        .find(layer)
+        .map_or_else(String::new, |l| l.name.clone());
+    let (name, smart) = (act.name.clone(), act.driver.is_some());
+    let mut length = act.length;
     egui::Frame::NONE
         .fill(p.accent.gamma_multiply(0.25))
         .inner_margin(egui::Margin::symmetric(8, 3))
         .corner_radius(3.0)
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(text).size(12.0).color(p.text));
-                if ui.button("Finish editing").clicked() {
+            ui.horizontal_wrapped(|ui| {
+                let done = egui::Button::new(RichText::new("Done").color(p.on_button)).fill(p.button);
+                if ui.add(done).on_hover_text("Back to the scene").clicked() {
                     shell.pending.push(Action::FinishAction);
+                }
+                ui.label(RichText::new(format!("Scene  ›  {rig}  ›")).color(p.text_muted));
+                ui.label(RichText::new(name).strong());
+                ui.separator();
+                ui.label("Length");
+                let drag = ui.add(
+                    egui::DragValue::new(&mut length)
+                        .range(1..=100_000)
+                        .suffix(" frames"),
+                );
+                if drag.changed() {
+                    begin_edit(shell, &drag, "Set action length");
+                    shell.editor.change_action_length(layer, index, length);
+                }
+                if smart {
+                    ui.separator();
+                    ui.label(
+                        RichText::new("Turn its bone on later frames, then pose what follows.")
+                            .color(p.text_muted),
+                    );
                 }
             });
         });
+    end_edits(ui, shell);
 }
 
 /// One choice in a list of interpolations (the dropdown beside the transport
@@ -2546,21 +2707,27 @@ fn transport(ui: &mut egui::Ui, shell: &mut Shell) {
         });
         // the last frame of the animation, set right here
         ui.label(RichText::new("of").color(shell.palette.text_muted));
-        let mut new_end = end;
-        let r = ui
-            .scope(|ui| {
-                ui.style_mut().override_font_id = Some(theme::mono(12.0));
-                ui.add(
-                    egui::DragValue::new(&mut new_end)
-                        .range(start..=100_000)
-                        .speed(0.2),
-                )
-            })
-            .inner
-            .on_hover_text("Last frame of the animation. Frames after it stay on the timeline.");
-        if r.changed() {
-            begin_edit(shell, &r, "Change last frame");
-            shell.editor.doc.end = new_end.max(start);
+        // an open action has its own last frame, set in the banner or on the ruler
+        if shell.editor.editing_action().is_some() {
+            let last = shell.editor.play_range().1;
+            ui.label(RichText::new(last.to_string()).font(theme::mono(12.0)));
+        } else {
+            let mut new_end = end;
+            let r = ui
+                .scope(|ui| {
+                    ui.style_mut().override_font_id = Some(theme::mono(12.0));
+                    ui.add(
+                        egui::DragValue::new(&mut new_end)
+                            .range(start..=100_000)
+                            .speed(0.2),
+                    )
+                })
+                .inner
+                .on_hover_text("Last frame of the animation. Frames after it stay on the timeline.");
+            if r.changed() {
+                begin_edit(shell, &r, "Change last frame");
+                shell.editor.doc.end = new_end.max(start);
+            }
         }
         let fps = shell.editor.doc.fps;
         ui.label(

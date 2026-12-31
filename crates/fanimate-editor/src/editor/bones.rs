@@ -820,6 +820,11 @@ impl Editor {
 
     /// End the bone gesture. A new bone left with no length is removed.
     pub fn end_bone_drag(&mut self) {
+        if matches!(self.bone_drag, Some(BoneDrag::Pose { .. }))
+            && let Some(bone) = self.bone
+        {
+            self.warn_bone_in_block(bone);
+        }
         if let Some(BoneDrag::Add { bone }) = self.bone_drag.take()
             && self.bone(bone).is_some_and(|b| b.length < 0.5)
         {

@@ -29,5 +29,7 @@ Springs make loose parts swing as the body moves. In the **Bones** panel, pick t
 
 - **Actions** are poses or moves you can reuse: a blink, a wave, a walk.
 - **Smart Bones** fix things automatically: turn a dial bone and the head turns, or bend an elbow and the arm keeps its shape.
+- Click a pose to put it on the current frame. Press **Place** on a move to put it on the timeline as a block in an **Actions** row. Drag the block to move it (hold **Alt** to copy), drag either end to repeat it, or hold **Ctrl** there to change its speed. While it plays it takes over the bones it moves, and it eases in and out of your keys.
+- Double-click a block to edit its action on its own timeline. Every block of that action changes with it. Right-click a block to turn it into ordinary keys.
 - **Controllers** are sliders and pads that drive a whole action from one control.
 - Right-click an action and choose **Save to My Poses** to use it in any project, or **Copy to Rig** to put it on another character.

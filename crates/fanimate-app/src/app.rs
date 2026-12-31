@@ -462,6 +462,8 @@ pub struct Shell {
     /// Conversations that are not on screen, still working or waiting.
     pub open_chats: Vec<crate::assistant::Assistant>,
     pub assistant: crate::assistant::Assistant,
+    /// The pictures on the Actions panel's pose tiles.
+    pub pose_thumbs: crate::pose_thumbs::PoseThumbs,
     /// Which chat holds which layers, and their notes.
     pub board: fanimate_agent::board::Board,
     pub plugins: crate::plugins::Plugins,
@@ -619,6 +621,7 @@ impl FanimateApp {
                 palette,
                 canvas,
                 render_state: cc.wgpu_render_state.clone(),
+                pose_thumbs: Default::default(),
                 view: CanvasView {
                     center: Default::default(),
                     zoom: 1.0,
@@ -937,8 +940,7 @@ pub fn window_title(shell: &Shell) -> String {
     if shell.docs.home_front() {
         return "Home".into();
     }
-    let ed = &shell.editor;
-    format!("{}{}", ed.doc.name, if ed.dirty { " •" } else { "" })
+    crate::docs::title_line(&shell.editor)
 }
 
 /// Whether any open document has unsaved changes.
@@ -1638,7 +1640,7 @@ fn handle_dropped_files(ctx: &egui::Context, shell: &mut Shell) {
 fn save_as_folder(shell: &mut Shell) {
     let mut dialog = rfd::FileDialog::new()
         .set_title("Save the project as a folder")
-        .set_file_name(format!("{}.fnm", shell.editor.doc.name));
+        .set_file_name(format!("{}.fnm", crate::docs::project_name(&shell.editor)));
     if let Some(dir) = shell
         .editor
         .path
@@ -1723,7 +1725,7 @@ pub fn save(shell: &mut Shell, ask: bool) -> bool {
         _ => {
             let mut dialog = rfd::FileDialog::new()
                 .set_title("Save Fanimate project")
-                .set_file_name(format!("{}.fnm", shell.editor.doc.name))
+                .set_file_name(format!("{}.fnm", crate::docs::project_name(&shell.editor)))
                 .add_filter("Fanimate project", &["fnm"]);
             if let Some(dir) = shell
                 .editor

@@ -217,6 +217,19 @@ impl RigAction {
         }
     }
 
+    /// The frame of the action's last key, 0 when it has none.
+    pub fn last_key(&self) -> Frame {
+        let bones = self.bones.iter().flat_map(|b| {
+            [
+                b.angle.keys.last().map(|k| k.frame),
+                b.shift.keys.last().map(|k| k.frame),
+                b.stretch.keys.last().map(|k| k.frame),
+            ]
+        });
+        let shapes = self.shapes.iter().map(|s| s.path_keys.last().map(|k| k.frame));
+        bones.chain(shapes).flatten().max().unwrap_or(0)
+    }
+
     fn bone(&self, bone: usize) -> Option<&Channel<f32>> {
         self.keys_of(bone).map(|b| &b.angle)
     }
@@ -477,6 +490,8 @@ impl Document {
         if let Some(act) = actions.get_mut(edit.action) {
             act.bones = bone_keys;
             act.shapes = shape_keys;
+            // an action is at least as long as what was keyed in it
+            act.length = act.length.max(act.last_key());
         }
     }
 }

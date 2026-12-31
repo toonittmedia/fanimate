@@ -81,6 +81,7 @@ The version number says how new a file's format is. `requires` says which parts 
 | `video@1` | Any layer is a [video layer](#type-video) | 7 |
 | `bone-motion@1` | Any bone, in the rig or in one of its actions, has keys of [`shift` or `stretch`](#bones) | 7 |
 | `no-render@1` | Any layer has `no_render` set | 7 |
+| `action-blocks@1` | Any bone layer has [action blocks](#action-blocks) | 7 |
 | `clip@1` | Any layer has a [`clip`](#clips) record | 7 |
 | `sound-trim@1` | Any sound layer has `trim_in` above 0 or a `trim_out` | 7 |
 
@@ -382,6 +383,7 @@ A skeleton. Shapes on vector layers anywhere inside `children` can bind to its b
 | `skeleton.actions` | array of [actions](#actions) | Optional (version 3) |
 | `skeleton.next_bone_id` | integer | Optional (version 7), left out when 0. The next bone id to hand out, above every bone's id. Ids are not reused. |
 | `skeleton.controllers` | array of [master controllers](#master-controllers) | Optional (version 7). At most 256. A project with any requires `controllers@1` |
+| `skeleton.blocks` | array of [action blocks](#action-blocks) | Optional (version 7), left out when empty. At most 1024. A project with any requires `action-blocks@1` |
 | `skeleton.springs` | array of [spring bakes](#spring-bakes) | Optional (version 7), left out when empty. Requires no feature |
 | `skeleton.gestures` | array of [gesture records](#gesture-records) | Optional (version 7, written from 0.7.2), left out when empty. Requires no feature |
 | `children` | array of layers | Drawn first to last |
@@ -639,6 +641,23 @@ An action is a short animation kept on a bone layer, outside the main timeline.
 3. Every shape in `shapes` moves point by point by its keys' path at that frame minus their path at the action's first frame. Keys whose commands differ from the shape's path are ignored.
 4. Several Smart Bone actions add up. Smart Bone actions do not move their own drivers or drive each other.
 
+## Action blocks
+
+A block plays a regular action on the timeline without copying its keys there, so changing the action changes every block of it.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `action` | integer | The index of the action in `skeleton.actions`. Never a Smart Bone action. |
+| `lane` | integer | Optional, 0 to 7, left out when 0. The row it sits in. |
+| `start` | integer | The timeline frame the action's first frame plays on, 1 or later. |
+| `length` | integer | The block covers `start` to `start + length`, both included. Positive. |
+| `speed` | number | Optional, 0.05 to 20, left out when 1. Action frames per timeline frame. |
+| `ease_in`, `ease_out` | integer | Optional, left out when 0, at most `length`. Frames over which the block takes over from the keys and hands back to them. |
+
+On a frame `f` inside the block the action is read at `(f - start) * speed`. Up to the action's `length` that is the action frame; past it the action repeats, read at the remainder after dividing by `length`. The block's weight is `min(ramp in, ramp out)`, where ramp in is `(f - start) / ease_in` and ramp out is `(start + length - f) / ease_out`, each held within 0 and 1 (1 when the ease is 0), then smoothed by `w * w * (3 - 2w)`.
+
+Every bone and every shape the action has keys for takes the value of the keys blended towards the value of the action by that weight. Bones and shapes it has no keys for are left alone. Where blocks move the same thing, they apply from the highest lane to the lowest, so the lowest lane wins. Blocks apply after the timeline's keys and before Smart Bone actions and controllers. They do nothing on frame 0, and a bone layer whose action is open for editing plays none.
+
 ## Channels
 
 Any animatable value is a channel:
@@ -788,6 +807,8 @@ Readers should validate on load. Fanimate's validator reports, and on request re
 | Audio `volume` negative or not finite | Error | Set to 1 |
 | Sound file missing | Warning | None; the layer is silent |
 | Action whose `driver` does not exist | Error | Remove the action |
+| Action block naming no action, or a Smart Bone action | Warning | Remove the block |
+| Action blocks: more than 1024, or a number out of range | Warning | Cut to 1024; hold each number within its range |
 | Action `length` not positive | Error | Set to 1 |
 | Action keys for a bone that does not exist | Error | Remove those keys |
 | Action keys out of order, duplicated, negative or not finite | Error | As for channel keys |

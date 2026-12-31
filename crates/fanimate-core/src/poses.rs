@@ -235,6 +235,7 @@ impl LibraryPose {
             next_bone_id: skeleton.next_bone_id,
             actions: Vec::new(),
             controllers: Vec::new(),
+            blocks: Vec::new(),
             springs: Vec::new(),
             gestures: Vec::new(),
         };

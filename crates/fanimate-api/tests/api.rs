@@ -2256,3 +2256,51 @@ fn a_movement_is_measured_in_canvas_pixels_without_changing_anything() {
     );
     assert_eq!(ed.revision(), revision);
 }
+
+#[test]
+fn an_action_is_placed_as_a_block_changed_and_baked_through_the_api() {
+    let mut ed = fresh();
+    let mut api = Api::new(&mut ed);
+    let layer = api.add_bone_layer("Body").unwrap();
+    let arm = api.add_bone(layer, "arm", None, 0.0, 0.0, 60.0).unwrap();
+    api.set_bone_angle(layer, arm, 0.0, Some(1)).unwrap();
+    api.set_bone_angle(layer, arm, 90.0, Some(13)).unwrap();
+    let pose = api.save_pose(layer, Some("Up"), Some(13)).unwrap();
+    assert_eq!(
+        api.place_action_block(layer, pose, 20).unwrap_err().code,
+        ErrorCode::InvalidArgument,
+        "a pose is not a block"
+    );
+    assert_eq!(
+        api.place_action_block(layer, 9, 20).unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    assert_eq!(api.set_action_length(layer, pose, 8).unwrap(), 8);
+
+    let block = api.place_action_block(layer, pose, 20).unwrap();
+    api.set_action_block(
+        layer,
+        block,
+        fanimate_api::ActionBlockChange {
+            length: Some(24),
+            ease_in: Some(0),
+            ease_out: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let listed = api.action_blocks(layer).unwrap();
+    assert_eq!(
+        (listed[0].name.as_str(), listed[0].start, listed[0].length),
+        ("Up", 20, 24)
+    );
+    api.bake_action_block(layer, block).unwrap();
+    assert!(api.action_blocks(layer).unwrap().is_empty());
+    assert_eq!(
+        api.remove_action_block(layer, 0).unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    // each call was one undo step
+    assert!(api.undo().unwrap());
+    assert_eq!(api.action_blocks(layer).unwrap().len(), 1);
+}

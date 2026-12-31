@@ -44,6 +44,7 @@ mod panels;
 mod places;
 mod plugins;
 mod policy;
+mod pose_thumbs;
 mod preview;
 mod recovery;
 mod render_queue;

@@ -549,6 +549,7 @@ impl Editor {
 
     pub fn clear_key_selection(&mut self) {
         self.selected_keys.clear();
+        self.selected_block = None;
     }
 
     /// `k` with, for a summary key, the property keys under it.

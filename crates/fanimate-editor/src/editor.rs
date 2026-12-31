@@ -18,6 +18,8 @@ use crate::history::History;
 mod actions;
 mod arrange;
 mod assist;
+mod blocks;
+pub use blocks::BlockDragKind;
 mod bones;
 mod booleans;
 mod captions;
@@ -154,6 +156,11 @@ pub struct Editor {
     /// How keys made from now on move on to the next key (the timeline's
     /// dropdown). Keys already there keep theirs.
     pub key_interp: Interpolation,
+    /// The action block picked on the timeline.
+    selected_block: Option<(LayerId, usize)>,
+    block_drag: Option<blocks::BlockDrag>,
+    /// Where the playhead was before an action was opened.
+    action_return: Option<f32>,
     /// The settings the next Bake Spring Motion uses.
     pub spring: fanimate_core::physics::SpringParams,
     pub spring_extra: physics::SpringExtra,
@@ -296,6 +303,9 @@ impl Editor {
             frame,
             playing: false,
             key_interp: Interpolation::Smooth,
+            selected_block: None,
+            block_drag: None,
+            action_return: None,
             spring: fanimate_core::physics::SpringParams::default(),
             spring_extra: physics::SpringExtra::default(),
             tool: Tool::default(),
@@ -643,6 +653,13 @@ impl Editor {
                 self.delete_selected_keys();
             }
             // with a point tool, editing commands act on points
+            Delete if self.focus == Focus::Timeline && self.selected_block().is_some() => {
+                if let Some((layer, i)) = self.selected_block()
+                    && let Err(e) = self.delete_block(layer, i)
+                {
+                    self.set_status(StatusKind::Info, e);
+                }
+            }
             Delete if self.tool.edits_points() && !self.points.is_empty() => {
                 self.delete_points();
             }
@@ -749,6 +766,28 @@ impl Editor {
             InsertAction(i) => {
                 self.insert_action(i);
             }
+            DeleteBlock(i) | BakeBlock(i) => {
+                if let Some(layer) = self.actions_layer() {
+                    let done = if matches!(action, BakeBlock(_)) {
+                        self.bake_block(layer, i)
+                    } else {
+                        self.delete_block(layer, i)
+                    };
+                    if let Err(e) = done {
+                        self.set_status(StatusKind::Info, e);
+                    }
+                }
+            }
+            SetBlockEase(i, frames) => {
+                if let Some(layer) = self.actions_layer()
+                    && let Some(mut block) = self.action_blocks(layer).get(i).copied()
+                {
+                    (block.ease_in, block.ease_out) = (frames, frames);
+                    if let Err(e) = self.set_block(layer, i, block) {
+                        self.set_status(StatusKind::Info, e);
+                    }
+                }
+            }
             SavePose => {
                 self.save_pose();
             }
@@ -823,10 +862,10 @@ impl Editor {
             PlayPause => self.playing = !self.playing,
             NextFrame => self.step(1),
             PrevFrame => self.step(-1),
-            FirstFrame => self.go_to(self.doc.start),
+            FirstFrame => self.go_to(self.play_range().0),
             GoToRestPose => self.go_to(REST_FRAME),
             SetLoop(mode) => self.set_loop_on_selected_keys(mode),
-            LastFrame => self.go_to(self.doc.end),
+            LastFrame => self.go_to(self.play_range().1),
             NextKey => self.jump_key(true),
             PrevKey => self.jump_key(false),
             AddKey => self.add_key(),
@@ -969,7 +1008,7 @@ impl Editor {
             | ToggleVisibility | ToggleRender => has_sel,
             // Delete acts on what has focus: keys, points, shapes or a bone
             Delete => {
-                self.focus == Focus::Timeline && self.has_selected_keys()
+                self.focus == Focus::Timeline && (self.has_selected_keys() || self.selected_block().is_some())
                     || self.tool.edits_points() && !self.points.is_empty()
                     || self.tool.group() == crate::action::ToolGroup::Bone && self.selected_bone().is_some()
                     || !self.selected_shapes().is_empty()
@@ -1787,6 +1826,15 @@ impl Editor {
         self.go_to(self.current_frame() + by);
     }
 
+    /// The frames playback runs over: the open action's own while one is
+    /// being edited, else the project's.
+    pub fn play_range(&self) -> (Frame, Frame) {
+        match self.editing_action() {
+            Some((layer, i)) => (REST_FRAME, self.rig_actions(layer).get(i).map_or(1, |a| a.length)),
+            None => (self.doc.start, self.doc.end),
+        }
+    }
+
     /// Advance playback by `seconds`, looping over the frame range.
     pub fn tick(&mut self, seconds: f32) {
         if !self.playing {
@@ -1794,12 +1842,13 @@ impl Editor {
         }
         // played from the rest pose or from past the last frame, it starts
         // over from the first
-        if self.frame < self.doc.start as f32 || self.frame >= (self.doc.end + 1) as f32 {
-            self.frame = self.doc.start as f32;
+        let (start, end) = self.play_range();
+        if self.frame < start as f32 || self.frame >= (end + 1) as f32 {
+            self.frame = start as f32;
         }
-        let n = self.doc.frame_count().max(1) as f32;
-        let t = self.frame - self.doc.start as f32 + seconds * self.doc.fps;
-        self.frame = self.doc.start as f32 + t.rem_euclid(n);
+        let n = (end - start + 1).max(1) as f32;
+        let t = self.frame - start as f32 + seconds * self.doc.fps;
+        self.frame = start as f32 + t.rem_euclid(n);
     }
 
     /// The frames onion skins show: up to `before` frames before the current

@@ -524,6 +524,37 @@ pub struct ActionInfo {
     pub length: i32,
 }
 
+/// An action placed on the timeline as one block.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ActionBlockInfo {
+    /// The block's index, what the block calls take.
+    pub index: usize,
+    /// The action's index in `actions`, and its name.
+    pub action: usize,
+    pub name: String,
+    /// The row it sits in under the rig, from 0. A lower row wins.
+    pub lane: u8,
+    /// The first frame it plays on, and how many frames it runs after that.
+    pub start: i32,
+    pub length: i32,
+    /// Action frames per timeline frame.
+    pub speed: f32,
+    pub ease_in: i32,
+    pub ease_out: i32,
+}
+
+/// What to change about a block. A field left out is left as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionBlockChange {
+    pub start: Option<i32>,
+    pub length: Option<i32>,
+    pub lane: Option<u8>,
+    pub speed: Option<f32>,
+    pub ease_in: Option<i32>,
+    pub ease_out: Option<i32>,
+}
+
 /// One key of a curve.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct KeyInfo {
@@ -2531,6 +2562,121 @@ impl<'a> Api<'a> {
             ed.insert_action_on(LayerId(layer), index, frame)
                 .map(|_| ())
                 .map_err(|e| ApiError::new(ErrorCode::InvalidArgument, e))
+        })
+    }
+
+    /// The action blocks of a bone layer, in the order they were placed.
+    pub fn action_blocks(&self, layer: u32) -> Result<Vec<ActionBlockInfo>, ApiError> {
+        let skeleton = self.skeleton(layer)?;
+        Ok(skeleton
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(index, b)| ActionBlockInfo {
+                index,
+                action: b.action,
+                name: skeleton
+                    .actions
+                    .get(b.action)
+                    .map_or_else(String::new, |a| a.name.clone()),
+                lane: b.lane,
+                start: b.start,
+                length: b.length,
+                speed: b.speed,
+                ease_in: b.ease_in,
+                ease_out: b.ease_out,
+            })
+            .collect())
+    }
+
+    /// Put action `index` on the timeline as a block starting on `frame`: it
+    /// moves the rig without writing keys, so editing the action changes it.
+    /// Poses and Smart Bone actions cannot be blocks. Returns the block's index.
+    pub fn place_action_block(&mut self, layer: u32, index: usize, frame: i32) -> Result<usize, ApiError> {
+        self.require_action(layer, index)?;
+        if !(0..=MAX_FRAME).contains(&frame) {
+            return Err(ApiError::new(
+                ErrorCode::InvalidArgument,
+                format!("a frame is from 0 to {MAX_FRAME}"),
+            ));
+        }
+        self.edit("Place action", |ed| {
+            ed.place_block(LayerId(layer), index, frame)
+                .map_err(|e| ApiError::new(ErrorCode::InvalidArgument, e))
+        })
+    }
+
+    /// Move, lengthen, speed up or ease a block. Numbers out of range are held
+    /// within it, and a block that would run into another moves to a free row.
+    pub fn set_action_block(
+        &mut self,
+        layer: u32,
+        block: usize,
+        change: ActionBlockChange,
+    ) -> Result<(), ApiError> {
+        let mut to = self.action_block(layer, block)?;
+        to.start = change.start.unwrap_or(to.start);
+        to.length = change.length.unwrap_or(to.length);
+        to.lane = change.lane.unwrap_or(to.lane);
+        to.speed = change.speed.unwrap_or(to.speed);
+        to.ease_in = change.ease_in.unwrap_or(to.ease_in);
+        to.ease_out = change.ease_out.unwrap_or(to.ease_out);
+        self.edit("Change action block", |ed| {
+            ed.set_block(LayerId(layer), block, to)
+                .map_err(|e| ApiError::new(ErrorCode::InvalidArgument, e))
+        })
+    }
+
+    /// Take a block off the timeline. Its action stays.
+    pub fn remove_action_block(&mut self, layer: u32, block: usize) -> Result<(), ApiError> {
+        self.action_block(layer, block)?;
+        self.edit("Delete action block", |ed| {
+            ed.delete_block(LayerId(layer), block)
+                .map_err(|e| ApiError::new(ErrorCode::InvalidArgument, e))
+        })
+    }
+
+    /// Replace a block with ordinary keys that move as it did.
+    pub fn bake_action_block(&mut self, layer: u32, block: usize) -> Result<(), ApiError> {
+        self.action_block(layer, block)?;
+        self.edit("Turn action block into keys", |ed| {
+            ed.bake_block(LayerId(layer), block)
+                .map_err(|e| ApiError::new(ErrorCode::InvalidArgument, e))
+        })
+    }
+
+    /// Set how many frames action `index` lasts. It is never cut shorter than
+    /// its last key; returns the length it has now.
+    pub fn set_action_length(&mut self, layer: u32, index: usize, length: i32) -> Result<i32, ApiError> {
+        self.require_action(layer, index)?;
+        self.edit("Change action length", |ed| {
+            ed.change_action_length(LayerId(layer), index, length);
+            Ok(())
+        })?;
+        Ok(self.skeleton(layer)?.actions[index].length)
+    }
+
+    fn require_action(&self, layer: u32, index: usize) -> Result<(), ApiError> {
+        let count = self.skeleton(layer)?.actions.len();
+        if index >= count {
+            return Err(ApiError::new(
+                ErrorCode::NotFound,
+                format!("layer {layer} has no action {index} (it has {count})"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn action_block(&self, layer: u32, block: usize) -> Result<fanimate_core::blocks::ActionBlock, ApiError> {
+        let blocks = &self.skeleton(layer)?.blocks;
+        blocks.get(block).copied().ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::NotFound,
+                format!(
+                    "layer {layer} has no action block {block} (it has {})",
+                    blocks.len()
+                ),
+            )
         })
     }
 

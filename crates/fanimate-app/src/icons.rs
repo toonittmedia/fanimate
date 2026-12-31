@@ -82,6 +82,8 @@ pub enum Icon {
     Chats,
     /// Back to what was on screen before.
     Back,
+    /// An action block that runs its action more than once.
+    Repeat,
 }
 
 macro_rules! lucide {
@@ -146,6 +148,7 @@ impl Icon {
             Self::Terminal => lucide!("terminal"),
             Self::Attach => lucide!("paperclip"),
             Self::Back => lucide!("arrow-left"),
+            Self::Repeat => lucide!("repeat"),
             Self::Chats => lucide!("messages-square"),
             Self::Add => lucide!("plus"),
             Self::Duplicate => lucide!("copy"),
@@ -363,6 +366,7 @@ mod tests {
             Icon::Attach,
             Icon::Chats,
             Icon::Back,
+            Icon::Repeat,
         ]);
         icons
     }

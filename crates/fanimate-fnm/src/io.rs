@@ -54,6 +54,10 @@ pub const FEATURE_TEXT: &str = "text@1";
 /// ignored them would show the rig unposed.
 pub const FEATURE_CONTROLLERS: &str = "controllers@1";
 
+/// The feature a project needs when actions are placed on the timeline as
+/// blocks: a reader that ignored them would show the rig standing still.
+pub const FEATURE_ACTION_BLOCKS: &str = "action-blocks@1";
+
 /// The feature a project needs when a layer is mixed with the others in some
 /// way (blend mode, mask, clip, flattened group): a reader that ignored it
 /// would show every layer drawn straight over the rest.
@@ -89,6 +93,7 @@ pub const SUPPORTED_FEATURES: &[&str] = &[
     FEATURE_PROVENANCE,
     FEATURE_TEXT,
     FEATURE_CONTROLLERS,
+    FEATURE_ACTION_BLOCKS,
     FEATURE_COMPOSITING,
     FEATURE_GRADIENT,
     FEATURE_VIDEO,
@@ -109,6 +114,7 @@ pub fn required_features(doc: &Document) -> Vec<String> {
     let (mut provenance, mut text, mut controllers, mut compositing) = (false, false, false, false);
     let (mut gradient, mut video) = (false, false);
     let mut bone_motion = false;
+    let mut blocks = false;
     let mut no_render = false;
     let (mut clip, mut sound_trim) = (false, false);
     let filled = |shapes: &[Shape]| shapes.iter().any(|s| s.gradient().is_some());
@@ -129,6 +135,7 @@ pub fn required_features(doc: &Document) -> Vec<String> {
             bone_motion |= skeleton.bones.iter().any(|b| b.moves())
                 || skeleton.actions.iter().any(|a| a.bones.iter().any(|k| k.moves()));
         }
+        blocks |= matches!(&l.kind, LayerKind::Bone { skeleton, .. } if !skeleton.blocks.is_empty());
         controllers |=
             matches!(&l.kind, LayerKind::Bone { skeleton, .. } if !skeleton.controllers.is_empty());
     });
@@ -140,6 +147,9 @@ pub fn required_features(doc: &Document) -> Vec<String> {
     }
     if controllers {
         features.push(FEATURE_CONTROLLERS.to_owned());
+    }
+    if blocks {
+        features.push(FEATURE_ACTION_BLOCKS.to_owned());
     }
     if compositing {
         features.push(FEATURE_COMPOSITING.to_owned());
@@ -2456,6 +2466,45 @@ mod tests {
         assert_eq!(bone.stretch.keys.len(), 1);
         assert_eq!(bone.stretch.keys[0].value, fanimate_core::bones::MIN_STRETCH);
         assert!(validate::validate(&doc).is_clean());
+    }
+
+    #[test]
+    fn action_blocks_round_trip_are_required_and_bad_ones_are_repaired() {
+        use fanimate_core::blocks::ActionBlock;
+        let dir = temp_dir("action-blocks");
+        let mut doc = rig_with_controllers();
+        let blocks = |d: &Document| match &d.layers.last().unwrap().kind {
+            LayerKind::Bone { skeleton, .. } => skeleton.blocks.clone(),
+            _ => unreachable!(),
+        };
+        if let LayerKind::Bone { skeleton, .. } = &mut doc.layers.last_mut().unwrap().kind {
+            let mut block = ActionBlock::once(0, 5, 10);
+            (block.lane, block.speed) = (1, 2.0);
+            skeleton.blocks.push(block);
+        }
+        assert!(required_features(&doc).iter().any(|f| f == FEATURE_ACTION_BLOCKS));
+        assert!(SUPPORTED_FEATURES.contains(&FEATURE_ACTION_BLOCKS));
+        let path = dir.join("file.fnm");
+        save(&doc, &path).unwrap();
+        let (loaded, report) = load(&path).unwrap();
+        assert!(report.is_clean(), "{report}");
+        assert_eq!(loaded, doc);
+
+        // one block names no action, one is out of range
+        if let LayerKind::Bone { skeleton, .. } = &mut doc.layers.last_mut().unwrap().kind {
+            let mut fast = skeleton.blocks[0];
+            fast.speed = 99.0;
+            skeleton.blocks.push(fast);
+            skeleton.blocks.push(ActionBlock::once(7, 30, 10));
+        }
+        let path = dir.join("damaged.fnm");
+        save_folder(&doc, &path).unwrap();
+        let (loaded, report) = load_and_repair(&path).unwrap();
+        assert!(!report.is_clean());
+        let kept = blocks(&loaded);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[1].speed, fanimate_core::blocks::MAX_SPEED);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn rig_with_controllers() -> Document {

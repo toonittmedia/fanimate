@@ -50,7 +50,7 @@ fn project_name(shell: &Shell, project: Option<u64>) -> String {
         Some(tab) if shell.docs.active() != Some(tab) => {
             shell.docs.info(tab).map_or_else(String::new, |t| t.title.clone())
         }
-        _ => shell.editor.doc.name.clone(),
+        _ => crate::docs::project_name(&shell.editor),
     }
 }
 

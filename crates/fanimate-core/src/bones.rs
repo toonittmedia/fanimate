@@ -173,6 +173,10 @@ pub struct Skeleton {
     /// A project that has any requires `controllers@1`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controllers: Vec<crate::actions::Controller>,
+    /// Actions placed on the timeline (see [`crate::blocks`]). A project that
+    /// has any requires `action-blocks@1`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<crate::blocks::ActionBlock>,
     /// How the baked swings were made, to bake them again (see
     /// [`crate::physics::SpringBake`]). The keys are ordinary keys, so a
     /// reader that knows nothing of this plays them the same.
@@ -337,7 +341,7 @@ impl Skeleton {
         for bone in &mut self.bones {
             bone.parent = bone.parent.and_then(|p| map.get(p).copied().flatten());
         }
-        self.actions.retain_mut(|a| a.renumber(&map));
+        self.retain_actions(|a| a.renumber(&map));
         map
     }
 

@@ -96,16 +96,27 @@ impl Parked {
     }
 }
 
-/// What the tab strip shows for `editor`.
-pub fn tab_info(editor: &Editor) -> TabInfo {
-    let title = match &editor.path {
+/// What a project is called: its file's name once it has one, else the name
+/// it carries (a new project's "Untitled", a sample's title).
+pub fn project_name(editor: &Editor) -> String {
+    match &editor.path {
         Some(path) => path
             .file_stem()
             .map_or_else(|| editor.doc.name.clone(), |s| s.to_string_lossy().into_owned()),
         None => editor.doc.name.clone(),
-    };
+    }
+}
+
+/// The front document's line in the title bar, with a mark while it has
+/// unsaved changes.
+pub fn title_line(editor: &Editor) -> String {
+    format!("{}{}", project_name(editor), if editor.dirty { " •" } else { "" })
+}
+
+/// What the tab strip shows for `editor`.
+pub fn tab_info(editor: &Editor) -> TabInfo {
     TabInfo {
-        title,
+        title: project_name(editor),
         path: editor.path.clone(),
         dirty: editor.dirty,
     }
@@ -484,6 +495,15 @@ mod tests {
         let info = tab_info(&ed);
         assert_eq!(info.title, "walk cycle");
         assert!(info.dirty);
+    }
+
+    #[test]
+    fn the_title_bar_names_an_opened_file_not_the_name_it_was_made_with() {
+        let mut ed = Editor::untitled();
+        ed.path = Some(PathBuf::from("/work/walk cycle.fnm"));
+        assert_eq!(title_line(&ed), "walk cycle");
+        ed.dirty = true;
+        assert_eq!(title_line(&ed), "walk cycle •");
     }
 
     #[test]
